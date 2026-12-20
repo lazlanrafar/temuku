@@ -83,6 +83,11 @@
 }
 
 @layer base {
+  /* No rubber band at the edges, so the sticky top bar never moves with a pull. */
+  html,
+  body {
+    overscroll-behavior-y: none;
+  }
   body {
     @apply bg-bg text-ink font-sans text-sm;
     font-variant-numeric: tabular-nums;
