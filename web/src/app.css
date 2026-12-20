@@ -36,6 +36,7 @@
   --c-s4: #0b766d;
   --c-glow: rgb(23 23 23 / 0.12);
   --c-scroll: #d4d4d4;
+  --c-canvas: #f5f5f5;
 }
 
 /* theme.js sets data-theme before the first paint, from the saved choice or the system. */
@@ -44,6 +45,7 @@
   /* Black page and side bar, cards a step lighter, as in Vercel's dashboard. */
   --c-bg: #000000;
   --c-card: #0a0a0a;
+  --c-canvas: #141414;
   --c-tile: #1a1a1a;
   --c-muted: #1f1f1f;
   --c-muted-ink: #a1a1a1;
@@ -340,8 +342,9 @@
     color: var(--c-bad);
     font-size: 13px;
   }
-  /* The ground of the canvas. */
+  /* The ground of the canvas, a step off the cards so they stand out. */
   .dots {
+    background-color: var(--c-canvas);
     background-image: radial-gradient(circle, var(--c-line) 1px, transparent 1px);
     background-size: 16px 16px;
   }

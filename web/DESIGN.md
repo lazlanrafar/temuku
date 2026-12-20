@@ -58,6 +58,7 @@ Defined in `src/app.css`, for light and dark. Use the Tailwind names, never a co
 | `ok`, `warn`, `bad` | State. Never without a word or another shape |
 | `s2`, `s3`, `s4` | Further lines in a chart |
 | `--c-scroll` | The thumb of every scroll bar, thin, set once in `app.css` |
+| `--c-canvas` | The dotted ground of the project canvas and its preview on project cards, a step off the cards |
 
 - Text has a contrast of at least 4.5 to 1.
 - Type: Geist, and Geist Mono for code, images and log lines. Body and buttons 14 px, small text 13 px, as in Vercel's dashboard. Numbers are tabular everywhere.
