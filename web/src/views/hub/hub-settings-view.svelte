@@ -51,7 +51,7 @@
     await loadServers()
   }
   const NOTES: Record<string, string> = {
-    alerts: 'One message when an alert opens, one when it ends.',
+    alerts: 'One message when an alert opens, one when it ends. Save, then send a test.',
     mute: 'Holds all messages back, for example during maintenance. The alert log goes on.',
     backups: 'Backups go encrypted with age to releases of a private GitHub repository.',
   }
@@ -80,18 +80,19 @@
       <span class="text-muted-ink text-xs">The hub calls this URL while it runs. An outside service such as Healthchecks.io then tells you when the hub itself is down.</span>
     </label>
   </Form>
-{/snippet}
-{#snippet tests()}
-  <p class="text-muted-ink text-xs">{changed ? 'Save first. A test uses the saved settings.' : 'A test sends one message with the saved settings.'}</p>
-  <Form run={() => api('POST', '/settings/test-telegram')} action="Test Telegram" done="Sent. Check Telegram." disabled={changed || !saved!.telegram_token_set || !saved!.telegram_chat_id} />
-  <Form run={() => api('POST', '/settings/test-webhook')} action="Test webhook" done="Sent. Check the other side." disabled={changed || !saved!.webhook_set} />
+  <!-- Next to the fields, so a new setup is tried at once. -->
+  <p class="text-muted-ink mt-6 text-xs">{changed ? 'Save first. A test uses the saved settings.' : 'A test sends one message with the saved settings.'}</p>
+  <div class="mt-2 flex flex-wrap items-start gap-3">
+    <Form run={() => api('POST', '/settings/test-telegram')} action="Test Telegram" done="Sent. Check Telegram." disabled={changed || !saved!.telegram_token_set || !saved!.telegram_chat_id} />
+    <Form run={() => api('POST', '/settings/test-webhook')} action="Test webhook" done="Sent. Check the other side." disabled={changed || !saved!.webhook_set} />
+  </div>
 {/snippet}
 {#snippet quiet()}<AlertMute until={saved!.muted_until} who="every server" run={mute} />{/snippet}
 {#snippet backups()}<HubBackups />{/snippet}
 
 {#if saved}
   <SettingsTabs
-    sections={HUB_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { alerts: messages, tests, mute: quiet, backups }[id]! }))}
+    sections={HUB_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { alerts: messages, mute: quiet, backups }[id]! }))}
   />
 {:else if !error}
   <p class="text-muted-ink" role="status">Loading settings.</p>

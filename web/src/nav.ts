@@ -49,7 +49,6 @@ export const ACCOUNT_SETTINGS: [string, string, IconName][] = [
 /** The sections of the hub settings, in the second side bar. */
 export const HUB_SETTINGS: [string, string, IconName][] = [
   ['alerts', 'Alerts', 'bell'],
-  ['tests', 'Tests', 'check'],
   ['mute', 'Mute every server', 'mute'],
   ['backups', 'Backups', 'disk'],
 ]

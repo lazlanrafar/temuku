@@ -14,7 +14,7 @@ test('finds places by every word, the best title first', () => {
   expect(hrefs('web storage')).toEqual(['/servers/a/storage'])
   expect(hrefs('shop logs')).toEqual(['/projects/p/logs'])
   expect(hrefs('API').slice(0, 2)).toEqual(['/servers/b', '/projects/p/services/s'])
-  expect(hrefs('telegram')).toEqual(['/settings', '/settings?section=tests'])
+  expect(hrefs('telegram')).toEqual(['/settings'])
   expect(hrefs('mute every')).toEqual(['/settings?section=mute'])
   expect(hrefs('shop shared')).toEqual(['/projects/p/settings?section=shared'])
   expect(hrefs('nothing here')).toEqual([])
