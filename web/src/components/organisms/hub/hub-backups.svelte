@@ -144,7 +144,7 @@
         {/if}
       </Form>
       {#if https && !inOrganization}
-        <div><Button variant="ghost" type="button" onclick={() => (inOrganization = true)}>The repository is in an organization</Button></div>
+        <div><button type="button" class="link text-xs" onclick={() => (inOrganization = true)}>The repository is in an organization?</button></div>
       {/if}
     {/if}
     {#if appUrl}
@@ -171,7 +171,7 @@
         </Form>
       </div>
     {:else}
-      <div><Button variant="ghost" type="button" onclick={() => (withToken = true)}>Use a token instead</Button></div>
+      <div><Button type="button" onclick={() => (withToken = true)}>Use a token instead</Button></div>
     {/if}
   {/if}
 
