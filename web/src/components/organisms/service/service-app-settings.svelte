@@ -8,9 +8,10 @@
   import Input from '../../atoms/input.svelte'
   import Segmented from '../../atoms/segmented.svelte'
   import { go } from '../../../router.svelte'
-  import type { AppConfig, AppSettings, Deploy, DeployApp, DeployOverview } from '../../../types'
+  import type { AppConfig, AppSettings, Deploy, DeployApp, DeployOverview, ProjectSummary } from '../../../types'
   import ServiceAppFields from './service-app-fields.svelte'
   import Icon from '../../atoms/icon.svelte'
+  import SelectImage from '../../molecules/select-image.svelte'
   import SettingBlock from '../../molecules/setting-block.svelte'
   import ServiceCronRuns from './service-cron-runs.svelte'
   import ServiceToken from './service-token.svelte'
@@ -58,14 +59,25 @@
   }
 
   // Nothing to type unless asked: the image of the allowed list, a tag that ran before.
-  let editing = $state({ image: false, tag: false, name: false })
+  let editing = $state({ tag: false, name: false })
   // A field opened by its button takes the keyboard at once.
   const focus = (el: HTMLElement) => el.focus()
   let images = $state.raw<string[]>([])
   let ran = $state.raw<string[]>([])
+  let used = $state.raw<ProjectSummary[]>([])
   $effect(() => {
     api<DeployOverview>('GET', `/servers/${encodeURIComponent(app.server_id)}/deploy`).then((o) => (images = o.deployer?.images ?? []), () => {})
+    api<ProjectSummary[]>('GET', '/projects').then((list) => (used = list.filter((p) => p.server_id === app.server_id)), () => {})
     api<Deploy[]>('GET', `/deploy/apps/${encodeURIComponent(app.id)}/deploys`).then((list) => (ran = list.filter((d) => d.status === 'succeeded' && isVersion(d)).map((d) => d.tag)), () => {})
+  })
+  // What the hub knows by name: the image now, the exact ones the server allows, those other services of the server run.
+  const choices = $derived.by(() => {
+    const notes = new Map<string, string[]>([[saved.image, ['now']]])
+    const add = (image: string, note: string) => notes.set(image, [...(notes.get(image) ?? []), note])
+    for (const i of images) if (!i.endsWith('*')) add(i, 'allowed on this server')
+    for (const p of used) for (const s of p.services) if (s.image && s.id !== app.id) add(s.image, `used by ${p.name}/${s.name}`)
+    const say = (n: string[]) => [...new Set(n)].slice(0, 2).join(', ') + (n.length > 2 ? ` and ${n.length - 2} more` : '')
+    return [...notes].map(([image, n]) => ({ image, note: say(n).replace(/^./, (c) => c.toUpperCase()) }))
   })
   const versions = $derived([...new Set([draft.tag, saved.tag, ...ran].filter(Boolean))].slice(0, 8))
 
@@ -102,30 +114,14 @@
 {#snippet source()}
   {#snippet fields()}
     <SettingBlock title="Image" note="Where the app comes from.">
-      {#if editing.image}
-        <Input
-          bind:value={draft.image}
-          required
-          maxlength={200}
-          list="{app.id}-images"
-          aria-label="Image"
-          {@attach focus}
-          autocomplete="off"
-          autocapitalize="off"
-          spellcheck="false"
-          onchange={() => {
-            const { image, tag } = splitImage(draft.image)
-            if (tag) [draft.image, draft.tag] = [image, tag]
-          }}
-        />
-        <datalist id="{app.id}-images">{#each images.filter((i) => !i.endsWith('*')) as i (i)}<option value={i}></option>{/each}</datalist>
-      {:else}
-        <div class="flex min-h-10 items-center gap-2.5 rounded-lg border py-1 pr-1 pl-3">
-          <span class="text-muted-ink"><Icon name="image" /></span>
-          <code class="min-w-0 flex-1 break-all">{draft.image}</code>
-          <Button size="sm" variant="ghost" type="button" onclick={() => (editing.image = true)}>Change</Button>
-        </div>
-      {/if}
+      <SelectImage
+        bind:value={draft.image}
+        {choices}
+        ontyped={() => {
+          const { image, tag } = splitImage(draft.image)
+          if (tag) [draft.image, draft.tag] = [image, tag]
+        }}
+      />
       {#if images.length && draft.image.includes('/') && !allowed(draft.image.trim(), images)}
         <p class="text-warn text-xs">This server does not allow {draft.image} yet, so a deploy would be refused. Add it to TEMUKU_IMAGES on the Deploy page of the server.</p>
       {/if}
