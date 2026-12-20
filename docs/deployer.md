@@ -57,7 +57,7 @@ Built from a typed struct. Set by us, not by the hub: `no-new-privileges`, all c
 - Never sent: ports, privileged, devices, host namespaces, `VolumesFrom`, security options, runtimes, sysctls, entrypoints.
 - `health_cmd`: Docker's own health check of the container, as arguments without a shell (`CMD` form): every second for up to `health_secs` while it starts, then every 30 s, 5 s each, unhealthy after 3 failures. The check of step 3 then waits for it, like for the health check of an image.
 - `after_start`: a command that runs with `docker exec` in the new container once it is healthy, before the switch, at most `health_secs`. Any other exit code than 0 fails the deploy like a failed check, and the old version comes back. Its output stays in the container (it could hold a secret), the log of the container goes to `failed.log`. The hub uses both only for a database that Temuku runs, see [projects.md](projects.md).
-- `pre_deploy`, `command`, `restart`, `cron`, `health_cmd` and `after_start` are left out of the spec when not used, because a deployer before 0.6.1 refuses fields it does not know. The hub refuses a deploy or rollback that uses them with 409 `deployer_outdated` while that server's deployer is older, and fails one that waited when an older deployer connects. Commands: at most 50 arguments of at most 4096 bytes, no NUL, the program first.
+- `pre_deploy`, `command`, `restart`, `cron`, `health_cmd` and `after_start` are left out of the spec when not used, because a deployer before 0.6.1 refuses fields it does not know. The hub refuses a deploy or rollback that uses them with 409 `deployer_outdated` while that server's deployer is older, and fails one that waited when an older deployer connects. `noindex` is left out when off in the same way, and needs a deployer of 1.0.1 or later. Commands: at most 50 arguments of at most 4096 bytes, no NUL, the program first.
 
 ## Scheduled jobs
 
@@ -110,6 +110,8 @@ The same answer carries what the page shows of the server, read only: the allowe
 - A permanent `temuku.yml` makes sure that the configuration never becomes empty: Traefik ignores that, and the last route would stay. It is written at the start when it is missing. If that fails, the deployer does not start, because no route could be written later.
 - Proof: a router for the domain and `/.well-known/temuku/JOB` with the service `noop@internal` answers 418 only when the new file is live. A closed path gives the same answer for every number, so 418 counts only when number 0, which never exists, gets another one. For that reason an app with a domain cannot close `/.well-known`, `/.well-known/temuku` or a path below it: such a deploy or rollback is refused with that reason. Stop, start, restart and remove still work. An app that answers 418 to everything cannot be deployed with a domain.
 - Retry of failed connections, 3 attempts. For apps that stop first 30 attempts over about 20 seconds, which turns the gap into waiting, and no connection to the container is reused, because Traefik does not retry on those. A longer gap still loses requests.
+- Compressed (gzip, Brotli or zstd, as the browser asks), except `text/event-stream`: server-sent events must reach the browser at once. An answer the app compressed itself stays as it is.
+- `noindex` (off by default) adds `X-Robots-Tag: noindex, nofollow, noarchive` to every answer of the app. A hand-written file router cannot do it, because a domain that a Temuku app serves cannot be served by another file.
 - http redirects to https. The certificate resolver is set only when the proof of the domain was once seen through its public name (which also works behind a proxy like Cloudflare), so that a missing DNS record does not use up the limit of Let's Encrypt.
 - A domain that another container or file already serves is refused, with its name. This reads `Host` rules with backticks or double quotes. A pattern of somebody else (`HostRegexp`) is not understood.
 - Closed paths answer 418, in any case of letters. Traefik passes `%2F` on while many apps read it as a slash, so a path with `%2F`, `%5C` or `;` is refused as soon as it also holds the last part of a closed path. Closed paths are a second lock: an app must still check who may use its internal pages.
@@ -186,6 +188,7 @@ type DeployApp = { id: string; server_id: string; name: string; image: string; d
   latest: Deploy | null    // may be waiting, running or failed
   config: AppConfig | null }
 type AppConfig = { port: number | null; domains: string[]; blocked_paths: string[]; health_path: string | null; health_secs: number
+  noindex: boolean         // hidden from search engines: X-Robots-Tag on every answer
   single: boolean; drain_secs: number; stop_secs: number; memory_mb: number | null; milli_cpus: number | null
   volumes: { name: string; path: string }[]; env_keys: string[]; file_paths: string[]
   pre_deploy: string[]; command: string[]   // arguments, no shell. Empty: none, and the command of the image

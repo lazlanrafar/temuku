@@ -140,6 +140,7 @@ const WHAT: Record<string, string> = {
   new: 'New service', image: 'Image', tag: 'Tag', port: 'Port', domains: 'Domains', blocked_paths: 'Closed paths', health_path: 'Health check', health_secs: 'Give up after',
   single: 'One version at a time', drain_secs: 'Finish requests', stop_secs: 'Time to stop', memory_mb: 'Memory limit', milli_cpus: 'CPU limit', volumes: 'Volumes',
   pre_deploy: 'Pre-deploy command', command: 'Start command', restart: 'Restart', cron: 'Scheduled jobs',
+  noindex: 'Hidden from search engines',
 }
 export const whatText = (what: string) => WHAT[what] ?? what.replace(/^(env|file):/, '')
 

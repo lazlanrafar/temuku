@@ -213,6 +213,9 @@ pub struct Spec {
     /// Runs in the new container once it is healthy, before it serves, like setting a password. Arguments, no shell.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub after_start: Vec<String>,
+    /// Every answer says `X-Robots-Tag: noindex, nofollow, noarchive`. Left out when off, for a deployer before 1.0.1.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub noindex: bool,
 }
 
 impl Spec {
@@ -904,6 +907,9 @@ mod tests {
             json[key] = value;
             assert!(serde_json::from_value::<Spec>(json).unwrap().uses_new_fields(), "{key}");
         }
+        let mut json: serde_json::Value = serde_json::from_str(old).unwrap();
+        json["noindex"] = true.into();
+        assert_eq!(serde_json::to_value(serde_json::from_value::<Spec>(json.clone()).unwrap()).unwrap(), json);
         // A removal that keeps the data is what every deployer reads.
         assert_eq!(serde_json::to_value(Action::Remove { data: false }).unwrap(), json!({ "do": "remove" }));
         assert_eq!(serde_json::from_value::<Action>(json!({ "do": "remove" })).unwrap(), Action::Remove { data: false });

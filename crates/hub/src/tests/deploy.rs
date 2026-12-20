@@ -151,9 +151,12 @@ async fn a_deploy_runs_from_the_button_to_the_result() {
     let id = app_on(&hub, &server, "shop").await;
     assert_eq!(app(&hub, &id).await["status"], "new");
     let mut ws = connect(addr, &token);
+    let saved = hub.json("PATCH", &format!("/api/deploy/apps/{id}"), json!({ "noindex": true })).await;
+    assert_eq!(saved["config"]["noindex"], true);
     let job = ask(&hub, &id, json!({ "tag": "v1" })).await;
     let run = hear(&mut ws);
     assert_eq!((run["type"].as_str(), run["app"].as_str(), run["action"]["tag"].as_str()), (Some("run"), Some("p-shop"), Some("v1")));
+    assert_eq!(run["action"]["noindex"], true);
     assert_eq!(run["job"].to_string(), job);
     say(&mut ws, json!({ "type": "step", "job": run["job"], "step": "checking" }));
     let seen = until(&hub, &id, "/latest/step", "checking").await;
@@ -765,7 +768,9 @@ async fn an_old_deployer_gets_no_command_and_a_stopped_app_says_how_it_ended() {
     let jobs = json!([{ "name": "nightly", "schedule": "0 3 * * *", "command": ["rake", "cleanup"], "limit_secs": 600 }]);
     hub.json("PATCH", &path, json!({ "command": [], "cron": jobs })).await;
     assert_eq!(code(hub.call("POST", &format!("{path}/deploys"), json!({ "tag": "v1" })).await).await, "deployer_outdated", "scheduled jobs too");
-    hub.json("PATCH", &path, json!({ "command": ["web", "--token=s3cret-arg"], "cron": [] })).await;
+    hub.json("PATCH", &path, json!({ "cron": [], "noindex": true })).await;
+    assert_eq!(code(hub.call("POST", &format!("{path}/deploys"), json!({ "tag": "v1" })).await).await, "deployer_outdated", "hidden from search engines too");
+    hub.json("PATCH", &path, json!({ "command": ["web", "--token=s3cret-arg"], "noindex": false })).await;
     let res = hub.call("POST", &format!("{path}/deploys"), json!({ "tag": "v1" })).await;
     assert_eq!(res.status(), 409);
     let body = read(res).await;
@@ -774,7 +779,7 @@ async fn an_old_deployer_gets_no_command_and_a_stopped_app_says_how_it_ended() {
     hub.json("PATCH", &path, json!({ "command": [] })).await;
     let job = ask(&hub, &id, json!({ "tag": "v1" })).await;
     let run = hear(&mut ws);
-    assert!(["pre_deploy", "command", "restart"].iter().all(|k| run["action"].get(k).is_none()), "{run}");
+    assert!(["pre_deploy", "command", "restart", "noindex"].iter().all(|k| run["action"].get(k).is_none()), "{run}");
     say(&mut ws, done(&job, true));
     until(&hub, &id, "/current/id", job.clone()).await;
 

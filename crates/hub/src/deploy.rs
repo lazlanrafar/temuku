@@ -48,6 +48,7 @@ pub struct Config {
     command: Vec<String>,
     restart: Restart,
     pub cron: Vec<CronJob>,
+    noindex: bool,
 }
 
 impl Default for Config {
@@ -68,6 +69,7 @@ impl Default for Config {
             command: Vec::new(),
             restart: Restart::Always,
             cron: Vec::new(),
+            noindex: false,
         }
     }
 }
@@ -421,12 +423,18 @@ pub fn need_deployer(conn: &Connection, server: i64) -> Result<(), ApiError> {
 /// the health check and command after the start of a database.
 const NEW_FIELDS_SINCE: &str = "0.6.1";
 
+/// The first version of the deployer that hides an app from search engines.
+const NOINDEX_SINCE: &str = "1.0.1";
+
 /// An older deployer would refuse the whole spec. Unknown until the deployer said hello, and asked again before it runs.
 fn fits(conn: &Connection, server: i64, spec: &Spec) -> Result<(), ApiError> {
-    match spec.uses_new_fields() && outdated(conn, server)? {
-        true => Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for a pre-deploy command, a start command, a restart policy, scheduled jobs or a database that Temuku runs. Update it with its install command, or take those settings out.")),
-        false => Ok(()),
+    if spec.uses_new_fields() && outdated(conn, server)? {
+        return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for a pre-deploy command, a start command, a restart policy, scheduled jobs or a database that Temuku runs. Update it with its install command, or take those settings out."));
     }
+    if spec.noindex && older_than(conn, server, NOINDEX_SINCE)? {
+        return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old to hide an app from search engines. Update it with its install command, or turn that off."));
+    }
+    Ok(())
 }
 
 /// Whether the deployer of the server is known to be older than the new fields.
@@ -764,6 +772,7 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
         cron: config.cron,
         health_cmd,
         after_start,
+        noindex: config.noindex,
     };
     // References can make it larger than what was saved.
     if monitor::to_json(&spec)?.len() > MAX_SPEC {

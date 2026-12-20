@@ -76,6 +76,7 @@ macro_rules! settings {
         "port":{"type":["integer","null"],"description":"On which the app listens in its container. Domains need it."},
         "domains":{"type":"array","items":{"type":"string"}},
         "blocked_paths":{"type":"array","items":{"type":"string"},"description":"Closed for visitors, like /internal"},
+        "noindex":{"type":"boolean","description":"Hide from search engines: every answer says X-Robots-Tag: noindex, nofollow, noarchive"},
         "health_path":{"type":["string","null"]},
         "health_secs":{"type":"integer"},
         "single":{"type":"boolean","description":"Stop the old version before the new one starts"},
@@ -512,7 +513,7 @@ fn get_app(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value
         out["note"] = "Only an admin's connection sees the settings.".into();
         return Ok(out);
     }
-    let settings = ["port", "tag", "blocked_paths", "health_path", "health_secs", "single", "drain_secs", "stop_secs", "memory_mb", "milli_cpus", "volumes", "pre_deploy", "command", "restart", "cron"];
+    let settings = ["port", "tag", "blocked_paths", "noindex", "health_path", "health_secs", "single", "drain_secs", "stop_secs", "memory_mb", "milli_cpus", "volumes", "pre_deploy", "command", "restart", "cron"];
     out["settings"] = pick(config, &settings);
     (out["env_names"], out["file_paths"]) = (config["env_keys"].clone(), config["file_paths"].clone());
     let reference = |r: &Value| {
