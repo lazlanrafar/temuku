@@ -16,6 +16,7 @@
   let token = $state('')
   let asking = $state(false)
   let organization = $state('')
+  let inOrganization = $state(false)
   let withToken = $state(false)
   let disconnecting = $state(false)
   /** The repositories of the installation, while the owner picks one. */
@@ -108,19 +109,26 @@
         <Button type="button" onclick={() => (disconnecting = true)}>Disconnect GitHub</Button>
       </div>
     {:else}
+      <p class="text-muted-ink text-xs">
+        {#if https}
+          GitHub makes an App for this hub only, which you then install on one private repository. No token to copy, and no service of Temuku in between.
+        {:else}
+          Needs the hub on an https address, which GitHub sends you back to. Use a token instead.
+        {/if}
+      </p>
       <Form run={connect} action="Connect GitHub" disabled={!https}>
-        <label class="grid gap-1">
-          <span>Organization</span>
-          <Input bind:value={organization} autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Leave empty for your own account" />
-          <span class="text-muted-ink text-xs">
-            {#if https}
-              GitHub makes an App for this hub only, which you then install on one private repository. No token to copy, and no service of Temuku in between.
-            {:else}
-              Needs the hub on an https address, which GitHub sends you back to. Use a token instead.
-            {/if}
-          </span>
-        </label>
+        <!-- Only for a repository of an organization: a private App can be installed only where it belongs. -->
+        {#if https && inOrganization}
+          <label class="grid gap-1">
+            <span>Organization</span>
+            <Input bind:value={organization} autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="name-of-the-organization" />
+            <span class="text-muted-ink text-xs">The App then belongs to this organization, so it can reach the organization's repositories.</span>
+          </label>
+        {/if}
       </Form>
+      {#if https && !inOrganization}
+        <div><Button variant="ghost" type="button" onclick={() => (inOrganization = true)}>The repository is in an organization</Button></div>
+      {/if}
     {/if}
     {#if appUrl}
       <p class="text-muted-ink text-xs">Disconnected. Delete the App on GitHub too: <a class="link" href={appUrl} target="_blank" rel="noreferrer">its settings on GitHub</a>.</p>
