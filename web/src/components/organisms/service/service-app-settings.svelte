@@ -1,13 +1,14 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { api } from '../../../api'
-  import { changes, fromDraft, rebase, settingsOf, toDraft } from '../../../deploy'
+  import { allowed, changes, fromDraft, isVersion, rebase, settingsOf, toDraft } from '../../../deploy'
   import { projectHref } from '../../../nav'
   import { splitImage } from '../../../projects'
   import Button from '../../atoms/button.svelte'
   import Input from '../../atoms/input.svelte'
+  import Segmented from '../../atoms/segmented.svelte'
   import { go } from '../../../router.svelte'
-  import type { AppConfig, AppSettings, Deploy, DeployApp } from '../../../types'
+  import type { AppConfig, AppSettings, Deploy, DeployApp, DeployOverview } from '../../../types'
   import ServiceAppFields from './service-app-fields.svelte'
   import Icon from '../../atoms/icon.svelte'
   import SettingBlock from '../../molecules/setting-block.svelte'
@@ -56,6 +57,18 @@
     if (keys.includes('name')) await load()
   }
 
+  // Nothing to type unless asked: the image of the allowed list, a tag that ran before.
+  let editing = $state({ image: false, tag: false, name: false })
+  // A field opened by its button takes the keyboard at once.
+  const focus = (el: HTMLElement) => el.focus()
+  let images = $state.raw<string[]>([])
+  let ran = $state.raw<string[]>([])
+  $effect(() => {
+    api<DeployOverview>('GET', `/servers/${encodeURIComponent(app.server_id)}/deploy`).then((o) => (images = o.deployer?.images ?? []), () => {})
+    api<Deploy[]>('GET', `/deploy/apps/${encodeURIComponent(app.id)}/deploys`).then((list) => (ran = list.filter((d) => d.status === 'succeeded' && isVersion(d)).map((d) => d.tag)), () => {})
+  })
+  const versions = $derived([...new Set([draft.tag, saved.tag, ...ran].filter(Boolean))].slice(0, 8))
+
   let deleting = $state(false)
   let confirm = $state('')
   let data = $state(false)
@@ -75,23 +88,28 @@
 {/snippet}
 
 {#snippet name()}
-  <label class="grid gap-1">
-    <span>Name</span>
-    <Input bind:value={draft.name} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="a-z, 0-9 and dashes inside" maxlength={40} autocomplete="off" autocapitalize="off" spellcheck="false" />
-    <span class="text-muted-ink text-xs">References to it are changed too. On the server it stays <code>{app.slug}</code>.</span>
-  </label>
+  <SettingBlock title="Name" note="References to it are changed too. On the server it stays {app.slug}.">
+    {#if editing.name}
+      <Input bind:value={draft.name} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="a-z, 0-9 and dashes inside" maxlength={40} aria-label="Name" {@attach focus} autocomplete="off" autocapitalize="off" spellcheck="false" />
+    {:else}
+      <div class="flex min-h-10 items-center gap-2.5 rounded-lg border py-1 pr-1 pl-3">
+        <span class="min-w-0 flex-1 truncate">{draft.name}</span>
+        <Button size="sm" variant="ghost" type="button" onclick={() => (editing.name = true)}>Rename</Button>
+      </div>
+    {/if}
+  </SettingBlock>
 {/snippet}
 {#snippet source()}
   {#snippet fields()}
-    {@render name()}
-    <div class="grid gap-4 sm:grid-cols-[2fr_1fr]">
-      <label class="grid content-start gap-1">
-        <span>Image</span>
+    <SettingBlock title="Image" note="Where the app comes from.">
+      {#if editing.image}
         <Input
-         
           bind:value={draft.image}
           required
           maxlength={200}
+          list="{app.id}-images"
+          aria-label="Image"
+          {@attach focus}
           autocomplete="off"
           autocapitalize="off"
           spellcheck="false"
@@ -100,12 +118,30 @@
             if (tag) [draft.image, draft.tag] = [image, tag]
           }}
         />
-      </label>
-      <label class="grid content-start gap-1">
-        <span>Tag</span>
-        <Input bind:value={draft.tag} required pattern="[A-Za-z0-9_][A-Za-z0-9._\-]*" title="Letters, numbers, dots, dashes and _" maxlength={128} placeholder="v1.0.0" autocomplete="off" autocapitalize="off" spellcheck="false" />
-      </label>
-    </div>
+        <datalist id="{app.id}-images">{#each images.filter((i) => !i.endsWith('*')) as i (i)}<option value={i}></option>{/each}</datalist>
+      {:else}
+        <div class="flex min-h-10 items-center gap-2.5 rounded-lg border py-1 pr-1 pl-3">
+          <span class="text-muted-ink"><Icon name="image" /></span>
+          <code class="min-w-0 flex-1 break-all">{draft.image}</code>
+          <Button size="sm" variant="ghost" type="button" onclick={() => (editing.image = true)}>Change</Button>
+        </div>
+      {/if}
+      {#if images.length && draft.image.includes('/') && !allowed(draft.image.trim(), images)}
+        <p class="text-warn text-xs">This server does not allow {draft.image} yet, so a deploy would be refused. Add it to TEMUKU_IMAGES on the Deploy page of the server.</p>
+      {/if}
+    </SettingBlock>
+    <SettingBlock title="Version" note="The tag the next deploy runs. A tag the registry does not have fails the deploy, and the running version keeps serving.">
+      <div class="flex flex-wrap items-center gap-3">
+        {#if versions.length > 1}<Segmented label="Version" options={Object.fromEntries(versions.map((v) => [v, v]))} value={draft.tag} onpick={(v) => (draft.tag = v)} />{/if}
+        {#if editing.tag}
+          <Input bind:value={draft.tag} class="w-48" required pattern="[A-Za-z0-9_][A-Za-z0-9._\-]*" title="Letters, numbers, dots, dashes and _" maxlength={128} placeholder="v1.0.0" aria-label="Tag" {@attach focus} autocomplete="off" autocapitalize="off" spellcheck="false" />
+        {:else}
+          {#if versions.length <= 1}<code class="rounded-lg border px-3 py-2">{draft.tag}</code>{/if}
+          <Button type="button" onclick={() => (editing.tag = true)}><Icon name="plus" />Another tag</Button>
+        {/if}
+      </div>
+    </SettingBlock>
+    {@render name()}
   {/snippet}
   {@render part(SECTIONS.source, 'Saved.', fields)}
 {/snippet}
