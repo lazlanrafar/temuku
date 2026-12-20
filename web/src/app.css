@@ -358,7 +358,7 @@
   }
   .side-link {
     /* As in Vercel's side bar: 14 px medium, grey until hovered or chosen, rows of 36 px. */
-    @apply hover:bg-muted hover:text-ink aria-[current=page]:bg-muted aria-[current=page]:text-ink text-muted-ink flex min-h-10 items-center gap-2 rounded-md px-2 text-sm font-medium tracking-[-0.02em] lg:min-h-9;
+    @apply hover:bg-muted hover:text-ink aria-[current=page]:bg-muted aria-[current=page]:text-ink text-muted-ink flex min-h-10 items-center gap-2.5 rounded-md px-3 text-sm font-medium tracking-[-0.02em] lg:min-h-9;
   }
   .icon-btn {
     @apply hover:bg-muted aria-expanded:bg-muted relative grid size-10 shrink-0 place-items-center rounded-lg lg:size-8;

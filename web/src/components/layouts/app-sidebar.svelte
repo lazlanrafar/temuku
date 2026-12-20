@@ -21,7 +21,7 @@
 {/snippet}
 
 {#snippet group(label: string)}
-  {#if folded}<div class="my-2"></div>{:else}<p class="text-muted-ink mt-4 flex h-8 items-center truncate px-2 text-xs font-medium" title={label}>{label}</p>{/if}
+  {#if folded}<div class="my-2"></div>{:else}<p class="text-muted-ink mt-4 flex h-8 items-center truncate px-3 text-xs font-medium" title={label}>{label}</p>{/if}
 {/snippet}
 
 <nav class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] content-start gap-px overflow-y-auto p-2" aria-label="Main">
@@ -44,4 +44,4 @@
     {/if}
   {/if}
 </nav>
-{#if !folded && store.me?.version}<p class="text-muted-ink px-4 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] text-xs">Temuku {store.me.version}</p>{/if}
+{#if !folded && store.me?.version}<p class="text-muted-ink px-5 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] text-xs">Temuku {store.me.version}</p>{/if}
