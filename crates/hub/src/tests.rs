@@ -48,9 +48,14 @@ impl Hub {
         Hub { app: App::new(config, now()).unwrap(), cookie: String::new() }
     }
 
+    /// What the hub prints at the start while it has no user.
+    fn setup_code(&self) -> String {
+        auth::setup_code(&self.app.config.data_dir).unwrap()
+    }
+
     async fn ready() -> Hub {
         let mut hub = Hub::fresh();
-        let res = hub.call("POST", "/api/setup", json!({ "username": "admin", "password": PASSWORD })).await;
+        let res = hub.call("POST", "/api/setup", json!({ "code": hub.setup_code(), "username": "admin", "password": PASSWORD })).await;
         assert_eq!(res.status(), 204);
         hub.keep_cookie(&res);
         hub
@@ -73,7 +78,7 @@ impl Hub {
 
     fn keep_cookie(&mut self, res: &Response<Body>) {
         let cookie = res.headers()["set-cookie"].to_str().unwrap();
-        assert!(cookie.contains("HttpOnly; SameSite=Strict") && cookie.ends_with("; Secure"), "{cookie}");
+        assert!(cookie.starts_with("__Host-temuku_session=") && cookie.contains("HttpOnly; SameSite=Strict") && cookie.ends_with("; Secure"), "{cookie}");
         self.cookie = cookie.split(';').next().unwrap().into();
     }
 
@@ -213,12 +218,19 @@ fn token_in(command: &str) -> String {
 async fn setup_and_login() {
     let mut hub = Hub::fresh();
     assert_eq!(hub.json("GET", "/api/me", Value::Null).await["setup_required"], true);
-    let name = hub.call("POST", "/api/setup", json!({ "username": "a@b", "password": PASSWORD })).await;
+    let secret = hub.setup_code();
+    assert_eq!(secret, hub.setup_code(), "a restart keeps the code");
+    let file = hub.app.config.data_dir.join(auth::SETUP_CODE_FILE);
+    assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&file).unwrap().permissions()) & 0o777, 0o600);
+    let guess = hub.call("POST", "/api/setup", json!({ "code": "AAAAAAAAAA", "username": "admin", "password": PASSWORD })).await;
+    assert_eq!((guess.status().as_u16(), code(guess).await.as_str()), (401, "invalid_setup_code"));
+    let name = hub.call("POST", "/api/setup", json!({ "code": secret, "username": "a@b", "password": PASSWORD })).await;
     assert_eq!(code(name).await, "invalid_username");
-    let weak = hub.call("POST", "/api/setup", json!({ "username": "admin", "password": "short" })).await;
+    let weak = hub.call("POST", "/api/setup", json!({ "code": secret, "username": "admin", "password": "short" })).await;
     assert_eq!(code(weak).await, "weak_password");
-    let setup = json!({ "username": "admin", "password": PASSWORD });
+    let setup = json!({ "code": secret.to_lowercase(), "username": "admin", "password": PASSWORD });
     hub.keep_cookie(&hub.call("POST", "/api/setup", setup.clone()).await);
+    assert!(!file.exists(), "setup removes the code");
     assert_eq!(code(hub.call("POST", "/api/setup", setup).await).await, "already_set_up");
     assert_eq!(hub.json("GET", "/api/me", Value::Null).await["authenticated"], true);
 
@@ -248,9 +260,9 @@ async fn failed_logins_are_limited() {
 async fn strangers_cannot_lock_out_a_known_browser() {
     let mut hub = Hub::fresh();
     hub.clock(now() / 900 * 900); // the start of a login window, so that the test cannot run into the next one
-    let res = hub.call("POST", "/api/setup", json!({ "username": "admin", "password": PASSWORD })).await;
-    let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().strip_prefix("temuku_device=")).unwrap();
-    let device = format!("temuku_device={}", device.split(';').next().unwrap());
+    let res = hub.call("POST", "/api/setup", json!({ "code": hub.setup_code(), "username": "admin", "password": PASSWORD })).await;
+    let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().strip_prefix("__Host-temuku_device=")).unwrap();
+    let device = format!("__Host-temuku_device={}", device.split(';').next().unwrap());
     let right = json!({ "login": "admin", "password": PASSWORD });
     let wrong = json!({ "login": "admin", "password": "wrong" });
 
@@ -273,11 +285,13 @@ async fn strangers_cannot_lock_out_a_known_browser() {
 async fn totp() {
     let hub = Hub::ready().await;
     let secret = hub.json("POST", "/api/totp/start", Value::Null).await["secret"].as_str().unwrap().to_owned();
-    let wrong = hub.call("POST", "/api/totp/enable", json!({ "code": "nope" })).await;
+    let wrong = hub.call("POST", "/api/totp/enable", json!({ "code": "nope", "password": PASSWORD })).await;
     assert_eq!(wrong.status(), 400, "a 401 would log the browser out");
     // One step early, so the current and the next step stay free for the logins below.
     let first = auth::current_code(&secret, -1);
-    assert_eq!(hub.call("POST", "/api/totp/enable", json!({ "code": first })).await.status(), 204);
+    let stolen = hub.call("POST", "/api/totp/enable", json!({ "code": first, "password": "not the password" })).await;
+    assert_eq!(code(stolen).await, "invalid_password", "an open session alone cannot turn it on");
+    assert_eq!(hub.call("POST", "/api/totp/enable", json!({ "code": first, "password": PASSWORD })).await.status(), 204);
     assert_eq!(hub.json("GET", "/api/me", Value::Null).await["totp_enabled"], true);
     assert_eq!(code(hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await).await, "totp_required");
     assert_eq!(code(hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD, "code": first })).await).await, "invalid_code");
@@ -477,6 +491,7 @@ async fn public_paths() {
     let page = get("/servers/1").await;
     assert_eq!((page.status(), page.headers()["cache-control"].to_str().unwrap()), (StatusCode::OK, "no-cache"));
     assert!(page.headers()["content-security-policy"].to_str().unwrap().contains("script-src 'self';"));
+    assert_eq!(page.headers()["strict-transport-security"], "max-age=31536000");
     assert_eq!(code(get("/api/nope").await).await, "not_found");
     assert_eq!(get("/healthz").await.status(), 200);
     assert_eq!(get("/install.sh").await.status(), 200);
@@ -588,7 +603,7 @@ async fn upgrades_a_v0_1_0_database() {
     drop(old);
 
     let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir, public_url: "https://temuku.test".into(), agent_dir: None, key_file: None };
-    let hub = Hub { app: App::new(config, t0 - 1000).unwrap(), cookie: "temuku_session=session".into() };
+    let hub = Hub { app: App::new(config, t0 - 1000).unwrap(), cookie: "__Host-temuku_session=session".into() };
     let servers = hub.json("GET", "/api/servers", Value::Null).await;
     assert_eq!((&servers[0]["alerts"], &servers[0]["status"]), (&json!(["disk"]), &json!("online")));
     assert_eq!((&servers[1]["alerts"], &servers[1]["status"]), (&json!(["offline"]), &json!("offline")));
@@ -1261,7 +1276,7 @@ async fn who_may_call_what() {
     let (mine, _) = hub.enroll().await;
     let (other, _) = hub.enroll().await;
     let (_, viewer) = hub.join("viewer", "viewer", &[], &[&mine]).await;
-    let stranger = hub.with("temuku_session=forged");
+    let stranger = hub.with("__Host-temuku_session=forged");
 
     for (method, path) in [EVERYONE, ADMINS].concat() {
         let res = stranger.call(method, &path.replace("{id}", &mine).replace("{app}", "1").replace("{project}", "1").replace("{external}", "1"), Value::Null).await;
@@ -1456,7 +1471,7 @@ async fn a_device_counts_only_for_its_own_user() {
     let guest = hub.with("");
     let device = async || {
         let res = guest.call("POST", "/api/login", json!({ "login": "dana", "password": PASSWORD })).await;
-        let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().split(';').next().filter(|c| c.starts_with("temuku_device="))).unwrap();
+        let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().split(';').next().filter(|c| c.starts_with("__Host-temuku_device="))).unwrap();
         hub.with(device)
     };
     let guess = json!({ "login": "admin", "password": "wrong" });
@@ -1473,7 +1488,8 @@ async fn a_device_counts_only_for_its_own_user() {
 #[tokio::test]
 async fn two_first_visitors_make_one_admin() {
     let hub = Hub::fresh();
-    let setup = |name: &'static str| hub.call("POST", "/api/setup", json!({ "username": name, "password": PASSWORD }));
+    let secret = hub.setup_code();
+    let setup = |name: &'static str| hub.call("POST", "/api/setup", json!({ "code": secret, "username": name, "password": PASSWORD }));
     let (a, b) = tokio::join!(setup("first"), setup("second"));
     let mut both = [a.status().as_u16(), b.status().as_u16()];
     both.sort();
@@ -1585,7 +1601,7 @@ async fn one_user_cannot_fill_the_password_queue() {
     hub.join("dana", "viewer", &[], &[]).await;
     let login = json!({ "login": "dana", "password": PASSWORD });
     let res = hub.with("").call("POST", "/api/login", login.clone()).await;
-    let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().split(';').next().filter(|c| c.starts_with("temuku_device="))).unwrap();
+    let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().split(';').next().filter(|c| c.starts_with("__Host-temuku_device="))).unwrap();
     let browser = hub.with(device);
     let queue = hub.app.hashing.acquire().await.unwrap();
     let all = futures_util::future::join_all((0..8).map(|_| browser.call("POST", "/api/login", login.clone())));

@@ -133,7 +133,7 @@ async fn clients_find_their_way() {
 
     for url in ["", "http://temuku.test", "http://192.168.1.5:8090", "http://localhost.evil.test"] {
         let mut off = at_address(url);
-        let res = off.call("POST", "/api/setup", json!({ "username": "admin", "password": PASSWORD })).await;
+        let res = off.call("POST", "/api/setup", json!({ "code": off.setup_code(), "username": "admin", "password": PASSWORD })).await;
         off.cookie = session_cookie(&res);
         for path in ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server", "/oauth/authorize"] {
             assert_eq!(get(&off, path).await.status(), 404, "{url} {path}");
