@@ -9,12 +9,12 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
 use std::collections::HashMap;
 
-pub fn latest(conn: &Connection, id: i64) -> Result<Option<DiskUsage>, ApiError> {
+pub fn latest(conn: &Connection, id: &str) -> Result<Option<DiskUsage>, ApiError> {
     stored(conn, "SELECT json FROM latest_disk_usage WHERE server_id = ?", id)
 }
 
 /// Keeps the newest scan, and the first one of each day for the growth view.
-pub fn save(conn: &Connection, server: i64, usage: &DiskUsage) -> Result<(), ApiError> {
+pub fn save(conn: &Connection, server: &str, usage: &DiskUsage) -> Result<(), ApiError> {
     let json = to_json(usage)?;
     conn.prepare_cached("INSERT OR REPLACE INTO latest_disk_usage (server_id, json) VALUES (?, ?)")?.execute(params![server, json])?;
     conn.prepare_cached("INSERT OR IGNORE INTO disk_snapshots (server_id, day, json) VALUES (?, ?, ?)")?
@@ -59,7 +59,7 @@ pub struct Growth {
 
 /// Compares the newest scan with the one `days` before it, or with the oldest one there is.
 /// Items that are gone have 0 bytes; unchanged ones are left out.
-pub fn growth(conn: &Connection, server: i64, days: i64) -> Result<Growth, ApiError> {
+pub fn growth(conn: &Connection, server: &str, days: i64) -> Result<Growth, ApiError> {
     let Some(new) = latest(conn, server)? else { return Ok(Growth::default()) };
     let json: Option<String> = conn
         .prepare_cached("SELECT json FROM disk_snapshots WHERE server_id = ?1 ORDER BY day > ?2, abs(day - ?2) LIMIT 1")?
@@ -107,7 +107,7 @@ pub fn track(server: &mut Server, report: &Report, fullest: Option<&Disk>, now: 
 }
 
 /// Recomputes the stored forecast of one server from its hourly averages.
-pub fn refresh_forecast(conn: &Connection, server: i64, now: i64) -> rusqlite::Result<()> {
+pub fn refresh_forecast(conn: &Connection, server: &str, now: i64) -> rusqlite::Result<()> {
     let hours: Vec<(i64, f64)> = conn
         .prepare_cached(
             "SELECT t, disk FROM samples_hourly WHERE server_id = ?1 AND t >= max(?2, (SELECT disk_since FROM servers WHERE id = ?1)) ORDER BY t",

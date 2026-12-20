@@ -87,7 +87,7 @@ pub async fn save(State(app): State<Shared>, Extension(user): Extension<User>, B
         (app.check_repository)(&repository, &token)?;
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        keep(app, &tx, user, &repository, Some(&token))?;
+        keep(app, &tx, &user, &repository, Some(&token))?;
         tx.commit()?;
         Ok(Json(load(&conn)?))
     })
@@ -96,7 +96,7 @@ pub async fn save(State(app): State<Shared>, Extension(user): Extension<User>, B
 
 /// Saves where the backups go, and makes the key pair with the first repository. Without a token they go through the
 /// GitHub App, so a token saved before is dropped.
-pub fn keep(app: &App, tx: &Connection, user: User, repository: &str, token: Option<&str>) -> Result<(), ApiError> {
+pub fn keep(app: &App, tx: &Connection, user: &User, repository: &str, token: Option<&str>) -> Result<(), ApiError> {
     let sealed = token.map(|t| vault::seal(app, tx, TOKEN, t.as_bytes())).transpose()?;
     let made: bool = tx.query_row("SELECT backup_identity IS NOT NULL FROM settings", [], |r| r.get(0))?;
     let (identity, recipient) = match made {
@@ -126,7 +126,7 @@ pub async fn key(State(app): State<Shared>, Extension(user): Extension<User>) ->
         let Some(sealed) = sealed else { return Err(ApiError::conflict("backups_not_set", "Connect a repository first. The key is made then.")) };
         let text = Zeroizing::new(vault::open(app, &tx, IDENTITY, &sealed)?);
         let identity: Identity = std::str::from_utf8(&text).ok().and_then(|t| t.parse().ok()).ok_or_else(|| ApiError::internal("read the backup key", "it is damaged"))?;
-        let (by, now) = (deploy::actor(&tx, user)?, app.now());
+        let (by, now) = (deploy::actor(&tx, &user)?, app.now());
         tx.execute("UPDATE settings SET backup_key_read_at = ?, backup_key_read_by = ?", params![now, by])?;
         tell(&tx, &by, "the private key was downloaded", now)?;
         tx.commit()?;

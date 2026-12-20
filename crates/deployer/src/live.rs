@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use temuku_link::{lost, read, too_much, Door, End, Message, Socket, SILENCE};
-use temuku_proto::deploy::{FromDeployer, JobResult, ToDeployer, MAX_DEPLOY_MESSAGE};
+use temuku_proto::deploy::{FromDeployer, Job, JobResult, ToDeployer, MAX_DEPLOY_MESSAGE};
 
 pub const DOOR: Door = Door {
     path: "/api/deployer/live",
@@ -143,7 +143,7 @@ fn take(d: &Arc<Deployer>, streams: &mut Streams, text: &str) {
         // Without the reason of the parser, which can hold a value.
         Err(_) => {
             eprintln!("the hub sent a message that this version does not know");
-            let job = serde_json::from_str::<serde_json::Value>(text).ok().and_then(|v| v["job"].as_i64());
+            let job = serde_json::from_str::<serde_json::Value>(text).ok().and_then(|v| serde_json::from_value::<Job>(v["job"].clone()).ok());
             if let Some(job) = job {
                 let message = "The deployer on the server does not understand this job. Update it with its install command.".into();
                 d.hub.send(&FromDeployer::Done(JobResult { runtime: None, job, ok: false, message, digest: None, warnings: vec![] }));

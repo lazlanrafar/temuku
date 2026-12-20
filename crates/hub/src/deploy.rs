@@ -14,7 +14,7 @@ use rusqlite::{params, types::Type, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
-use temuku_proto::deploy::{check, Action, AppState, AppStatus, CronJob, JobResult, MountedFile, Restart, Spec, Step, ToDeployer, Volume};
+use temuku_proto::deploy::{check, Action, AppState, AppStatus, CronJob, Job, JobResult, MountedFile, Restart, Spec, Step, ToDeployer, Volume};
 
 /// Waiting this long without a deployer, or running this long, ends in `failed`.
 const MAX_WAIT: i64 = 15 * 60;
@@ -156,9 +156,9 @@ fn check_mounts(config: &Config, files: &[String]) -> Result<(), ApiError> {
 // ---- apps
 
 pub struct Row {
-    pub id: i64,
-    pub project_id: i64,
-    pub server_id: i64,
+    pub id: String,
+    pub project_id: String,
+    pub server_id: String,
     project: String,
     pub name: String,
     /// The name for the deployer.
@@ -171,7 +171,7 @@ pub struct Row {
     pub file_paths: Vec<String>,
     pub changes: Vec<Change>,
     pub status: String,
-    pub current_id: Option<i64>,
+    pub current_id: Option<String>,
     token_expires_at: Option<i64>,
     token_last_used: Option<i64>,
     x: i64,
@@ -184,6 +184,9 @@ pub struct Row {
     address: Option<String>,
     /// What the serving image runs, as its deployer read it: one of `RUNTIMES`.
     pub runtime: Option<String>,
+    /// The old number of an app from before the ids were CUID2s, or its id: names made outside the hub, such as backup
+    /// tags, keep it.
+    pub named_as: String,
 }
 
 impl Row {
@@ -198,7 +201,8 @@ impl Row {
 }
 
 const APPS: &str = "SELECT a.id, s.project_id, a.server_id, p.name, s.name, a.slug, a.image, a.tag, a.config, s.env_keys, s.refs, a.file_paths, a.changes,
-    a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision, a.exit_code, a.managed, a.address, a.runtime
+    a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision, a.exit_code, a.managed, a.address, a.runtime,
+    coalesce(CAST(s.old_id AS TEXT), s.id)
     FROM deploy_apps a JOIN services s ON s.id = a.id JOIN projects p ON p.id = s.project_id";
 
 pub fn parsed<T: DeserializeOwned>(r: &rusqlite::Row, column: usize) -> rusqlite::Result<T> {
@@ -233,6 +237,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         managed: r.get(22)?,
         address: r.get(23)?,
         runtime: r.get(24)?,
+        named_as: r.get(25)?,
     })
 }
 
@@ -241,8 +246,7 @@ fn no_app() -> ApiError {
 }
 
 /// The one way to an app for every route of a browser. An app on a server the user may not see answers like one that does not exist.
-pub fn find(conn: &Connection, user: User, id: &str) -> Result<Row, ApiError> {
-    let id: i64 = id.parse().map_err(|_| no_app())?;
+pub fn find(conn: &Connection, user: &User, id: &str) -> Result<Row, ApiError> {
     conn.prepare_cached(&format!("{APPS} WHERE a.id = ?1 AND (?2 IS NULL OR a.server_id IN (SELECT server_id FROM visible WHERE user_id = ?2))"))?
         .query_row(params![id, user.viewer()], row)
         .optional()?
@@ -257,26 +261,26 @@ pub fn find_by_token(conn: &Connection, hash: &[u8; 32], now: i64) -> Result<Row
         .ok_or_else(|| ApiError::unauthorized("invalid_token", "The deploy token is unknown, revoked or expired. Create a new one on the page of the app."))
 }
 
-pub fn by_id(conn: &Connection, id: i64) -> rusqlite::Result<Option<Row>> {
-    conn.prepare_cached(&format!("{APPS} WHERE a.id = ?"))?.query_row([id], row).optional()
+pub fn by_id(conn: &Connection, id: &str) -> rusqlite::Result<Option<Row>> {
+    conn.prepare_cached(&format!("{APPS} WHERE a.id = ?"))?.query_row([&id], row).optional()
 }
 
 /// The app by the name that its deployer knows.
-pub fn by_slug(conn: &Connection, server: i64, slug: &str) -> rusqlite::Result<Option<Row>> {
+pub fn by_slug(conn: &Connection, server: &str, slug: &str) -> rusqlite::Result<Option<Row>> {
     conn.prepare_cached(&format!("{APPS} WHERE a.server_id = ? AND a.slug = ?"))?.query_row(params![server, slug], row).optional()
 }
 
 /// The apps of one server, or of every server the viewer may see.
-pub fn list(conn: &Connection, viewer: Option<i64>, server: Option<i64>) -> rusqlite::Result<Vec<Row>> {
+pub fn list(conn: &Connection, viewer: Option<&str>, server: Option<&str>) -> rusqlite::Result<Vec<Row>> {
     conn.prepare_cached(&format!(
         "{APPS} WHERE (?1 IS NULL OR a.server_id IN (SELECT server_id FROM visible WHERE user_id = ?1)) AND (?2 IS NULL OR a.server_id = ?2) ORDER BY p.name, s.name"
     ))?
-    .query_map([viewer, server], row)?
+    .query_map([&viewer, &server], row)?
     .collect()
 }
 
-pub fn of_project(conn: &Connection, project: i64) -> rusqlite::Result<Vec<Row>> {
-    conn.prepare_cached(&format!("{APPS} WHERE s.project_id = ? ORDER BY s.name"))?.query_map([project], row)?.collect()
+pub fn of_project(conn: &Connection, project: &str) -> rusqlite::Result<Vec<Row>> {
+    conn.prepare_cached(&format!("{APPS} WHERE s.project_id = ? ORDER BY s.name"))?.query_map([&project], row)?.collect()
 }
 
 #[derive(Serialize)]
@@ -326,16 +330,16 @@ struct Token {
 
 /// What a browser gets. Only an admin sees the config, so `admin` is never true for something that is sent to everybody.
 pub fn view(conn: &Connection, app: Row, admin: bool, names: &Names) -> Result<DeployApp, ApiError> {
-    let current = app.current_id.map(|id| deploy(conn, app.id, id)).transpose()?.flatten();
-    let latest = conn.prepare_cached(&format!("{DEPLOYS} WHERE d.app_id = ? ORDER BY d.id DESC LIMIT 1"))?.query_row([app.id], deploy_row).optional()?;
+    let current = app.current_id.as_ref().map(|id| deploy(conn, &app.id, id)).transpose()?.flatten();
+    let latest = conn.prepare_cached(&format!("{DEPLOYS} WHERE d.app_id = ? ORDER BY d.created_at DESC, d.rowid DESC LIMIT 1"))?.query_row([&app.id], deploy_row).optional()?;
     Ok(DeployApp {
-        id: app.id.to_string(),
-        project_id: app.project_id.to_string(),
-        server_id: app.server_id.to_string(),
+        uses: names.uses(&app.id, &app.refs),
+        id: app.id,
+        project_id: app.project_id,
+        server_id: app.server_id,
         x: app.x,
         y: app.y,
         volumes: app.config.volumes.iter().map(|v| v.name.clone()).collect(),
-        uses: names.uses(app.id, &app.refs),
         name: app.name,
         slug: app.slug,
         image: app.image,
@@ -361,33 +365,33 @@ pub fn view(conn: &Connection, app: Row, admin: bool, names: &Names) -> Result<D
 }
 
 /// Tells every browser that may see the server. Call it after the change is committed.
-pub fn publish(app: &App, conn: &Connection, id: i64) -> Result<(), ApiError> {
+pub fn publish(app: &App, conn: &Connection, id: &str) -> Result<(), ApiError> {
     if let Some(row) = by_id(conn, id)? {
-        let server = row.server_id;
-        send(app, server, &view_one(conn, row, false)?)?;
+        let server = row.server_id.clone();
+        send(app, &server, &view_one(conn, row, false)?)?;
     }
     Ok(())
 }
 
 /// Every app the viewer may see, for a browser that missed events.
-pub fn events(app: &App, viewer: Option<i64>) -> Result<Vec<String>, ApiError> {
+pub fn events(app: &App, viewer: Option<&str>) -> Result<Vec<String>, ApiError> {
     let conn = app.conn();
     let rows = list(&conn, viewer, None)?;
-    let servers: Vec<i64> = rows.iter().map(|row| row.server_id).collect();
-    servers.into_iter().zip(views(&conn, rows, false)?).map(|(server, view)| event(server, &view)).collect()
+    let servers: Vec<String> = rows.iter().map(|row| row.server_id.clone()).collect();
+    servers.into_iter().zip(views(&conn, rows, false)?).map(|(server, view)| event(&server, &view)).collect()
 }
 
 fn view_one(conn: &Connection, row: Row, admin: bool) -> Result<DeployApp, ApiError> {
-    let names = projects::names(conn, row.project_id)?;
+    let names = projects::names(conn, &row.project_id)?;
     view(conn, row, admin, &names)
 }
 
-pub fn read(app: &App, user: User, id: &str) -> Result<DeployApp, ApiError> {
+pub fn read(app: &App, user: &User, id: &str) -> Result<DeployApp, ApiError> {
     let conn = app.conn();
     view_one(&conn, find(&conn, user, id)?, user.admin)
 }
 
-pub fn on_server(conn: &Connection, server: i64, admin: bool) -> Result<Vec<DeployApp>, ApiError> {
+pub fn on_server(conn: &Connection, server: &str, admin: bool) -> Result<Vec<DeployApp>, ApiError> {
     views(conn, list(conn, None, Some(server))?, admin)
 }
 
@@ -395,25 +399,25 @@ pub fn on_server(conn: &Connection, server: i64, admin: bool) -> Result<Vec<Depl
 fn views(conn: &Connection, rows: Vec<Row>, admin: bool) -> Result<Vec<DeployApp>, ApiError> {
     let mut known = HashMap::new();
     for row in &rows {
-        if let Entry::Vacant(new) = known.entry(row.project_id) {
-            new.insert(projects::names(conn, row.project_id)?);
+        if let Entry::Vacant(new) = known.entry(row.project_id.clone()) {
+            new.insert(projects::names(conn, &row.project_id)?);
         }
     }
     rows.into_iter().map(|row| { let names = &known[&row.project_id]; view(conn, row, admin, names) }).collect()
 }
 
-fn event(server: i64, view: &DeployApp) -> Result<String, ApiError> {
-    serde_json::to_string(&json!({ "server_id": server.to_string(), "app": view })).map_err(|e| ApiError::internal("event", e))
+fn event(server: &str, view: &DeployApp) -> Result<String, ApiError> {
+    serde_json::to_string(&json!({ "server_id": server, "app": view })).map_err(|e| ApiError::internal("event", e))
 }
 
-fn send(app: &App, server: i64, view: &DeployApp) -> Result<(), ApiError> {
+fn send(app: &App, server: &str, view: &DeployApp) -> Result<(), ApiError> {
     // An error only means that no browser is listening.
-    let _ = app.events.send(live::Event::Deploy { id: server, json: event(server, view)?.into() });
+    let _ = app.events.send(live::Event::Deploy { id: server.into(), json: event(server, view)?.into() });
     Ok(())
 }
 
-pub fn need_deployer(conn: &Connection, server: i64) -> Result<(), ApiError> {
-    match conn.prepare_cached("SELECT 1 FROM deployers WHERE server_id = ?")?.exists([server])? {
+pub fn need_deployer(conn: &Connection, server: &str) -> Result<(), ApiError> {
+    match conn.prepare_cached("SELECT 1 FROM deployers WHERE server_id = ?")?.exists([&server])? {
         true => Ok(()),
         false => Err(ApiError::conflict("no_deployer", "This server has no deployer yet. Run its install command first.")),
     }
@@ -426,8 +430,18 @@ const NEW_FIELDS_SINCE: &str = "0.6.1";
 /// The first version of the deployer that hides an app from search engines.
 const NOINDEX_SINCE: &str = "1.0.1";
 
+/// The first version of the deployer that takes a CUID2 as the job. An older one refuses every job with one.
+const CUID_JOBS_SINCE: &str = "1.1.0";
+
+fn takes_cuid_jobs(conn: &Connection, server: &str) -> Result<(), ApiError> {
+    match older_than(conn, server, CUID_JOBS_SINCE)? {
+        true => Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for this hub. Update it with its install command, then try again.")),
+        false => Ok(()),
+    }
+}
+
 /// An older deployer would refuse the whole spec. Unknown until the deployer said hello, and asked again before it runs.
-fn fits(conn: &Connection, server: i64, spec: &Spec) -> Result<(), ApiError> {
+fn fits(conn: &Connection, server: &str, spec: &Spec) -> Result<(), ApiError> {
     if spec.uses_new_fields() && outdated(conn, server)? {
         return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for a pre-deploy command, a start command, a restart policy, scheduled jobs or a database that Temuku runs. Update it with its install command, or take those settings out."));
     }
@@ -438,13 +452,13 @@ fn fits(conn: &Connection, server: i64, spec: &Spec) -> Result<(), ApiError> {
 }
 
 /// Whether the deployer of the server is known to be older than the new fields.
-pub fn outdated(conn: &Connection, server: i64) -> Result<bool, ApiError> {
+pub fn outdated(conn: &Connection, server: &str) -> Result<bool, ApiError> {
     older_than(conn, server, NEW_FIELDS_SINCE)
 }
 
 /// Whether the deployer of the server is known to be older than `since`.
-pub fn older_than(conn: &Connection, server: i64, since: &str) -> Result<bool, ApiError> {
-    let version: Option<String> = conn.prepare_cached("SELECT version FROM deployers WHERE server_id = ?")?.query_row([server], |r| r.get(0)).optional()?.flatten();
+pub fn older_than(conn: &Connection, server: &str, since: &str) -> Result<bool, ApiError> {
+    let version: Option<String> = conn.prepare_cached("SELECT version FROM deployers WHERE server_id = ?")?.query_row([&server], |r| r.get(0)).optional()?.flatten();
     // One of the same version as the hub is built from the same source.
     Ok(version.is_some_and(|v| monitor::older(&v, since) && monitor::older(&v, crate::VERSION)))
 }
@@ -464,15 +478,15 @@ pub fn check_tag(tag: &str) -> Result<(), ApiError> {
 }
 
 /// Makes the service `id` an app.
-pub fn create(conn: &Connection, project: &Project, id: i64, name: &str, image: &str, tag: Option<&str>, config: &Config) -> Result<(), ApiError> {
+pub fn create(conn: &Connection, project: &Project, id: &str, name: &str, image: &str, tag: Option<&str>, config: &Config) -> Result<(), ApiError> {
     let slug = format!("{}-{name}", project.name);
     if !check::name(&slug) {
         return Err(ApiError::bad("invalid_name", "The names of the project and the app may have at most 39 characters together."));
     }
     check_image(image)?;
     tag.map_or(Ok(()), check_tag)?;
-    let server = project.server_id;
-    let count: i64 = conn.query_row("SELECT count(*) FROM deploy_apps WHERE server_id = ?", [server], |r| r.get(0))?;
+    let server = project.server_id.clone();
+    let count: i64 = conn.query_row("SELECT count(*) FROM deploy_apps WHERE server_id = ?", [server.clone()], |r| r.get(0))?;
     if count >= MAX_APPS as i64 {
         return Err(ApiError::conflict("too_many_apps", "A server can have at most 100 apps."));
     }
@@ -482,7 +496,7 @@ pub fn create(conn: &Connection, project: &Project, id: i64, name: &str, image: 
             true => ApiError::conflict("name_taken", &format!("Another app on this server already runs as {slug}. Choose another name.")),
             false => e.into(),
         })?;
-    set_domains(conn, server, id, &config.domains)
+    set_domains(conn, &server, id, &config.domains)
 }
 
 /// Only people call this and `set_secrets`, so agents may try again afterwards.
@@ -495,20 +509,20 @@ pub fn configure(conn: &Connection, app: &Row, image: &str, tag: Option<&str>, c
         "UPDATE deploy_apps SET image = ?, tag = ?, config = ?, revision = revision + 1, agent_failures = 0 WHERE id = ?",
         params![image, tag, monitor::to_json(config)?, app.id],
     )?;
-    set_domains(conn, app.server_id, app.id, &config.domains)
+    set_domains(conn, &app.server_id, &app.id, &config.domains)
 }
 
 pub fn restore(app: &App, conn: &Connection, row: &Row, source: &Source) -> Result<(), ApiError> {
     configure(conn, row, &source.image, Some(&source.tag), &source.config)?;
-    set_secrets(app, conn, row.id, &source.config, &Secrets { env: source.env.clone(), files: source.files.clone() })
+    set_secrets(app, conn, &row.id, &source.config, &Secrets { env: source.env.clone(), files: source.files.clone() })
 }
 
-pub fn free_domains(conn: &Connection, app: i64) -> rusqlite::Result<()> {
-    conn.execute("DELETE FROM deploy_domains WHERE app_id = ?", [app]).map(drop)
+pub fn free_domains(conn: &Connection, app: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM deploy_domains WHERE app_id = ?", [&app]).map(drop)
 }
 
 /// The database checks that a domain is free, so two requests at once cannot both pass.
-fn set_domains(conn: &Connection, server: i64, app: i64, domains: &[String]) -> Result<(), ApiError> {
+fn set_domains(conn: &Connection, server: &str, app: &str, domains: &[String]) -> Result<(), ApiError> {
     free_domains(conn, app)?;
     let mut insert = conn.prepare_cached("INSERT INTO deploy_domains (server_id, domain, app_id) VALUES (?, ?, ?)")?;
     for domain in domains {
@@ -526,14 +540,14 @@ pub fn taken(e: &rusqlite::Error) -> bool {
 }
 
 /// Env and files of an app. `config` is the one they are used with.
-pub fn set_secrets(app: &App, conn: &Connection, id: i64, config: &Config, secrets: &Secrets) -> Result<(), ApiError> {
+pub fn set_secrets(app: &App, conn: &Connection, id: &str, config: &Config, secrets: &Secrets) -> Result<(), ApiError> {
     if secrets.files.len() > 20 || !secrets.files.keys().all(|p| check::mount(p)) {
         return Err(ApiError::bad("invalid_files", "Use at most 20 files with a path like /etc/app/config.yml."));
     }
     let paths: Vec<String> = secrets.files.keys().cloned().collect();
     check_mounts(config, &paths)?;
     conn.execute("UPDATE deploy_apps SET file_paths = ?, revision = revision + 1, agent_failures = 0 WHERE id = ?", params![monitor::to_json(&paths)?, id])?;
-    projects::set_secrets(app, conn, Owner::Service(id), secrets)
+    projects::set_secrets(app, conn, Owner::Service(id.into()), secrets)
 }
 
 // ---- deploys
@@ -567,7 +581,7 @@ const DEPLOYS: &str = "SELECT d.id, d.kind, d.tag, d.digest, d.status, d.step, d
 
 fn deploy_row(r: &rusqlite::Row) -> rusqlite::Result<Deploy> {
     Ok(Deploy {
-        id: r.get::<_, i64>(0)?.to_string(),
+        id: r.get::<_, String>(0)?,
         kind: r.get(1)?,
         tag: r.get(2)?,
         digest: r.get(3)?,
@@ -584,23 +598,26 @@ fn deploy_row(r: &rusqlite::Row) -> rusqlite::Result<Deploy> {
 }
 
 /// A deploy and its app, for somebody who names only the deploy.
-pub fn find_deploy(conn: &Connection, user: User, id: &str) -> Result<(Row, Deploy), ApiError> {
+pub fn find_deploy(conn: &Connection, user: &User, id: &str) -> Result<(Row, Deploy), ApiError> {
     let missing = || ApiError::not_found("This deploy does not exist.");
-    let id: i64 = id.parse().map_err(|_| missing())?;
-    let app: Option<i64> = conn.prepare_cached("SELECT app_id FROM deploys WHERE id = ?")?.query_row([id], |r| r.get(0)).optional()?;
-    let row = find(conn, user, &app.ok_or_else(missing)?.to_string()).map_err(|_| missing())?;
-    let deploy = deploy(conn, row.id, id)?.ok_or_else(missing)?;
+    let app: Option<String> = conn.prepare_cached("SELECT app_id FROM deploys WHERE id = ?")?.query_row([&id], |r| r.get(0)).optional()?;
+    let row = find(conn, user, &app.ok_or_else(missing)?).map_err(|_| missing())?;
+    let deploy = deploy(conn, &row.id, id)?.ok_or_else(missing)?;
     Ok((row, deploy))
 }
 
 /// A deploy of this app. One of another app does not exist here.
-pub fn deploy(conn: &Connection, app: i64, id: i64) -> rusqlite::Result<Option<Deploy>> {
-    conn.prepare_cached(&format!("{DEPLOYS} WHERE d.id = ? AND d.app_id = ?"))?.query_row([id, app], deploy_row).optional()
+pub fn deploy(conn: &Connection, app: &str, id: &str) -> rusqlite::Result<Option<Deploy>> {
+    conn.prepare_cached(&format!("{DEPLOYS} WHERE d.id = ? AND d.app_id = ?"))?.query_row([&id, &app], deploy_row).optional()
 }
 
-pub fn deploys(conn: &Connection, app: i64, before: Option<i64>) -> rusqlite::Result<Vec<Deploy>> {
-    conn.prepare_cached(&format!("{DEPLOYS} WHERE d.app_id = ? AND d.id < ? ORDER BY d.id DESC LIMIT 50"))?
-        .query_map([app, before.unwrap_or(i64::MAX)], deploy_row)?
+/// The newest first. `before` is a deploy of the page before.
+pub fn deploys(conn: &Connection, app: &str, before: Option<&str>) -> rusqlite::Result<Vec<Deploy>> {
+    conn.prepare_cached(&format!(
+        "{DEPLOYS} WHERE d.app_id = ?1 AND (?2 IS NULL OR (d.created_at, d.rowid) < (SELECT created_at, rowid FROM deploys WHERE id = ?2))
+         ORDER BY d.created_at DESC, d.rowid DESC LIMIT 50"
+    ))?
+        .query_map(params![app, before], deploy_row)?
         .collect()
 }
 
@@ -618,12 +635,12 @@ enum Rank {
 /// Who asks for an order.
 pub struct Asker {
     pub by: String,
-    connection: Option<i64>,
+    connection: Option<String>,
 }
 
 impl Asker {
-    pub fn of(conn: &Connection, user: User) -> rusqlite::Result<Self> {
-        Ok(Asker { by: actor(conn, user)?, connection: user.connection })
+    pub fn of(conn: &Connection, user: &User) -> rusqlite::Result<Self> {
+        Ok(Asker { by: actor(conn, user)?, connection: user.connection.clone() })
     }
 
     pub fn ci() -> Self {
@@ -644,32 +661,33 @@ fn rank(agent: bool, by: &str) -> Rank {
 }
 
 /// The order that waits for this app: its id, its kind, and whose it is.
-fn waiting(conn: &Connection, app: i64) -> rusqlite::Result<Option<(i64, String, Rank)>> {
+fn waiting(conn: &Connection, app: &str) -> rusqlite::Result<Option<(String, String, Rank)>> {
     conn.prepare_cached("SELECT id, kind, agent, by FROM deploys WHERE app_id = ? AND status = 'queued'")?
-        .query_row([app], |r| Ok((r.get(0)?, r.get(1)?, rank(r.get(2)?, &r.get::<_, String>(3)?))))
+        .query_row([&app], |r| Ok((r.get(0)?, r.get(1)?, rank(r.get(2)?, &r.get::<_, String>(3)?))))
         .optional()
 }
 
 /// Drops what a connection asked for and what still waits. Returns the apps, for `publish` after the commit.
-pub fn drop_orders(conn: &Connection, connection: i64, now: i64) -> rusqlite::Result<Vec<i64>> {
+pub fn drop_orders(conn: &Connection, connection: &str, now: i64) -> rusqlite::Result<Vec<String>> {
     conn.prepare_cached(
         "UPDATE deploys SET status = 'superseded', message = 'The connection that asked for it ended.', finished_at = ?, spec = NULL
          WHERE connection_id = ? AND agent AND status = 'queued' RETURNING app_id",
     )?
-    .query_map([now, connection], |r| r.get(0))?
+    .query_map(params![now, connection], |r| r.get(0))?
     .collect()
 }
 
 /// Puts a job into the queue, where it takes the place of the one that waits. Every order comes through here.
-fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, asker: &Asker, stored: Option<&Stored>) -> Result<i64, ApiError> {
-    need_deployer(conn, row.server_id)?;
-    stored.map_or(Ok(()), |s| fits(conn, row.server_id, &s.spec))?;
+fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, asker: &Asker, stored: Option<&Stored>) -> Result<String, ApiError> {
+    need_deployer(conn, &row.server_id)?;
+    takes_cuid_jobs(conn, &row.server_id)?;
+    stored.map_or(Ok(()), |s| fits(conn, &row.server_id, &s.spec))?;
     let removing = "SELECT 1 FROM deploys WHERE app_id = ? AND kind = 'remove' AND status IN ('queued', 'running')";
-    if conn.prepare_cached(removing)?.exists([row.id])? {
+    if conn.prepare_cached(removing)?.exists([&row.id])? {
         return Err(ApiError::conflict("being_removed", "This app is being removed."));
     }
     // A person who waits for a stop or a rollback must not get a new version in its place.
-    if let Some((_, waits, Rank::Person)) = waiting(conn, row.id)? {
+    if let Some((_, waits, Rank::Person)) = waiting(conn, &row.id)? {
         match asker.rank() {
             Rank::Agent => {
                 let message = "A person asked for something else on this app, and it still waits. Look at list_deploys, and try again after it or ask your user.";
@@ -688,15 +706,15 @@ fn enqueue(app: &App, conn: &Connection, row: &Row, kind: &str, tag: &str, asker
     let now = app.now();
     conn.execute(
         "UPDATE deploys SET status = 'superseded', message = 'A newer one took its place.', finished_at = ?, spec = NULL WHERE app_id = ? AND status = 'queued'",
-        [now, row.id],
+        params![now, row.id],
     )?;
-    let id = conn
-        .prepare_cached("INSERT INTO deploys (app_id, kind, tag, by, agent, connection_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")?
-        .insert(params![row.id, kind, tag, asker.by, asker.connection.is_some(), asker.connection, now])?;
+    let id: String = conn
+        .prepare_cached("INSERT INTO deploys (app_id, kind, tag, by, agent, connection_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id")?
+        .query_row(params![row.id, kind, tag, asker.by, asker.connection.is_some(), asker.connection, now], |r| r.get(0))?;
     if let Some(stored) = stored {
-        store(app, conn, id, stored)?;
+        store(app, conn, &id, stored)?;
     }
-    forget(conn, row.id)?;
+    forget(conn, &row.id)?;
     Ok(id)
 }
 
@@ -719,16 +737,22 @@ pub struct Source {
     pub files: BTreeMap<String, String>,
 }
 
-pub fn store(app: &App, conn: &Connection, id: i64, stored: &Stored) -> Result<(), ApiError> {
-    let sealed = vault::seal(app, conn, &format!("deploys/{id}/spec"), monitor::to_json(stored)?.as_bytes())?;
+/// The place of a sealed spec names the old number of a deploy from before the ids were CUID2s.
+pub(crate) fn spec_place(conn: &Connection, id: &str) -> rusqlite::Result<String> {
+    let sealed_as: Option<String> = conn.prepare_cached("SELECT coalesce(CAST(old_id AS TEXT), id) FROM deploys WHERE id = ?")?.query_row([&id], |r| r.get(0)).optional()?;
+    Ok(format!("deploys/{}/spec", sealed_as.as_deref().unwrap_or(id)))
+}
+
+pub fn store(app: &App, conn: &Connection, id: &str, stored: &Stored) -> Result<(), ApiError> {
+    let sealed = vault::seal(app, conn, &spec_place(conn, id)?, monitor::to_json(stored)?.as_bytes())?;
     conn.execute("UPDATE deploys SET spec = ? WHERE id = ?", params![sealed, id])?;
     Ok(())
 }
 
-pub fn stored(app: &App, conn: &Connection, id: i64) -> Result<Option<Stored>, ApiError> {
-    let sealed: Option<Option<Vec<u8>>> = conn.prepare_cached("SELECT spec FROM deploys WHERE id = ?")?.query_row([id], |r| r.get(0)).optional()?;
+pub fn stored(app: &App, conn: &Connection, id: &str) -> Result<Option<Stored>, ApiError> {
+    let sealed: Option<Option<Vec<u8>>> = conn.prepare_cached("SELECT spec FROM deploys WHERE id = ?")?.query_row([&id], |r| r.get(0)).optional()?;
     let Some(sealed) = sealed.flatten() else { return Ok(None) };
-    let plain = vault::open(app, conn, &format!("deploys/{id}/spec"), &sealed)?;
+    let plain = vault::open(app, conn, &spec_place(conn, id)?, &sealed)?;
     serde_json::from_slice(&plain).map(Some).map_err(|_| ApiError::internal("stored deploy", "not readable"))
 }
 
@@ -782,7 +806,7 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
 }
 
 /// Every value that the containers of an app may know: what it was deployed with, and what is saved now.
-pub fn hidden(app: &App, conn: &Connection, id: i64) -> Result<Hidden, ApiError> {
+pub fn hidden(app: &App, conn: &Connection, id: &str) -> Result<Hidden, ApiError> {
     let row = by_id(conn, id)?.ok_or_else(no_app)?;
     // Whoever sees the app reads these names and its domains anyway; a role, database or host named alike would turn them into holes.
     let names: Vec<&str> = [&row.project, &row.name, &row.slug].into_iter().chain(&row.config.domains).map(String::as_str).collect();
@@ -792,25 +816,25 @@ pub fn hidden(app: &App, conn: &Connection, id: i64) -> Result<Hidden, ApiError>
         stored.spec.env.iter().chain(&stored.borrowed).filter(|(_, value)| secret(value)).for_each(|(key, value)| hidden.value(key, value));
         stored.spec.files.iter().for_each(|file| hidden.file(&file.path, &file.content));
     };
-    let deploys: Vec<i64> = conn
+    let deploys: Vec<String> = conn
         .prepare_cached("SELECT id FROM deploys WHERE app_id = ?1 AND spec IS NOT NULL AND (status <> 'succeeded' OR id = ?2)")?
         .query_map(params![id, row.current_id], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     for id in deploys {
-        stored(app, conn, id)?.map(&mut add);
+        stored(app, conn, &id)?.map(&mut add);
     }
-    let loaded = projects::load(app, conn, row.project_id)?;
+    let loaded = projects::load(app, conn, &row.project_id)?;
     // A broken reference only means that this value never reached a container.
     let env = references::resolve(&loaded.scope, &row.name).into_iter().filter_map(|(key, value)| Some((key, value.ok()?)));
     env.chain(references::borrowed(&loaded.scope, &row.name)).filter(|(_, value)| secret(value)).for_each(|(key, value)| hidden.value(&key, &value));
-    loaded.files.get(&id).into_iter().flatten().for_each(|(path, content)| hidden.file(path, content));
+    loaded.files.get(id).into_iter().flatten().for_each(|(path, content)| hidden.file(path, content));
     Ok(hidden)
 }
 
 /// Asks for a deploy and returns it, and whether it is a new one. The tag becomes the one the app wants.
 /// With `again` the same deploy is not started twice: CI may ask again when its first answer got lost.
 /// One that waits then belongs to the highest of those who asked for it, so that nobody below can replace or drop it.
-pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag: &str, asker: &Asker, again: bool) -> Result<(i64, bool), ApiError> {
+pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag: &str, asker: &Asker, again: bool) -> Result<(String, bool), ApiError> {
     check_tag(tag)?;
     // The same tag brings the newest image of its major version, another tag could bring a major that the data does not fit.
     if row.managed.is_some() && row.tag.as_deref() != Some(tag) {
@@ -819,15 +843,15 @@ pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag:
     crate::tenants::check_ready(loaded, row)?;
     let new = build(row, loaded, tag)?;
     if again {
-        let open: Vec<i64> = conn
-            .prepare_cached("SELECT id FROM deploys WHERE app_id = ? AND kind = 'deploy' AND tag = ? AND status IN ('queued', 'running') ORDER BY id DESC")?
+        let open: Vec<String> = conn
+            .prepare_cached("SELECT id FROM deploys WHERE app_id = ? AND kind = 'deploy' AND tag = ? AND status IN ('queued', 'running') ORDER BY created_at DESC, rowid DESC")?
             .query_map(params![row.id, tag], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
-        let next = waiting(conn, row.id)?.map(|(id, _, of)| (id, of < asker.rank()));
+        let next = waiting(conn, &row.id)?.map(|(id, _, of)| (id, of < asker.rank()));
         for id in open {
-            let same = stored(app, conn, id)?.is_some_and(|old| old.spec == new.spec);
-            match next {
-                Some((next, true)) if same && next == id => {
+            let same = stored(app, conn, &id)?.is_some_and(|old| old.spec == new.spec);
+            match &next {
+                Some((next, true)) if same && *next == id => {
                     conn.execute("UPDATE deploys SET by = ?, agent = ?, connection_id = ? WHERE id = ?", params![asker.by, asker.connection.is_some(), asker.connection, id])?;
                     return Ok((id, true));
                 }
@@ -840,17 +864,17 @@ pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag:
     }
     let id = enqueue(app, conn, row, "deploy", tag, asker, Some(&new))?;
     conn.execute("UPDATE deploy_apps SET tag = ? WHERE id = ?", params![tag, row.id])?;
-    if let Some(row) = by_id(conn, row.id)? {
+    if let Some(row) = by_id(conn, &row.id)? {
         projects::refresh_app(app, conn, &row, loaded)?;
     }
     Ok((id, true))
 }
 
 /// When it works, the app's own config becomes that of the version, so that nothing waits that would bring the newer one back.
-pub fn ask_rollback(app: &App, conn: &Connection, row: &Row, to: &str, asker: &Asker) -> Result<i64, ApiError> {
-    let id: i64 = to.parse().unwrap_or_default();
+pub fn ask_rollback(app: &App, conn: &Connection, row: &Row, to: &str, asker: &Asker) -> Result<String, ApiError> {
+    let id = to;
     let cannot = || ApiError::conflict("cannot_roll_back", "This deploy cannot be brought back. Choose one that worked and is still kept.");
-    let old = deploy(conn, row.id, id)?.filter(|d| d.can_roll_back).ok_or_else(cannot)?;
+    let old = deploy(conn, &row.id, id)?.filter(|d| d.can_roll_back).ok_or_else(cannot)?;
     let mut stored = stored(app, conn, id)?.ok_or_else(cannot)?;
     for domain in &stored.spec.domains {
         let used = "SELECT 1 FROM deploy_domains WHERE server_id = ? AND domain = ? AND app_id <> ?";
@@ -862,8 +886,8 @@ pub fn ask_rollback(app: &App, conn: &Connection, row: &Row, to: &str, asker: &A
     enqueue(app, conn, row, "rollback", &old.tag, asker, Some(&stored))
 }
 
-pub fn ask_action(app: &App, conn: &Connection, row: &Row, kind: &str, asker: &Asker) -> Result<i64, ApiError> {
-    let tag = row.current_id.map(|id| deploy(conn, row.id, id)).transpose()?.flatten().map(|d| d.tag);
+pub fn ask_action(app: &App, conn: &Connection, row: &Row, kind: &str, asker: &Asker) -> Result<String, ApiError> {
+    let tag = row.current_id.as_ref().map(|id| deploy(conn, &row.id, id)).transpose()?.flatten().map(|d| d.tag);
     if kind != "remove" {
         if tag.is_none() {
             return Err(ApiError::conflict("not_deployed", "This app was never deployed."));
@@ -871,7 +895,7 @@ pub fn ask_action(app: &App, conn: &Connection, row: &Row, kind: &str, asker: &A
         // That of an agent gives way to a person, and for a stop that of CI too: neither may keep people from stopping an app.
         let lowest = if kind == "stop" { Rank::Person } else { Rank::Ci };
         let stays = |of: Rank| of >= lowest || asker.rank() == Rank::Agent;
-        if waiting(conn, row.id)?.is_some_and(|(_, waits, of)| ["deploy", "rollback"].contains(&waits.as_str()) && stays(of)) {
+        if waiting(conn, &row.id)?.is_some_and(|(_, waits, of)| ["deploy", "rollback"].contains(&waits.as_str()) && stays(of)) {
             return Err(ApiError::conflict("deploy_waiting", "A deploy is waiting and will start this app anew. Try again after it."));
         }
     }
@@ -881,71 +905,81 @@ pub fn ask_action(app: &App, conn: &Connection, row: &Row, kind: &str, asker: &A
 // ---- the queue
 
 /// What the deployer has to do now, as messages. With `again` also what it was told before: it knows jobs that it finished.
-pub fn next_jobs(app: &App, server: i64, again: bool) -> Result<Vec<String>, ApiError> {
+pub fn next_jobs(app: &App, server: &str, again: bool) -> Result<Vec<String>, ApiError> {
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     const OF_SERVER: &str = "app_id IN (SELECT id FROM deploy_apps WHERE server_id = ?1)";
-    let mut ids: Vec<i64> = Vec::new();
+    // A job that ran before the ids were CUID2s keeps its number, which the deployer knows.
+    let mut ids: Vec<String> = Vec::new();
     if again {
         ids = tx
-            .prepare_cached(&format!("SELECT id FROM deploys WHERE status = 'running' AND {OF_SERVER} ORDER BY id"))?
-            .query_map([server], |r| r.get(0))?
+            .prepare_cached(&format!("SELECT id FROM deploys WHERE status = 'running' AND {OF_SERVER} ORDER BY created_at, rowid"))?
+            .query_map([&server], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
     }
-    let started: Vec<i64> = tx
+    let started: Vec<String> = tx
         .prepare_cached(&format!(
             "UPDATE deploys SET status = 'running', started_at = ?2 WHERE status = 'queued' AND {OF_SERVER}
                AND app_id NOT IN (SELECT app_id FROM deploys WHERE status = 'running') RETURNING id"
         ))?
-        .query_map([server, app.now()], |r| r.get(0))?
+        .query_map(params![server, app.now()], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     tx.commit()?;
-    ids.extend(&started);
+    ids.extend(started.iter().cloned());
     let (mut messages, mut broken) = (Vec::new(), Vec::new());
     for id in ids {
-        let (name, kind, app_id, data): (String, String, i64, bool) = conn
-            .prepare_cached("SELECT a.slug, d.kind, a.id, d.with_data FROM deploys d JOIN deploy_apps a ON a.id = d.app_id WHERE d.id = ?")?
-            .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+        let (name, kind, app_id, data, job): (String, String, String, bool, String) = conn
+            .prepare_cached("SELECT a.slug, d.kind, a.id, d.with_data, coalesce(CAST(d.old_id AS TEXT), d.id) FROM deploys d JOIN deploy_apps a ON a.id = d.app_id WHERE d.id = ?")?
+            .query_row([&id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
         let action = match kind.as_str() {
             "restart" => Ok(Action::Restart),
             "stop" => Ok(Action::Stop),
             "start" => Ok(Action::Start),
             "remove" => Ok(Action::Remove { data }),
-            _ => stored(app, &conn, id)
+            _ => stored(app, &conn, &id)
                 .and_then(|s| s.ok_or_else(|| ApiError::internal("stored deploy", "gone")))
                 .and_then(|s| fits(&conn, server, &s.spec).map(|()| Action::Deploy(Box::new(s.spec)))),
         };
+        let action = takes_cuid_jobs(&conn, server).and(action);
         match action {
-            Ok(action) => messages.push(monitor::to_json(&ToDeployer::Run { job: id, app: name, action })?),
+            Ok(action) => messages.push(monitor::to_json(&ToDeployer::Run { job: Job(job), app: name, action })?),
             // One that was told before may still end well.
             Err(_) if !started.contains(&id) => {}
             Err(e) => broken.push((id, e.message)),
         }
-        publish(app, &conn, app_id)?;
+        publish(app, &conn, &app_id)?;
     }
     drop(conn);
     for (id, message) in broken {
-        end(app, server, id, "running", &JobResult { runtime: None, job: id, ok: false, message, digest: None, warnings: Vec::new() }, false)?;
+        end(app, server, &id, "running", &JobResult { runtime: None, job: Job(id.clone()), ok: false, message, digest: None, warnings: Vec::new() }, false)?;
     }
     Ok(messages)
 }
 
-pub fn step(app: &App, server: i64, job: i64, step: Step) -> Result<(), ApiError> {
+/// The deploy of a job: its id, or the old number of one from before the ids were CUID2s.
+fn of_job(conn: &Connection, job: &str) -> rusqlite::Result<String> {
+    let id: Option<String> = conn.prepare_cached("SELECT id FROM deploys WHERE id = ?1 OR old_id = ?1")?.query_row([&job], |r| r.get(0)).optional()?;
+    Ok(id.unwrap_or_else(|| job.into()))
+}
+
+pub fn step(app: &App, server: &str, job: &str, step: Step) -> Result<(), ApiError> {
     let conn = app.conn();
+    let job = of_job(&conn, job)?;
     let name = serde_json::to_value(step).map_err(|e| ApiError::internal("step", e))?;
-    let changed: Option<i64> = conn
+    let changed: Option<String> = conn
         .prepare_cached(
             "UPDATE deploys SET step = ?1 WHERE id = ?2 AND status = 'running' AND step IS NOT ?1
                AND app_id IN (SELECT id FROM deploy_apps WHERE server_id = ?3) RETURNING app_id",
         )?
         .query_row(params![name.as_str(), job, server], |r| r.get(0))
         .optional()?;
-    changed.map_or(Ok(()), |id| publish(app, &conn, id))
+    changed.map_or(Ok(()), |id| publish(app, &conn, &id))
 }
 
 /// The result of a job, perhaps not for the first time.
-pub fn done(app: &App, server: i64, mut result: JobResult) -> Result<(), ApiError> {
+pub fn done(app: &App, server: &str, mut result: JobResult) -> Result<(), ApiError> {
     result.warnings.truncate(10);
+    result.job = Job(of_job(&app.conn(), &result.job)?);
     if without_values(app, server, &mut result).is_err() {
         result.message = "The message of the deployer is not shown, because the hub cannot check it for secret values.".into();
         result.warnings.clear();
@@ -954,29 +988,29 @@ pub fn done(app: &App, server: i64, mut result: JobResult) -> Result<(), ApiErro
     result.warnings = result.warnings.iter().map(|w| plain(w)).collect();
     result.digest = result.digest.filter(|d| check::digest(d));
     result.runtime = result.runtime.filter(|r| temuku_proto::deploy::RUNTIMES.contains(&r.as_str()));
-    if end(app, server, result.job, "running", &result, false)? || !result.ok {
+    if end(app, server, &result.job, "running", &result, false)? || !result.ok {
         return Ok(());
     }
     // A finished deploy does not change any more, but its cleanup can add a warning.
     let conn = app.conn();
-    let changed: Option<i64> = conn
+    let changed: Option<String> = conn
         .prepare_cached(
             "UPDATE deploys SET warnings = ?1 WHERE id = ?2 AND status = 'succeeded' AND warnings <> ?1
                AND app_id IN (SELECT id FROM deploy_apps WHERE server_id = ?3) RETURNING app_id",
         )?
-        .query_row(params![monitor::to_json(&result.warnings)?, result.job, server], |r| r.get(0))
+        .query_row(params![monitor::to_json(&result.warnings)?, result.job.0, server], |r| r.get(0))
         .optional()?;
-    changed.map_or(Ok(()), |id| publish(app, &conn, id))
+    changed.map_or(Ok(()), |id| publish(app, &conn, &id))
 }
 
 /// Docker quotes what it refuses. The message goes to browsers, agents and Telegram, so values leave it here.
-fn without_values(app: &App, server: i64, result: &mut JobResult) -> Result<(), ApiError> {
+fn without_values(app: &App, server: &str, result: &mut JobResult) -> Result<(), ApiError> {
     let conn = app.conn();
     // A deployer that connects repeats its last results. Nothing of one that is known is stored, except new warnings.
     let of_server = "SELECT d.app_id FROM deploys d JOIN deploy_apps a ON a.id = d.app_id
                      WHERE d.id = ? AND a.server_id = ? AND (d.finished_at IS NULL OR d.status = 'succeeded' AND ?)";
-    let Some(id) = conn.prepare_cached(of_server)?.query_row(params![result.job, server, !result.warnings.is_empty()], |r| r.get(0)).optional()? else { return Ok(()) };
-    let hidden = hidden(app, &conn, id)?;
+    let Some(id) = conn.prepare_cached(of_server)?.query_row(params![result.job.0, server, !result.warnings.is_empty()], |r| r.get::<_, String>(0)).optional()? else { return Ok(()) };
+    let hidden = hidden(app, &conn, &id)?;
     // A long message takes a while.
     drop(conn);
     for text in std::iter::once(&mut result.message).chain(&mut result.warnings) {
@@ -987,11 +1021,11 @@ fn without_values(app: &App, server: i64, result: &mut JobResult) -> Result<(), 
 
 /// Ends a job that has the status `from`. False when it has another one or belongs to another server.
 /// With `late` nobody said how it ended: it may serve after all, so it keeps its config.
-fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bool) -> Result<bool, ApiError> {
+fn end(app: &App, server: &str, id: &str, from: &str, result: &JobResult, late: bool) -> Result<bool, ApiError> {
     let mut conn = app.conn();
     let mut tx = conn.transaction()?;
     let status = if result.ok { "succeeded" } else { "failed" };
-    let ended: Option<(i64, String, String, String, bool)> = tx
+    let ended: Option<(String, String, String, String, bool)> = tx
         .prepare_cached(
             "UPDATE deploys SET status = ?1, message = ?2, digest = ?3, warnings = ?4, finished_at = ?5, step = NULL, spec = iif(?1 = 'succeeded' OR ?9, spec, NULL)
              WHERE id = ?6 AND status = ?7 AND app_id IN (SELECT id FROM deploy_apps WHERE server_id = ?8) RETURNING app_id, kind, tag, by, agent",
@@ -1004,7 +1038,7 @@ fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bo
     // A restart or a rollback that works says nothing about the version that an agent keeps trying.
     if agent && (!result.ok || kind == "deploy") {
         let failures = if result.ok { "0" } else { "agent_failures + 1" };
-        tx.execute(&format!("UPDATE deploy_apps SET agent_failures = {failures} WHERE id = ?"), [app_id])?;
+        tx.execute(&format!("UPDATE deploy_apps SET agent_failures = {failures} WHERE id = ?"), [&app_id])?;
     }
     if result.ok {
         let (current, now) = match kind.as_str() {
@@ -1025,7 +1059,7 @@ fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bo
         let back = tx.savepoint()?;
         let done = (|| {
             let stored = stored(app, &back, id)?.ok_or_else(no_app)?;
-            let row = by_id(&back, app_id)?.ok_or_else(no_app)?;
+            let row = by_id(&back, &app_id)?.ok_or_else(no_app)?;
             restore(app, &back, &row, &stored.source)?;
             // Only people let agents try again, so a rollback by an agent keeps its count.
             back.execute("UPDATE deploy_apps SET agent_failures = ? WHERE id = ?", params![row.agent_failures, app_id])?;
@@ -1036,29 +1070,29 @@ fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bo
             restored = true;
         }
     }
-    let row = by_id(&tx, app_id)?.ok_or_else(no_app)?;
-    let (title, project) = (row.title(), row.project_id);
+    let row = by_id(&tx, &app_id)?.ok_or_else(no_app)?;
+    let (title, project) = (row.title(), row.project_id.clone());
     // Its scheduled jobs are those of the version that serves now.
     match (result.ok, kind.as_str()) {
         (true, "deploy" | "rollback") => drop(crate::cron::evaluate(&tx, &row, app.now())?),
         (true, "remove") => {
-            crate::cron::forget(&tx, app_id, app.now())?;
-            crate::backup_runs::forget(&tx, app_id, app.now())?;
+            crate::cron::forget(&tx, &app_id, app.now())?;
+            crate::backup_runs::forget(&tx, &app_id, app.now())?;
         }
         _ => {}
     }
     // Seen before the rows go, so that browsers hear of a removal as the last deploy of the app.
     let last = view_one(&tx, row, false)?;
     if result.ok && kind == "remove" {
-        tx.execute("DELETE FROM services WHERE id = ?", [app_id])?;
+        tx.execute("DELETE FROM services WHERE id = ?", [&app_id])?;
     }
     tx.commit()?;
     // The result is stored. Nothing below may change how the deploy ended.
-    let _ = projects::refresh(app, &conn, project);
+    let _ = projects::refresh(app, &conn, &project);
     send(app, server, &last)?;
     // Browsers load the project again: a removed app is gone, a rollback brought back other variables.
     if result.ok && (kind == "remove" || restored) {
-        projects::changed(app, server, project);
+        projects::changed(app, server, &project);
     }
     app.deployed.send_replace(());
     let what = match (kind.as_str(), result.ok) {
@@ -1070,41 +1104,34 @@ fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bo
         (_, false) => format!("{kind} failed: {}", result.message),
     };
     let _ = tell(&conn, server, Some(&title), &by, &what, status, app.now());
-    let _ = forget(&conn, app_id);
+    let _ = forget(&conn, &app_id);
     Ok(true)
 }
 
 /// Keeps what can be rolled back to, what serves now and what is not finished.
-fn forget(conn: &Connection, app: i64) -> Result<(), ApiError> {
+fn forget(conn: &Connection, app: &str) -> Result<(), ApiError> {
     const CURRENT: &str = "(SELECT current_id FROM deploy_apps WHERE id = ?1)";
     conn.prepare_cached(&format!(
         "UPDATE deploys SET spec = NULL WHERE app_id = ?1 AND spec IS NOT NULL AND status = 'succeeded' AND id IS NOT {CURRENT}
-           AND id NOT IN (SELECT id FROM deploys WHERE app_id = ?1 AND status = 'succeeded' AND spec IS NOT NULL ORDER BY id DESC LIMIT ?2)"
+           AND id NOT IN (SELECT id FROM deploys WHERE app_id = ?1 AND status = 'succeeded' AND spec IS NOT NULL ORDER BY created_at DESC, rowid DESC LIMIT ?2)"
     ))?
-    .execute([app, KEPT_SPECS])?;
+    .execute(params![app, KEPT_SPECS])?;
     // A late one can only turn out to serve until a newer one does.
-    conn.prepare_cached(&format!("UPDATE deploys SET spec = NULL WHERE app_id = ?1 AND spec IS NOT NULL AND status = 'failed' AND id < {CURRENT}"))?.execute([app])?;
+    conn.prepare_cached(&format!(
+        "UPDATE deploys SET spec = NULL WHERE app_id = ?1 AND spec IS NOT NULL AND status = 'failed'
+           AND (created_at, rowid) < (SELECT created_at, rowid FROM deploys WHERE id = {CURRENT})"
+    ))?
+    .execute([&app])?;
     conn.prepare_cached(&format!(
         "DELETE FROM deploys WHERE app_id = ?1 AND finished_at IS NOT NULL AND id IS NOT {CURRENT} AND NOT (status = 'succeeded' AND spec IS NOT NULL)
-           AND id <= (SELECT id FROM deploys WHERE app_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)"
+           AND (created_at, rowid) <= (SELECT created_at, rowid FROM deploys WHERE app_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1 OFFSET ?2)"
     ))?
-    .execute([app, KEPT_DEPLOYS])?;
-    Ok(())
-}
-
-/// A hub that was restored from a backup would give out job numbers again that the deployer already finished, and get the old
-/// results back for new deploys. The limit keeps one deployer from using up all numbers.
-pub fn skip_used_jobs(conn: &Connection, highest: i64) -> rusqlite::Result<()> {
-    let last = conn.query_row("SELECT coalesce(max(seq), 0) FROM sqlite_sequence WHERE name = 'deploys'", [], |r| r.get::<_, i64>(0))?;
-    if highest > last && highest - last <= 1_000_000 {
-        conn.execute("DELETE FROM sqlite_sequence WHERE name = 'deploys'", [])?;
-        conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES ('deploys', ?)", [highest])?;
-    }
+    .execute(params![app, KEPT_DEPLOYS])?;
     Ok(())
 }
 
 /// What the deployer sees on its server. With `all` the list is complete, and an app that is missing from it is unknown, not gone.
-pub fn states(app: &App, server: i64, states: &[AppState], all: bool) -> Result<(), ApiError> {
+pub fn states(app: &App, server: &str, states: &[AppState], all: bool) -> Result<(), ApiError> {
     let conn = app.conn();
     for row in list(&conn, None, Some(server))? {
         let state = states.iter().find(|s| s.app == row.slug);
@@ -1117,14 +1144,14 @@ pub fn states(app: &App, server: i64, states: &[AppState], all: bool) -> Result<
             None => continue,
         };
         // A deploy that took too long has failed for us, but it can still be what serves.
-        let current: Option<i64> = match state.and_then(|s| s.job) {
+        let current: Option<String> = match state.and_then(|s| s.job.as_deref()) {
             Some(job) => conn
-                .prepare_cached("SELECT id FROM deploys WHERE id = ? AND app_id = ? AND kind IN ('deploy', 'rollback') AND status IN ('succeeded', 'failed')")?
-                .query_row([job, row.id], |r| r.get(0))
+                .prepare_cached("SELECT id FROM deploys WHERE (id = ?1 OR old_id = ?1) AND app_id = ?2 AND kind IN ('deploy', 'rollback') AND status IN ('succeeded', 'failed')")?
+                .query_row(params![job, row.id], |r| r.get(0))
                 .optional()?,
             None => None,
         };
-        let current = current.or(row.current_id);
+        let current = current.or(row.current_id.clone());
         let exit_code = state.and_then(|s| s.exit_code).filter(|_| status == "stopped");
         // Shown in a command for the owner's shell, so only an address passes.
         let address = state.and_then(|s| s.address.clone()).filter(|a| a.parse::<std::net::IpAddr>().is_ok());
@@ -1132,9 +1159,9 @@ pub fn states(app: &App, server: i64, states: &[AppState], all: bool) -> Result<
             conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ?, exit_code = ?, address = ? WHERE id = ?")?.execute(params![status, current, exit_code, address, row.id])?;
             if row.current_id != current {
                 // Only what the page shows as waiting depends on it.
-                let _ = projects::refresh(app, &conn, row.project_id);
+                let _ = projects::refresh(app, &conn, &row.project_id);
             }
-            publish(app, &conn, row.id)?;
+            publish(app, &conn, &row.id)?;
         }
     }
     Ok(())
@@ -1142,7 +1169,7 @@ pub fn states(app: &App, server: i64, states: &[AppState], all: bool) -> Result<
 
 /// Ends what takes too long. A server gets the full time again after a restart of the hub, because nobody could report before it.
 pub fn tick(app: &App, now: i64) -> Result<(), ApiError> {
-    let late: Vec<(i64, i64, String)> = {
+    let late: Vec<(String, String, String)> = {
         let conn = app.conn();
         let found = conn
             .prepare_cached(
@@ -1150,12 +1177,12 @@ pub fn tick(app: &App, now: i64) -> Result<(), ApiError> {
                  FROM (SELECT * FROM deploys WHERE status = 'queued' UNION ALL SELECT * FROM deploys WHERE status = 'running' AND ?1 - started_at > ?3) d
                  JOIN deploy_apps a ON a.id = d.app_id LEFT JOIN deployers p ON p.server_id = a.server_id",
             )?
-            .query_map([now, app.started, MAX_RUN], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))?
+            .query_map([now, app.started, MAX_RUN], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))?
             .collect::<Result<Vec<_>, _>>()?;
         found
             .into_iter()
             .filter(|(_, server, status, waits, runs)| match status.as_str() {
-                "queued" => now - waits > MAX_WAIT && !deployer::connected(app, *server),
+                "queued" => now - waits > MAX_WAIT && !deployer::connected(app, server),
                 _ => now - runs > MAX_RUN,
             })
             .map(|(id, server, status, ..)| (id, server, status))
@@ -1166,8 +1193,8 @@ pub fn tick(app: &App, now: i64) -> Result<(), ApiError> {
             "queued" => "The deployer of this server was not connected for 15 minutes. Nothing changed on the server.",
             _ => "The deployer sent no result within 30 minutes. Look at the server: the app page shows what serves once the deployer is connected.",
         };
-        end(app, server, id, &status, &JobResult { runtime: None, job: id, ok: false, message: message.into(), digest: None, warnings: Vec::new() }, status == "running")?;
-        deployer::wake(app, server);
+        end(app, &server, &id, &status, &JobResult { runtime: None, job: Job(id.clone()), ok: false, message: message.into(), digest: None, warnings: Vec::new() }, status == "running")?;
+        deployer::wake(app, &server);
     }
     Ok(())
 }
@@ -1183,16 +1210,20 @@ pub struct Activity {
     what: String,
 }
 
-pub fn activity(conn: &Connection, server: i64, before: Option<i64>) -> rusqlite::Result<Vec<Activity>> {
-    conn.prepare_cached("SELECT id, at, by, app, what FROM deploy_activity WHERE server_id = ? AND id < ? ORDER BY id DESC LIMIT 50")?
-        .query_map([server, before.unwrap_or(i64::MAX)], |r| {
-            Ok(Activity { id: r.get::<_, i64>(0)?.to_string(), at: r.get(1)?, by: r.get(2)?, app: r.get(3)?, what: r.get(4)? })
+/// The newest first. `before` is a line of the page before.
+pub fn activity(conn: &Connection, server: &str, before: Option<&str>) -> rusqlite::Result<Vec<Activity>> {
+    conn.prepare_cached(
+        "SELECT id, at, by, app, what FROM deploy_activity
+         WHERE server_id = ?1 AND (?2 IS NULL OR (at, rowid) < (SELECT at, rowid FROM deploy_activity WHERE id = ?2)) ORDER BY at DESC, rowid DESC LIMIT 50",
+    )?
+        .query_map(params![server, before], |r| {
+            Ok(Activity { id: r.get::<_, String>(0)?, at: r.get(1)?, by: r.get(2)?, app: r.get(3)?, what: r.get(4)? })
         })?
         .collect()
 }
 
 /// How the history names a user, or their agent like `admin through Claude Code`.
-pub fn actor(conn: &Connection, user: User) -> rusqlite::Result<String> {
+pub fn actor(conn: &Connection, user: &User) -> rusqlite::Result<String> {
     conn.query_row(
         "SELECT username || coalesce((SELECT ' through ' || name FROM connections WHERE id = ?), '') FROM users WHERE id = ?",
         params![user.connection, user.id],
@@ -1201,18 +1232,18 @@ pub fn actor(conn: &Connection, user: User) -> rusqlite::Result<String> {
 }
 
 /// Call it in the transaction of the change. `what` holds names, never a value.
-pub fn note(conn: &Connection, server: i64, app: Option<&str>, by: &str, what: &str, now: i64) -> rusqlite::Result<()> {
+pub fn note(conn: &Connection, server: &str, app: Option<&str>, by: &str, what: &str, now: i64) -> rusqlite::Result<()> {
     conn.prepare_cached("INSERT INTO deploy_activity (server_id, at, by, app, what) VALUES (?, ?, ?, ?, ?)")?.execute(params![server, now, by, app, clip(what.into())])?;
     conn.prepare_cached(
         "DELETE FROM deploy_activity WHERE server_id = ?1 AND by = ?2 AND app IS ?3
-           AND id <= (SELECT id FROM deploy_activity WHERE server_id = ?1 AND by = ?2 AND app IS ?3 ORDER BY id DESC LIMIT 1 OFFSET ?4)",
+           AND (at, rowid) <= (SELECT at, rowid FROM deploy_activity WHERE server_id = ?1 AND by = ?2 AND app IS ?3 ORDER BY at DESC, rowid DESC LIMIT 1 OFFSET ?4)",
     )?
     .execute(params![server, by, app, KEPT_ACTIVITY])?;
     Ok(())
 }
 
 /// A message to Telegram and the webhook. Mutes are for alerts: these say what somebody did, so they always go out.
-pub fn tell(conn: &Connection, server: i64, app: Option<&str>, by: &str, what: &str, kind: &str, now: i64) -> rusqlite::Result<()> {
+pub fn tell(conn: &Connection, server: &str, app: Option<&str>, by: &str, what: &str, kind: &str, now: i64) -> rusqlite::Result<()> {
     let name: String = conn.query_row("SELECT name FROM servers WHERE id = ?", [server], |r| r.get(0))?;
     let place = app.map_or(name.clone(), |app| format!("{name}, {app}"));
     let message = clip(format!("{place}: {what} (by {by})"));

@@ -16,7 +16,7 @@ const WATCH_AFTER: i64 = 1800;
 pub const MAX_APPS: usize = 500;
 
 struct Row {
-    id: i64,
+    id: String,
     label: String,
     /// None: nobody decided yet.
     watched: Option<bool>,
@@ -24,7 +24,7 @@ struct Row {
     up_since: i64,
     /// None while it runs. Stops counting at DOWN_AFTER.
     missing_secs: Option<i64>,
-    alert_id: Option<i64>,
+    alert_id: Option<String>,
 }
 
 /// A Coolify app keeps its key over deploys, its container gets a new name each time.
@@ -57,7 +57,7 @@ fn unnamed(g: &Group) -> bool {
 pub fn update(conn: &Connection, server: &Server, report: &Report, now: i64, fresh: bool) -> Result<(), ApiError> {
     if fresh {
         conn.prepare_cached("UPDATE apps SET missing_secs = 0 WHERE server_id = ? AND missing_secs IS NOT NULL AND alert_id IS NULL")?
-            .execute([server.id])?;
+            .execute([server.id.clone()])?;
         conn.prepare_cached("UPDATE apps SET up_since = ? WHERE server_id = ? AND missing_secs IS NULL")?.execute(params![now, server.id])?;
     }
     let present: HashMap<String, (&'static str, String)> = report
@@ -73,7 +73,7 @@ pub fn update(conn: &Connection, server: &Server, report: &Report, now: i64, fre
     let complete = !report.groups.is_empty() && report.groups.len() < MAX_GROUPS && !report.groups.iter().any(unnamed);
     let known: HashMap<String, Row> = conn
         .prepare_cached("SELECT key, id, label, watched, last_seen, up_since, missing_secs, alert_id FROM apps WHERE server_id = ?")?
-        .query_map([server.id], |r| {
+        .query_map([server.id.clone()], |r| {
             let row = Row {
                 id: r.get(1)?,
                 label: r.get(2)?,
@@ -90,7 +90,7 @@ pub fn update(conn: &Connection, server: &Server, report: &Report, now: i64, fre
     for (key, app) in &known {
         let Some((kind, _)) = present.get(key) else { continue };
         if let Some(missing) = app.missing_secs {
-            if let Some(alert) = app.alert_id {
+            if let Some(ref alert) = app.alert_id {
                 let text = format!("{}: {} is running again after {}.", server.name, app.label, duration(now - app.last_seen));
                 alerts::resolve(conn, alert, &text, now)?;
             }
@@ -99,7 +99,7 @@ pub fn update(conn: &Connection, server: &Server, report: &Report, now: i64, fre
             conn.prepare_cached("UPDATE apps SET missing_secs = NULL, alert_id = NULL, last_seen = ?, up_since = ? WHERE id = ?")?
                 .execute(params![now, up_since, app.id])?;
         } else if *kind == "coolify" && app.watched.is_none() && now - app.up_since >= WATCH_AFTER {
-            conn.prepare_cached("UPDATE apps SET watched = 1 WHERE id = ?")?.execute([app.id])?;
+            conn.prepare_cached("UPDATE apps SET watched = 1 WHERE id = ?")?.execute([app.id.clone()])?;
         }
     }
     if complete {
@@ -117,7 +117,7 @@ pub fn update(conn: &Connection, server: &Server, report: &Report, now: i64, fre
     for (key, (kind, label)) in present.iter().filter(|(key, _)| !known.contains_key(*key)) {
         if count < MAX_APPS {
             count += 1;
-        } else if !forget_oldest(conn, server.id)? {
+        } else if !forget_oldest(conn, &server.id)? {
             break;
         }
         conn.prepare_cached("INSERT INTO apps (server_id, key, kind, label, last_seen, up_since) VALUES (?, ?, ?, ?, ?, ?)")?
@@ -149,13 +149,13 @@ fn count_missing(conn: &Connection, server: &Server, app: &Row, step: i64, now: 
 }
 
 /// One-off containers fill the list, so the one that is gone the longest makes room.
-fn forget_oldest(conn: &Connection, server: i64) -> rusqlite::Result<bool> {
+fn forget_oldest(conn: &Connection, server: &str) -> rusqlite::Result<bool> {
     let forgotten = conn
         .prepare_cached(
             "DELETE FROM apps WHERE id = (SELECT id FROM apps WHERE server_id = ? AND watched IS NOT 1 AND missing_secs IS NOT NULL
              ORDER BY last_seen LIMIT 1)",
         )?
-        .execute([server])?;
+        .execute([&server])?;
     Ok(forgotten > 0)
 }
 
@@ -174,7 +174,7 @@ pub struct WatchedApp {
 pub fn list(conn: &Connection, server: &Server) -> rusqlite::Result<Vec<WatchedApp>> {
     let mut apps: Vec<WatchedApp> = conn
         .prepare_cached("SELECT key, kind, label, missing_secs IS NULL, watched IS 1, last_seen, alert_id IS NOT NULL FROM apps WHERE server_id = ?")?
-        .query_map([server.id], |r| {
+        .query_map([server.id.clone()], |r| {
             let (running, seen): (bool, i64) = (r.get(3)?, r.get(5)?);
             Ok(WatchedApp {
                 key: r.get(0)?,
@@ -193,7 +193,7 @@ pub fn list(conn: &Connection, server: &Server) -> rusqlite::Result<Vec<WatchedA
 }
 
 pub fn watch(conn: &Connection, server: &Server, key: &str, watched: bool, now: i64) -> Result<(), ApiError> {
-    let (id, before, alert): (i64, Option<bool>, Option<i64>) = conn
+    let (id, before, alert): (String, Option<bool>, Option<String>) = conn
         .prepare_cached("SELECT id, watched, alert_id FROM apps WHERE server_id = ? AND key = ?")?
         .query_row(params![server.id, key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
         .optional()?
@@ -202,7 +202,7 @@ pub fn watch(conn: &Connection, server: &Server, key: &str, watched: bool, now: 
         return Ok(());
     }
     if let Some(alert) = alert {
-        alerts::resolve_silently(conn, alert, now)?;
+        alerts::resolve_silently(conn, &alert, now)?;
     }
     // An app that is already gone gets the full 5 minutes from here.
     conn.execute(

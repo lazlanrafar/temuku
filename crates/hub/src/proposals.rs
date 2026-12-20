@@ -67,15 +67,15 @@ struct Asked {
 }
 
 /// Makes the change with the functions of the web routes. Returns the app.
-fn carry_out(app: &App, conn: &Connection, user: User, project: i64, id: Option<i64>, wanted: &Wanted) -> Result<i64, ApiError> {
+fn carry_out(app: &App, conn: &Connection, user: &User, project: &str, id: Option<&str>, wanted: &Wanted) -> Result<String, ApiError> {
     let id = match id {
         Some(id) => {
-            let row = deploy::find(conn, user, &id.to_string())?;
+            let row = deploy::find(conn, user, id)?;
             deploy_api::change_settings(app, conn, user, &row, wanted.settings.clone())?;
-            id
+            id.to_string()
         }
         None => {
-            let project = projects::find(conn, user, &project.to_string())?;
+            let project = projects::find(conn, user, project)?;
             projects_api::add_app(app, conn, user, &project, wanted.settings.clone())?
         }
     };
@@ -85,7 +85,7 @@ fn carry_out(app: &App, conn: &Connection, user: User, project: i64, id: Option<
             continue;
         }
         // Read again: the files are checked against the volumes of the new settings.
-        let row = deploy::find(conn, user, &id.to_string())?;
+        let row = deploy::find(conn, user, &id)?;
         let set = part.set.iter().map(|(key, value)| (key.clone(), value.clone().unwrap_or_default())).collect();
         deploy_api::change_secrets(app, conn, user, &row, kind, set, &part.remove)?;
     }
@@ -126,7 +126,7 @@ fn holds(value: &Value, like: fn(&str) -> bool) -> bool {
 }
 
 /// The tool `propose_change`. Its input already fits the schema.
-pub fn propose(app: &App, user: User, args: &Map<String, Value>) -> Result<Value, ApiError> {
+pub fn propose(app: &App, user: &User, args: &Map<String, Value>) -> Result<Value, ApiError> {
     let text = |key: &str| args.get(key).and_then(Value::as_str);
     let mut change = args["change"].as_object().cloned().unwrap_or_default();
     let mut part = |key: &str| deploy_api::quietly::<Part>(change.remove(key).unwrap_or_else(|| json!({})));
@@ -160,16 +160,16 @@ pub fn propose(app: &App, user: User, args: &Map<String, Value>) -> Result<Value
     // Ends without a commit.
     let trial = conn.transaction()?;
     let connection = connections::enter(&trial, &user.session, now)?.need(Right::Propose)?.id;
-    let open: i64 = trial.query_row("SELECT count(*) FROM proposals WHERE connection_id = ? AND status = 'open'", [connection], |r| r.get(0))?;
+    let open: i64 = trial.query_row("SELECT count(*) FROM proposals WHERE connection_id = ? AND status = 'open'", [connection.clone()], |r| r.get(0))?;
     if open >= MAX_OPEN {
         return Err(ApiError::conflict("too_many_proposals", "10 proposals of this connection wait for a decision. Ask your user to look at them first."));
     }
     let before = if new_app { None } else { Some(deploy::find(&trial, user, target)?) };
     let project = match &before {
-        Some(row) => row.project_id,
+        Some(row) => row.project_id.clone(),
         None => projects::find(&trial, user, target)?.id,
     };
-    let id = carry_out(app, &trial, user, project, before.as_ref().map(|row| row.id), &wanted)?;
+    let id = carry_out(app, &trial, user, &project, before.as_ref().map(|row| row.id.clone()).as_deref(), &wanted)?;
     let after = deploy::find(&trial, user, &id.to_string())?;
     drop(trial);
 
@@ -200,18 +200,18 @@ pub fn propose(app: &App, user: User, args: &Map<String, Value>) -> Result<Value
 
     let tx = conn.transaction()?;
     let (by, title) = (actor(&tx, user)?, after.title());
-    let id = tx
+    let id: String = tx
         .prepare_cached(
             "INSERT INTO proposals (connection_id, user_id, by, server_id, project_id, app_id, new_app, title, reason, changes, revision, tag, created_at, expires_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
         )?
-        .insert(params![
+        .query_row(params![
             connection,
             user.id,
             by,
             after.server_id,
             project,
-            before.as_ref().map(|row| row.id),
+            before.as_ref().map(|row| row.id.clone()),
             new_app,
             title,
             reason,
@@ -220,18 +220,19 @@ pub fn propose(app: &App, user: User, args: &Map<String, Value>) -> Result<Value
             before.filter(|_| moves_tag).map(|row| row.tag.unwrap_or_default()),
             now,
             now + OPEN_SECS
-        ])?;
-    let content = vault::seal(app, &tx, &place(id), monitor::to_json(&wanted)?.as_bytes())?;
+        ], |r| r.get(0))?;
+    // A new proposal has no old number.
+    let content = vault::seal(app, &tx, &place(&id), monitor::to_json(&wanted)?.as_bytes())?;
     tx.execute("UPDATE proposals SET content = ? WHERE id = ?", params![content, id])?;
     let names: Vec<&str> = changes.iter().map(|c| c.change.what.as_str()).collect();
-    deploy::note(&tx, after.server_id, Some(&title), &by, &format!("proposal {id}: {}", names.join(", ")), now)?;
+    deploy::note(&tx, &after.server_id, Some(&title), &by, &format!("proposal {id}: {}", names.join(", ")), now)?;
     let page = app.public_url().map_or("Open AI agents in Temuku".into(), |url| format!("{url}/agents/proposals/{id}"));
-    deploy::tell(&tx, after.server_id, Some(&title), &by, &format!("a change is proposed and needs a decision. {page}"), "proposal", now)?;
+    deploy::tell(&tx, &after.server_id, Some(&title), &by, &format!("a change is proposed and needs a decision. {page}"), "proposal", now)?;
     tx.commit()?;
-    publish(app, &conn, id)?;
+    publish(app, &conn, &id)?;
     let left: Vec<&str> = changes.iter().filter(|c| c.open).map(|c| c.change.what.as_str()).collect();
     Ok(json!({
-        "proposal": id.to_string(), "status": "open", "changes": names, "for_the_admin_to_fill_in": left, "page": page,
+        "proposal": id, "status": "open", "changes": names, "for_the_admin_to_fill_in": left, "page": page,
         "next": "Nothing changed yet. Ask your user to decide on that page. Afterwards the change still waits for a deploy.",
     }))
 }
@@ -240,14 +241,14 @@ pub fn propose(app: &App, user: User, args: &Map<String, Value>) -> Result<Value
 const TITLE: &str = "coalesce((SELECT p.name || '/' || s.name FROM services s JOIN projects p ON p.id = s.project_id WHERE s.id = app_id), title)";
 
 /// The tool `get_proposal`. Those of other connections do not exist here.
-pub fn state(app: &App, user: User, id: &str) -> Result<Value, ApiError> {
+pub fn state(app: &App, user: &User, id: &str) -> Result<Value, ApiError> {
     let conn = app.conn();
     settle(app, &conn)?;
     let mut found = conn.prepare_cached(&format!(
         "SELECT {TITLE}, status, note, app_id, changes FROM proposals
          WHERE id = ? AND connection_id = ? AND server_id IN (SELECT server_id FROM visible WHERE user_id = ?)",
     ))?;
-    let found = found.query_row(params![id.parse::<i64>().unwrap_or_default(), user.connection, user.viewer()], |r| {
+    let found = found.query_row(params![id, user.connection, user.viewer()], |r| {
         let changes: Vec<Asked> = deploy::parsed(r, 4)?;
         let status: String = r.get(1)?;
         let next = match status.as_str() {
@@ -259,27 +260,28 @@ pub fn state(app: &App, user: User, id: &str) -> Result<Value, ApiError> {
         };
         Ok(json!({
             "proposal": id, "title": r.get::<_, String>(0)?, "status": status, "note": r.get::<_, Option<String>>(2)?,
-            "app": r.get::<_, Option<i64>>(3)?.map(|id| id.to_string()), "changes": changes.iter().map(|c| &c.change.what).collect::<Vec<_>>(), "next": next,
+            "app": r.get::<_, Option<String>>(3)?, "changes": changes.iter().map(|c| &c.change.what).collect::<Vec<_>>(), "next": next,
         }))
     });
     found.optional()?.ok_or_else(|| ApiError::not_found("This connection made no such proposal."))
 }
 
-fn place(id: i64) -> String {
-    format!("proposals/{id}/content")
+/// `sealed_as` is the old number of a proposal kept from before the ids were CUID2s, or its id.
+fn place(sealed_as: &str) -> String {
+    format!("proposals/{sealed_as}/content")
 }
 
 /// Ends what nobody can approve any more. Everything that reads proposals calls it first, and the ticker does it for the side bar.
 pub fn settle(app: &App, conn: &Connection) -> Result<(), ApiError> {
     // An expired connection is no reason: its user still stands behind what it asked for.
-    let alone: Vec<i64> = conn
+    let alone: Vec<String> = conn
         .prepare_cached(
             "UPDATE proposals SET status = 'rejected', note = iif(user_id IS NULL, 'Its connection was ended.', 'Its user is no longer an admin.'), decided_at = ?1, content = NULL
              WHERE status = 'open' AND expires_at > ?1 AND NOT EXISTS (SELECT 1 FROM users u WHERE u.id = user_id AND u.admin) RETURNING id",
         )?
         .query_map([app.now()], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    let ended: Vec<i64> = conn
+    let ended: Vec<String> = conn
         .prepare_cached(
             "UPDATE proposals SET status = iif(expires_at <= ?1, 'expired', 'outdated'), content = NULL WHERE status = 'open' AND (expires_at <= ?1 OR iif(new_app,
                NOT EXISTS (SELECT 1 FROM projects p WHERE p.id = project_id),
@@ -288,25 +290,25 @@ pub fn settle(app: &App, conn: &Connection) -> Result<(), ApiError> {
         )?
         .query_map([app.now()], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
-    alone.into_iter().chain(ended).try_for_each(|id| publish(app, conn, id))
+    alone.into_iter().chain(ended).try_for_each(|id| publish(app, conn, &id))
 }
 
 /// Tells the admins. Call it after the change is committed.
-fn publish(app: &App, conn: &Connection, id: i64) -> Result<(), ApiError> {
+fn publish(app: &App, conn: &Connection, id: &str) -> Result<(), ApiError> {
     // An error only means that no browser is listening.
     let _ = app.events.send(live::Event::Proposal { json: event(conn, id)?.into() });
     Ok(())
 }
 
-fn event(conn: &Connection, id: i64) -> rusqlite::Result<String> {
+fn event(conn: &Connection, id: &str) -> rusqlite::Result<String> {
     let open: i64 = conn.prepare_cached("SELECT count(*) FROM proposals WHERE status = 'open'")?.query_row([], |r| r.get(0))?;
-    Ok(json!({ "id": id.to_string(), "open": open }).to_string())
+    Ok(json!({ "id": id, "open": open }).to_string())
 }
 
 /// For a browser that missed events.
 pub fn latest(conn: &Connection) -> rusqlite::Result<Option<String>> {
-    let last: Option<i64> = conn.query_row("SELECT max(id) FROM proposals", [], |r| r.get(0))?;
-    last.map(|id| event(conn, id)).transpose()
+    let last: Option<String> = conn.query_row("SELECT id FROM proposals ORDER BY created_at DESC, rowid DESC LIMIT 1", [], |r| r.get(0)).optional()?;
+    last.map(|id| event(conn, &id)).transpose()
 }
 
 // ---- routes, all for admins
@@ -329,7 +331,7 @@ pub struct Proposal {
     decided_at: Option<i64>,
     decided_by: Option<String>,
     #[serde(skip)]
-    key: i64,
+    sealed_as: String,
     #[serde(skip)]
     content: Option<Vec<u8>>,
 }
@@ -338,28 +340,27 @@ impl Proposal {
     fn wanted(&self, app: &App, conn: &Connection) -> Result<Option<Wanted>, ApiError> {
         let Some(content) = &self.content else { return Ok(None) };
         // The error of serde would quote a value.
-        let plain = vault::open(app, conn, &place(self.key), content)?;
+        let plain = vault::open(app, conn, &place(&self.sealed_as), content)?;
         serde_json::from_slice(&plain).map(Some).map_err(|_| ApiError::internal("stored proposal", "not readable"))
     }
 }
 
-fn load(app: &App, conn: &Connection, id: Option<i64>, status: Option<&str>) -> Result<Vec<Proposal>, ApiError> {
+fn load(app: &App, conn: &Connection, id: Option<&str>, status: Option<&str>) -> Result<Vec<Proposal>, ApiError> {
     settle(app, conn)?;
     let mut all: Vec<Proposal> = conn
         .prepare_cached(&format!(
-            "SELECT id, status, by, server_id, project_id, app_id, {TITLE}, reason, new_app, changes, note, created_at, expires_at, decided_at, decided_by, content
-             FROM proposals WHERE (?1 IS NULL OR id = ?1) AND (?2 IS NULL OR status = ?2) ORDER BY id DESC LIMIT 50",
+            "SELECT id, status, by, server_id, project_id, app_id, {TITLE}, reason, new_app, changes, note, created_at, expires_at, decided_at, decided_by, content, coalesce(CAST(old_id AS TEXT), id)
+             FROM proposals WHERE (?1 IS NULL OR id = ?1) AND (?2 IS NULL OR status = ?2) ORDER BY created_at DESC, rowid DESC LIMIT 50",
         ))?
         .query_map(params![id, status], |r| {
-            let key: i64 = r.get(0)?;
             Ok(Proposal {
-                id: key.to_string(),
-                key,
+                id: r.get(0)?,
+                sealed_as: r.get(16)?,
                 status: r.get(1)?,
                 by: r.get(2)?,
-                server_id: r.get::<_, i64>(3)?.to_string(),
-                project_id: r.get::<_, i64>(4)?.to_string(),
-                app_id: r.get::<_, Option<i64>>(5)?.map(|id| id.to_string()),
+                server_id: r.get(3)?,
+                project_id: r.get(4)?,
+                app_id: r.get(5)?,
                 title: r.get(6)?,
                 reason: r.get(7)?,
                 new_app: r.get(8)?,
@@ -389,7 +390,6 @@ fn load(app: &App, conn: &Connection, id: Option<i64>, status: Option<&str>) -> 
 
 fn one(app: &App, conn: &Connection, id: &str) -> Result<Proposal, ApiError> {
     let missing = || ApiError::not_found("This proposal does not exist.");
-    let id = id.parse().map_err(|_| missing())?;
     load(app, conn, Some(id), None)?.pop().ok_or_else(missing)
 }
 
@@ -437,11 +437,10 @@ pub async fn approve(State(app): State<Shared>, Extension(user): Extension<User>
         let mut wanted = proposal.wanted(app, &tx)?.ok_or_else(|| ApiError::internal("stored proposal", "empty"))?;
         wanted.env.fill(filled.values)?;
         wanted.files.fill(filled.files)?;
-        let (project, server) = (proposal.project_id.parse().unwrap_or_default(), proposal.server_id.parse().unwrap_or_default());
-        let target = proposal.app_id.as_ref().and_then(|id| id.parse().ok());
-        let changed = carry_out(app, &tx, user, project, target, &wanted)?;
+        let (project, server) = (proposal.project_id.as_str(), proposal.server_id.as_str());
+        let changed = carry_out(app, &tx, &user, project, proposal.app_id.as_deref(), &wanted)?;
         // A service can have got another name since it was proposed.
-        let env = references::resolve(&projects::load(app, &tx, project)?.scope, &deploy::find(&tx, user, &changed.to_string())?.name);
+        let env = references::resolve(&projects::load(app, &tx, project)?.scope, &deploy::find(&tx, &user, &changed)?.name);
         for (key, value) in env.iter().filter(|(key, _)| wanted.env.set.contains_key(*key)) {
             if let Err(b) = value {
                 let message = format!("{key} needs {}, which {}. Nothing was saved. Correct that first, or reject the proposal.", b.reference, b.why);
@@ -449,14 +448,14 @@ pub async fn approve(State(app): State<Shared>, Extension(user): Extension<User>
             }
         }
         let different = projects::refresh(app, &tx, project)?;
-        tx.execute("UPDATE proposals SET app_id = ? WHERE id = ?", [changed, proposal.key])?;
-        decide(app, &tx, user, &proposal, "approved", None)?;
+        tx.execute("UPDATE proposals SET app_id = ? WHERE id = ?", [&changed, &proposal.id])?;
+        decide(app, &tx, &user, &proposal, "approved", None)?;
         tx.commit()?;
-        for id in different.into_iter().filter(|id| *id != changed).chain([changed]) {
+        for id in different.iter().filter(|id| **id != changed).chain([&changed]) {
             deploy::publish(app, &conn, id)?;
         }
         projects::changed(app, server, project);
-        publish(app, &conn, proposal.key)?;
+        publish(app, &conn, &proposal.id)?;
         // Other proposals for the same app are out of date now.
         one(app, &conn, &id).map(Json)
     })
@@ -479,23 +478,22 @@ pub async fn reject(State(app): State<Shared>, Extension(user): Extension<User>,
         settle(app, &conn)?;
         let tx = conn.transaction()?;
         let proposal = undecided(app, &tx, &id)?;
-        decide(app, &tx, user, &proposal, "rejected", note.as_deref())?;
+        decide(app, &tx, &user, &proposal, "rejected", note.as_deref())?;
         tx.commit()?;
-        publish(app, &conn, proposal.key)?;
+        publish(app, &conn, &proposal.id)?;
         one(app, &conn, &id).map(Json)
     })
     .await
 }
 
 /// The values go with the decision: they are either in the app now or of no use.
-fn decide(app: &App, conn: &Connection, user: User, proposal: &Proposal, status: &str, note: Option<&str>) -> Result<(), ApiError> {
+fn decide(app: &App, conn: &Connection, user: &User, proposal: &Proposal, status: &str, note: Option<&str>) -> Result<(), ApiError> {
     let by = actor(conn, user)?;
     conn.execute(
         "UPDATE proposals SET status = ?, note = ?, decided_at = ?, decided_by = ?, content = NULL WHERE id = ?",
-        params![status, note, app.now(), by, proposal.key],
+        params![status, note, app.now(), by, proposal.id],
     )?;
-    let server = proposal.server_id.parse().unwrap_or_default();
-    deploy::note(conn, server, Some(&proposal.title), &by, &format!("proposal {} of {} {status}", proposal.id, proposal.by), app.now())?;
+    deploy::note(conn, &proposal.server_id, Some(&proposal.title), &by, &format!("proposal {} of {} {status}", proposal.id, proposal.by), app.now())?;
     Ok(())
 }
 

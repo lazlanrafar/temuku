@@ -54,7 +54,7 @@ const items = [
   d('build_cache', 'build cache', 24.8, true), d('log', '/var/log/journal', 3.9), d('container', 'api-k8s0c4w', 0.3), d('folder', '/data/coolify/backups', 18.4), d('folder', '/home', 2.2),
 ]
 const summary = (id: string, name: string, over: Partial<ServerSummary>): ServerSummary => ({
-  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '1.0.3', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
+  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '1.1.0', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
   disk_used: 74 * GB, disk_total: 193 * GB, top: { name: 'Shop / api', cpu_pct: 12.4, mem_bytes: 1420 * MB }, alerts: [], apps_down: [], disk_full_days: null, muted_until: null, thresholds: { ...thresholds }, ...over,
 })
 const empty = { cpu_pct: null, mem_used: null, mem_total: null, disk_used: null, disk_total: null, top: null, agent_version: null, last_seen: null }
@@ -85,7 +85,7 @@ const apps: WatchedApp[] = [
 const sortedApps = () => apps.toSorted((a, b) => Number(a.running) - Number(b.running) || a.label.localeCompare(b.label))
 
 const event = (id: number, s: [string, string], kind: AlertKind, text: string, hours: number, minutes: number | null, subject: string | null = null): AlertEvent => ({
-  id, server_id: s[0], server_name: s[1], kind, subject, message: `${s[1]}: ${text}`, opened_at: now() - hours * 3600, resolved_at: minutes === null ? null : now() - hours * 3600 + minutes * 60, muted: false,
+  id: String(id), server_id: s[0], server_name: s[1], kind, subject, message: `${s[1]}: ${text}`, opened_at: now() - hours * 3600, resolved_at: minutes === null ? null : now() - hours * 3600 + minutes * 60, muted: false,
 })
 const [A, B, C] = [['srv_a', 'coolify-main'], ['srv_b', 'web-1'], ['srv_c', 'backup-sg']] as [string, string][]
 const events: AlertEvent[] = process.env.EMPTY ? [] : [
@@ -95,7 +95,7 @@ const events: AlertEvent[] = process.env.EMPTY ? [] : [
   event(0, A!, 'app', 'app nightly-report is down', 25, null, 'nightly-report'),
   ...Array.from({ length: 170 }, (_, i) => event(i, [A!, B!, C!][i % 3]!, (['mem', 'cpu', 'offline', 'disk_soon'] as const)[i % 4]!, ['RAM 93% used (limit 90%). Largest: Shop / api, 1.4 GB', 'CPU 97% used for 10 minutes (limit 90%)', 'no report for 2 minutes', 'SSD full in about 6 days'][i % 4]!, 27 + i * 9, 4 + i * 7)),
   event(0, A!, 'disk', 'disk 87% used (limit 85%). Largest: shop_postgres-data', 700, null),
-].sort((a, b) => b.opened_at - a.opened_at).map((e, i, all) => ({ ...e, id: all.length - i, muted: i % 7 === 5 }))
+].sort((a, b) => b.opened_at - a.opened_at).map((e, i, all) => ({ ...e, id: `a${String(all.length - i).padStart(3, '0')}`, muted: i % 7 === 5 }))
 
 function growth(days: number): Growth {
   const c = (kind: DiskItem['kind'], name: string, gb: number, change: number, added = false) => ({ kind, name, bytes: gb * GB, change: change * GB, added })
@@ -318,7 +318,7 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
   }
   if (key === 'GET /alerts') {
     const q = url.searchParams
-    const found = events.filter((e) => sees(e.server_id) && (!q.get('server') || e.server_id === q.get('server')) && (!q.get('before') || e.id < Number(q.get('before'))))
+    const found = events.filter((e) => sees(e.server_id) && (!q.get('server') || e.server_id === q.get('server')) && (!q.get('before') || e.id < q.get('before')!))
     const page = found.slice(0, Number(q.get('limit') ?? 50))
     return Response.json({ items: page, next: page.length < found.length ? page.at(-1)!.id : null })
   }

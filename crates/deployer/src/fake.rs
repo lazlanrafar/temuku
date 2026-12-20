@@ -38,9 +38,9 @@ pub struct Fake {
     pub execs: Arc<Mutex<Vec<(Value, String)>>>,
 }
 
-pub fn container(job: i64, name: &str, state: &str, status: &str) -> Value {
+pub fn container(job: &str, name: &str, state: &str, status: &str) -> Value {
     json!({ "Id": format!("id-{job}"), "Names": [format!("/{name}")], "State": state, "Status": status,
-        "Labels": { docker::APP: "shop", docker::JOB: job.to_string(), docker::MANAGED: "true" } })
+        "Labels": { docker::APP: "shop", docker::JOB: job, docker::MANAGED: "true" } })
 }
 
 impl Fake {
@@ -136,7 +136,7 @@ impl Fake {
     }
 
     /// Name and state of the container of a job.
-    pub fn find(&self, job: i64) -> Option<(String, String)> {
+    pub fn find(&self, job: &str) -> Option<(String, String)> {
         let text = |v: &Value| v.as_str().unwrap().to_string();
         let all = self.containers.lock().unwrap();
         all.iter().find(|c| c["Id"] == format!("id-{job}")).map(|c| (text(&c["Names"][0]), text(&c["State"])))

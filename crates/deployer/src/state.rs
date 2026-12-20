@@ -9,7 +9,7 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-use temuku_proto::deploy::{CronJob, JobResult, Restart, Step};
+use temuku_proto::deploy::{CronJob, Job, JobResult, Restart, Step};
 
 /// A field that a later version adds is empty in the files of this one.
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
@@ -30,7 +30,8 @@ pub struct State {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct Version {
-    pub job: i64,
+    /// A number in the files of a deployer before 1.1.0, read as its string.
+    pub job: Job,
     pub image: String,
     pub tag: String,
     pub digest: String,

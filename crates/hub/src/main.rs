@@ -65,8 +65,8 @@ pub struct App {
     /// Open event streams.
     pub viewers: watch::Sender<usize>,
     /// The live connection of each server. Dropping the sender ends it.
-    pub agents: Mutex<HashMap<i64, oneshot::Sender<()>>>,
-    pub deployers: Mutex<HashMap<i64, deployer::Link>>,
+    pub agents: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    pub deployers: Mutex<HashMap<String, deployer::Link>>,
     /// Says that a deploy ended, so that those who wait for one look again.
     pub deployed: watch::Sender<()>,
     pub stopping: watch::Sender<bool>,
@@ -74,7 +74,7 @@ pub struct App {
     pub access: watch::Sender<()>,
     pub limiter: Mutex<auth::Limiter>,
     /// Open requests of AI agents, by connection.
-    pub calls: Mutex<HashMap<i64, connections::Calls>>,
+    pub calls: Mutex<HashMap<String, connections::Calls>>,
     pub codes: Mutex<oauth::Codes>,
     pub token_requests: Mutex<oauth::Requests>,
     pub hashing: Semaphore,

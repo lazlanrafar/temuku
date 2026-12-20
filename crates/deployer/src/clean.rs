@@ -212,8 +212,8 @@ mod tests {
         format!("sha256:{n:064}")
     }
 
-    fn version(job: i64, n: u32) -> Version {
-        Version { job, image: "ghcr.io/acme/shop".into(), tag: format!("v{n}"), digest: digest(n), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![] }
+    fn version(job: &str, n: u32) -> Version {
+        Version { job: job.into(), image: "ghcr.io/acme/shop".into(), tag: format!("v{n}"), digest: digest(n), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![] }
     }
 
     /// `shop` serves v8 and keeps v8 to v4; v3, v2 and v1 are past those. Docker has every image, a Coolify container
@@ -221,10 +221,10 @@ mod tests {
     fn server() -> (Fake, Arc<Mutex<Vec<String>>>) {
         let asked = Arc::new(Mutex::new(vec![]));
         let seen = asked.clone();
-        let mut containers = vec![container(8, "temuku-shop-8", "exited", "Exited (0)"), container(9, "temuku-shop-9", "exited", "Exited (1)")];
+        let mut containers = vec![container("8", "temuku-shop-8", "exited", "Exited (0)"), container("9", "temuku-shop-9", "exited", "Exited (1)")];
         // Somebody else's: no labels of ours, and one with our labels but another name.
         containers.push(json!({ "Id": "coolify-1", "Names": ["/coolify-db"], "State": "running", "Status": "Up", "ImageID": "img-2", "Labels": {} }));
-        let mut fake_label = container(7, "coolify-proxy", "exited", "Exited (0)");
+        let mut fake_label = container("7", "coolify-proxy", "exited", "Exited (0)");
         fake_label["Id"] = json!("coolify-2");
         containers.push(fake_label);
         let fake = Fake::start(containers, move |asked| {
@@ -241,8 +241,8 @@ mod tests {
         }
         let folder = Folder::lock(&fake.deployer.cfg.state, "shop").unwrap();
         let images = (1..=8).rev().map(|n| ("ghcr.io/acme/shop".to_string(), digest(n))).collect();
-        let last = JobResult { runtime: None, job: 9, ok: false, message: String::new(), digest: None, warnings: vec![] };
-        folder.save(&State { current: Some(version(8, 8)), images, last: Some(last), ..State::default() }).unwrap();
+        let last = JobResult { runtime: None, job: "9".into(), ok: false, message: String::new(), digest: None, warnings: vec![] };
+        folder.save(&State { current: Some(version("8", 8)), images, last: Some(last), ..State::default() }).unwrap();
         (fake, asked)
     }
 
@@ -265,8 +265,8 @@ mod tests {
         let state = Folder::lock(&d.cfg.state, "shop").unwrap().load().unwrap();
         assert_eq!(state.images.len(), 6, "the five kept, and v2 to try again");
         assert_eq!(state.images[5].1, digest(2));
-        assert_eq!(fake.find(8).map(|c| c.1), Some("exited".into()), "the stopped current version stays");
-        assert_eq!(fake.find(9), None);
+        assert_eq!(fake.find("8").map(|c| c.1), Some("exited".into()), "the stopped current version stays");
+        assert_eq!(fake.find("9"), None);
         assert!(fake.containers.lock().unwrap().iter().any(|c| c["Id"] == "coolify-2"), "our labels on another name are not ours");
     }
 
@@ -299,7 +299,7 @@ mod tests {
         let d = &fake.deployer;
         fake.images.lock().unwrap().push(json!({ "Id": "img-pulled", "RepoTags": [], "RepoDigests": ["ghcr.io/acme/shop@sha256:9"], "Size": 500 }));
         let deletes = || asked.lock().unwrap().iter().filter(|a| a.starts_with("DELETE /images")).count();
-        lock(&d.running).insert(1);
+        lock(&d.running).insert("1".into());
         d.cleanup_wide();
         assert_eq!(deletes(), 0, "the image a running deploy just pulled");
         lock(&d.running).clear();
@@ -325,7 +325,7 @@ mod tests {
         let d = &fake.deployer;
         let other = Folder::lock(&d.cfg.state, "blog").unwrap();
         // blog runs the same image and rolls back to v1.
-        other.save(&State { current: Some(version(3, 7)), images: vec![("ghcr.io/acme/shop".into(), digest(7)), ("ghcr.io/acme/shop".into(), digest(1))], ..State::default() }).unwrap();
+        other.save(&State { current: Some(version("3", 7)), images: vec![("ghcr.io/acme/shop".into(), digest(7)), ("ghcr.io/acme/shop".into(), digest(1))], ..State::default() }).unwrap();
         drop(other);
         assert_eq!(d.unused().map(|u| u.images), Some(1), "only v3");
         d.cleanup();
@@ -339,7 +339,7 @@ mod tests {
         let d = &fake.deployer;
         let folder = Folder::lock(&d.cfg.state, "shop").unwrap();
         let mut state = folder.load().unwrap();
-        state.next = Some(state::Next { version: version(9, 9), step: temuku_proto::deploy::Step::Starting, stopped_current: false, drain_secs: 0 });
+        state.next = Some(state::Next { version: version("9", 9), step: temuku_proto::deploy::Step::Starting, stopped_current: false, drain_secs: 0 });
         folder.save(&state).unwrap();
         drop(folder);
         assert_eq!(d.unused(), Some(Unused::default()));

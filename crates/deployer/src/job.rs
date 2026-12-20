@@ -20,7 +20,7 @@ use std::{
     thread::{self, sleep},
     time::{Duration, Instant},
 };
-use temuku_proto::deploy::{check, Action, AppState, AppStatus, FromDeployer, JobResult, Spec, Step};
+use temuku_proto::deploy::{check, Action, AppState, AppStatus, FromDeployer, Job, JobResult, Spec, Step};
 #[cfg(test)]
 use temuku_proto::deploy::Restart;
 
@@ -43,7 +43,7 @@ const ASK_AT_ONCE: usize = 8;
 pub struct Deployer {
     pub cfg: Config,
     pub hub: Outbox,
-    pub(crate) running: Mutex<HashSet<i64>>,
+    pub(crate) running: Mutex<HashSet<Job>>,
     pulls: (Mutex<usize>, Condvar),
     /// One switch at a time, so that two apps cannot take the same domain at the same moment.
     switch: Mutex<()>,
@@ -96,28 +96,28 @@ impl Deployer {
                     continue;
                 }
             };
-            lock(&self.running).extend(job);
-            let (d, name) = (self.clone(), app.clone());
+            lock(&self.running).extend(job.clone());
+            let (d, name, mine) = (self.clone(), app.clone(), job.clone());
             let spawned = thread::Builder::new().name("recover".into()).spawn(move || {
                 if let Ok(folder) = Folder::lock(&d.cfg.state, &app) {
                     if let Ok(mut state) = folder.load() {
                         d.settle(&folder, &mut state, &app);
                     }
                 }
-                if let Some(job) = job {
+                if let Some(job) = mine {
                     lock(&d.running).remove(&job);
                 }
             });
             if let Err(e) = spawned {
                 eprintln!("{name}: what the last deploy left is looked at with the next job ({e})");
-                lock(&self.running).retain(|j| Some(*j) != job);
+                lock(&self.running).retain(|j| Some(j) != job.as_ref());
             }
         }
     }
 
-    pub fn run(self: &Arc<Self>, job: i64, app: String, action: Action) {
-        if !check::name(&app) || job < 1 {
-            return self.hub.send(&FromDeployer::Done(failed(job, "The name of the app is not valid.")));
+    pub fn run(self: &Arc<Self>, job: Job, app: String, action: Action) {
+        if !check::name(&app) || !check::job(&job) {
+            return self.hub.send(&FromDeployer::Done(failed(&job, "The name of the app is not valid.")));
         }
         {
             let mut running = lock(&self.running);
@@ -125,23 +125,23 @@ impl Deployer {
                 return;
             }
             if running.len() >= MAX_JOBS {
-                return self.hub.send(&FromDeployer::Done(failed(job, "Too many jobs wait on this server. Try again later.")));
+                return self.hub.send(&FromDeployer::Done(failed(&job, "Too many jobs wait on this server. Try again later.")));
             }
-            running.insert(job);
+            running.insert(job.clone());
         }
-        let d = self.clone();
+        let (d, mine) = (self.clone(), job.clone());
         let spawned = thread::Builder::new().name("job".into()).spawn(move || {
-            d.work(job, &app, action);
-            lock(&d.running).remove(&job);
+            d.work(&mine, &app, action);
+            lock(&d.running).remove(&mine);
             d.hub.wake();
         });
         if let Err(e) = spawned {
             lock(&self.running).remove(&job);
-            self.hub.send(&FromDeployer::Done(failed(job, &format!("The server cannot start the job: {e}."))));
+            self.hub.send(&FromDeployer::Done(failed(&job, &format!("The server cannot start the job: {e}."))));
         }
     }
 
-    fn work(&self, job: i64, app: &str, action: Action) {
+    fn work(&self, job: &Job, app: &str, action: Action) {
         let opened = Folder::lock(&self.cfg.state, app).and_then(|f| f.load().map(|s| (f, s)));
         let (folder, mut state) = match opened {
             Ok(both) => both,
@@ -151,11 +151,11 @@ impl Deployer {
             }
         };
         self.settle(&folder, &mut state, app);
-        if let Some(last) = state.last.as_ref().filter(|l| l.job == job) {
+        if let Some(last) = state.last.as_ref().filter(|l| l.job == *job) {
             return self.hub.send(&FromDeployer::Done(last.clone()));
         }
         // Only possible when the hub lost its newest data. Going on would replace the container that serves.
-        if state.current.as_ref().is_some_and(|c| c.job == job) {
+        if state.current.as_ref().is_some_and(|c| c.job == *job) {
             return self.hub.send(&FromDeployer::Done(failed(job, "This job number was used before. Deploy again.")));
         }
         let result = match action {
@@ -181,23 +181,23 @@ impl Deployer {
         self.hub.send(&FromDeployer::Done(result));
     }
 
-    fn step(&self, folder: &Folder, state: &mut State, job: i64, step: Step) -> Result<(), String> {
+    fn step(&self, folder: &Folder, state: &mut State, job: &Job, step: Step) -> Result<(), String> {
         if let Some(next) = &mut state.next {
             next.step = step;
         }
         folder.save(state).map_err(|e| format!("The step cannot be written to the disk ({e})."))?;
-        self.hub.send(&FromDeployer::Step { job, step });
+        self.hub.send(&FromDeployer::Step { job: job.clone(), step });
         Ok(())
     }
 
-    fn deploy(&self, folder: &Folder, state: &mut State, job: i64, app: &str, spec: &Spec) {
+    fn deploy(&self, folder: &Folder, state: &mut State, job: &Job, app: &str, spec: &Spec) {
         match self.attempt(folder, state, job, app, spec) {
             Ok(warnings) if state.next.is_some() => self.commit(folder, state, app, warnings, ""),
             Ok(warnings) => {
                 let digest = state.current.as_ref().map(|c| c.digest.clone());
                 let runtime = state.current.as_ref().and_then(|c| docker::runtime(&c.image, &c.digest));
                 let message = format!("{app} {} already runs like this. Nothing was replaced.", spec.tag);
-                self.finish(folder, state, JobResult { runtime, job, ok: true, message, digest, warnings });
+                self.finish(folder, state, JobResult { runtime, job: job.clone(), ok: true, message, digest, warnings });
             }
             Err(why) => {
                 let (serves, warnings) = self.undo(folder, state, app);
@@ -211,7 +211,7 @@ impl Deployer {
     }
 
     /// Everything up to the moment the new version serves. With an error `undo` goes back from any point.
-    fn attempt(&self, folder: &Folder, state: &mut State, job: i64, app: &str, spec: &Spec) -> Result<Vec<String>, String> {
+    fn attempt(&self, folder: &Folder, state: &mut State, job: &Job, app: &str, spec: &Spec) -> Result<Vec<String>, String> {
         let cfg = &self.cfg;
         allowed(cfg, app, spec)?;
         self.domains_free(app, spec)?;
@@ -237,7 +237,7 @@ impl Deployer {
         };
         let print = fingerprint(spec);
         let version = Version {
-            job,
+            job: job.clone(),
             image: spec.image.clone(),
             tag: spec.tag.clone(),
             digest,
@@ -249,7 +249,7 @@ impl Deployer {
             cron: spec.cron.clone(),
         };
         let current = match &state.current {
-            Some(c) => docker::find(app, c.job).map_err(text)?,
+            Some(c) => docker::find(app, &c.job).map_err(text)?,
             None => None,
         };
         let routed = spec.domains.is_empty() || route::read(cfg, app).is_ok_and(|f| f.is_some());
@@ -274,7 +274,7 @@ impl Deployer {
         }
         if let Some(c) = current.filter(|_| single) {
             // Without its name it gets no new request: Traefik holds those, and the open ones can end.
-            docker::rename(&c.id, &route::container(app, state.current.as_ref().map_or(0, |c| c.job), false)).or_else(same_name).map_err(text)?;
+            docker::rename(&c.id, &route::container(app, state.current.as_ref().map_or("0", |c| &c.job), false)).or_else(same_name).map_err(text)?;
             sleep(LAST_REQUESTS);
             docker::set_restart(&c.id, RestartPolicy::NO).map_err(text)?;
             docker::stop(&c.id, state.current.as_ref().map_or(30, |c| c.stop_secs)).map_err(text)?;
@@ -332,7 +332,7 @@ impl Deployer {
         let new: Vec<_> = spec.domains.iter().filter(|d| !d.starts_with("*.") && !state.reached.contains(d)).collect();
         let ask = |some: &[&String]| {
             thread::scope(|s| {
-                let asked: Vec<_> = some.iter().map(|d| thread::Builder::new().spawn_scoped(s, move || route::reaches_us(d, version.job))).collect();
+                let asked: Vec<_> = some.iter().map(|d| thread::Builder::new().spawn_scoped(s, move || route::reaches_us(d, &version.job))).collect();
                 asked.into_iter().map(|t| t.is_ok_and(|t| t.join().unwrap_or(false))).collect::<Vec<_>>()
             })
         };
@@ -347,7 +347,7 @@ impl Deployer {
             }
         }
         if state.reached.len() > before {
-            let file = route::render(cfg, app, version.job, version.single, port, spec, &state.reached);
+            let file = route::render(cfg, app, &version.job, version.single, port, spec, &state.reached);
             if let Err(e) = route::write(cfg, app, Some(&file)) {
                 warnings.push(format!("The certificate cannot be asked for: the route file cannot be written ({e})."));
             }
@@ -357,7 +357,7 @@ impl Deployer {
 
     fn commit(&self, folder: &Folder, state: &mut State, app: &str, warnings: Vec<String>, note: &str) {
         if let Some(Next { version, drain_secs, stopped_current, .. }) = state.next.take() {
-            let job = version.job;
+            let job = version.job.clone();
             let image = (version.image.clone(), version.digest.clone());
             state.images.retain(|i| *i != image);
             state.images.insert(0, image);
@@ -375,7 +375,7 @@ impl Deployer {
     fn undo(&self, folder: &Folder, state: &mut State, app: &str) -> (String, Vec<String>) {
         let mut serves = state.current.as_ref().map_or("Nothing serves yet.".into(), |c| format!("{} is still the active version.", c.tag));
         let Some(next) = state.next.clone() else { return (serves, vec![]) };
-        let (job, mut warnings) = (next.version.job, vec![]);
+        let (job, mut warnings) = (&next.version.job, vec![]);
         if next.step == Step::Switching {
             let mut said = false;
             while let Err(e) = old_route(folder).and_then(|old| route::write(&self.cfg, app, old.as_deref())) {
@@ -415,7 +415,7 @@ impl Deployer {
                 serves = format!("{} does not run, because it could not be started again. {e}. Solve that, then start the app or deploy again.", old.tag);
             }
         }
-        let _ = fs::remove_dir_all(folder.path.join("files").join(job.to_string()));
+        let _ = fs::remove_dir_all(folder.path.join("files").join(&**job));
         state.next = None;
         if !self.drop_image(app, state, &image) {
             state.images.push(image);
@@ -426,7 +426,7 @@ impl Deployer {
     /// What a crash left. Also runs before every job, and does nothing when all is in order.
     fn settle(&self, folder: &Folder, state: &mut State, app: &str) {
         if let Some(next) = state.next.clone() {
-            let job = next.version.job;
+            let job = &next.version.job;
             if next.step == Step::Switching && self.took(app, &next.version) {
                 self.commit(folder, state, app, vec![], " The deployer was restarted in the middle.");
             } else {
@@ -449,22 +449,22 @@ impl Deployer {
     /// After a crash in the middle of the switch: does Traefik use the new version, and does that run?
     fn took(&self, app: &str, new: &Version) -> bool {
         if let Some(domain) = new.domains.first() {
-            let ours = route::read(&self.cfg, app).ok().flatten().is_some_and(|f| f.contains(&format!("{}`", route::proof_path(new.job))));
+            let ours = route::read(&self.cfg, app).ok().flatten().is_some_and(|f| f.contains(&format!("{}`", route::proof_path(&new.job))));
             if !ours {
                 return false;
             }
             // Traefik may still be starting. Until it answers, both versions stay.
-            while !route::confirm(&self.cfg, domain, new.job, route::CONFIRM) {
-                if route::gone(&self.cfg, domain, new.job) && !self.cfg.proxy.iter().any(|p| web::get(&p.address, p.tls, domain, "/", AGAIN) == Err(web::CLOSED.into())) {
+            while !route::confirm(&self.cfg, domain, &new.job, route::CONFIRM) {
+                if route::gone(&self.cfg, domain, &new.job) && !self.cfg.proxy.iter().any(|p| web::get(&p.address, p.tls, domain, "/", AGAIN) == Err(web::CLOSED.into())) {
                     return false;
                 }
             }
         }
         let until = Instant::now() + Duration::from_secs(30);
         loop {
-            match certain(app, || docker::find(app, new.job)) {
+            match certain(app, || docker::find(app, &new.job)) {
                 // A single version that did not get its name yet is not reachable.
-                Ok(Some(c)) if c.state == "running" && c.name() == route::container(app, new.job, new.single) => return true,
+                Ok(Some(c)) if c.state == "running" && c.name() == route::container(app, &new.job, new.single) => return true,
                 Ok(Some(_)) | Err(_) if Instant::now() < until => sleep(Duration::from_millis(500)),
                 _ => return false,
             }
@@ -476,7 +476,7 @@ impl Deployer {
         if let Some((old, wait)) = state.old.clone() {
             sleep(Duration::from_secs(wait as u64));
             let stop = || {
-                let Some(c) = docker::find(app, old.job)? else { return Ok(()) };
+                let Some(c) = docker::find(app, &old.job)? else { return Ok(()) };
                 docker::set_restart(&c.id, RestartPolicy::NO)?;
                 docker::stop(&c.id, old.stop_secs)?;
                 docker::remove(&c.id)
@@ -558,7 +558,7 @@ impl Deployer {
 
     /// Volumes, and the files written where only root can look. The files themselves are readable, because the
     /// user inside the container is often not root.
-    fn mounts(&self, folder: &Folder, app: &str, job: i64, spec: &Spec) -> Result<Vec<Mount>, String> {
+    fn mounts(&self, folder: &Folder, app: &str, job: &str, spec: &Spec) -> Result<Vec<Mount>, String> {
         let mut mounts = vec![];
         for v in &spec.volumes {
             let name = format!("temuku-{app}-{}", v.name);
@@ -568,7 +568,7 @@ impl Deployer {
         if spec.files.is_empty() {
             return Ok(mounts);
         }
-        let dir = folder.path.join("files").join(job.to_string());
+        let dir = folder.path.join("files").join(job);
         let mut write = || {
             let _ = fs::remove_dir_all(&dir);
             state::private_dir(&dir)?;
@@ -585,7 +585,7 @@ impl Deployer {
     fn container(&self, app: &str, version: &Version, spec: &Spec, mounts: Vec<Mount>) -> Create {
         let memory = spec.memory_mb.unwrap_or(0) as u64 * 1024 * 1024;
         let host = self.host(spec.restart.into(), memory, spec.milli_cpus.unwrap_or(0) as u64 * 1_000_000, mounts);
-        let mut create = self.create(app, &version.job.to_string(), version, host, true);
+        let mut create = self.create(app, &version.job, version, host, true);
         create.cmd = spec.command.clone();
         create.env = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
         create.healthcheck = docker::Healthcheck::of(&spec.health_cmd, spec.health_secs);
@@ -627,13 +627,13 @@ impl Deployer {
     /// In a container of the new version with no name on the network, so that nobody sends it a request. It has as long as
     /// the health check, and is removed on every path; after a crash `undo` removes it.
     fn pre_deploy(&self, folder: &Folder, app: &str, version: &Version, spec: &Spec, mounts: Vec<Mount>) -> Result<(), String> {
-        let name = format!("{}-pre", route::container(app, version.job, false));
+        let name = format!("{}-pre", route::container(app, &version.job, false));
         let mut create = self.container(app, version, spec, mounts);
         create.cmd = spec.pre_deploy.clone();
         create.labels.insert(docker::JOB.into(), format!("{}-pre", version.job));
         create.host_config.restart_policy = RestartPolicy::NO;
         create.networking_config.endpoints_config.values_mut().for_each(|e| e.aliases.clear());
-        remove_pre(app, version.job).map_err(text)?;
+        remove_pre(app, &version.job).map_err(text)?;
         let (limit, started) = (Duration::from_secs(spec.health_secs.into()), Instant::now());
         let ran = docker::create(&name, &create).and_then(|()| docker::start(&name)).and_then(|()| docker::wait(&name, limit));
         let result = match ran {
@@ -646,7 +646,7 @@ impl Deployer {
             keep_log(folder, &name);
             format!("{why}, so the new version was not started.{}", tail(&name, spec))
         });
-        if let Err(e) = certain(app, || remove_pre(app, version.job)) {
+        if let Err(e) = certain(app, || remove_pre(app, &version.job)) {
             eprintln!("{app}: the container of the pre-deploy command stays until the next job. {e}");
         }
         result
@@ -714,24 +714,24 @@ impl Deployer {
         Err(format!("The new version was not healthy within {} seconds: {last}.", spec.health_secs))
     }
 
-    fn control(&self, state: &State, job: i64, app: &str, action: Action) -> Result<JobResult, String> {
+    fn control(&self, state: &State, job: &Job, app: &str, action: Action) -> Result<JobResult, String> {
         let current = state.current.as_ref().ok_or("The app was not deployed yet.")?;
-        let c = docker::find(app, current.job).map_err(text)?.ok_or("Its container is gone. Deploy again.")?;
+        let c = docker::find(app, &current.job).map_err(text)?.ok_or("Its container is gone. Deploy again.")?;
         let done = match action {
             Action::Stop => docker::stop(&c.id, current.stop_secs).map(|()| "stopped"),
             Action::Start => docker::start(&c.id).map(|()| "started"),
             _ => docker::restart(&c.id, current.stop_secs).map(|()| "restarted"),
         };
         let done = done.map_err(text)?;
-        Ok(JobResult { runtime: None, job, ok: true, message: format!("{app} {done}."), digest: None, warnings: vec![] })
+        Ok(JobResult { runtime: None, job: job.clone(), ok: true, message: format!("{app} {done}."), digest: None, warnings: vec![] })
     }
 
     /// Without its domains first, so that nobody is sent to a container that stops. Volumes stay.
-    fn remove(&self, folder: &Folder, state: &mut State, job: i64, app: &str, data: bool) -> Result<JobResult, String> {
+    fn remove(&self, folder: &Folder, state: &mut State, job: &Job, app: &str, data: bool) -> Result<JobResult, String> {
         route::write(&self.cfg, app, None).map_err(|e| format!("The route file cannot be removed ({e})."))?;
         if let Some((c, domain)) = state.current.as_ref().and_then(|c| Some((c, c.domains.first()?))) {
             let until = Instant::now() + route::CONFIRM;
-            while !route::gone(&self.cfg, domain, c.job) && Instant::now() < until {
+            while !route::gone(&self.cfg, domain, &c.job) && Instant::now() < until {
                 sleep(Duration::from_millis(100));
             }
         }
@@ -757,7 +757,7 @@ impl Deployer {
             true => docker::remove_volumes(app).map(|n| format!("{app} was removed with its data ({n} volumes).")).map_err(|e| format!("{app} was removed, but its data was not deleted. {e}. Delete it again."))?,
             false => format!("{app} was removed. Its volumes are still on the server."),
         };
-        Ok(JobResult { runtime: None, job, ok: true, message, digest: None, warnings: vec![] })
+        Ok(JobResult { runtime: None, job: job.clone(), ok: true, message, digest: None, warnings: vec![] })
     }
 
     pub fn hello(&self) -> FromDeployer {
@@ -767,7 +767,7 @@ impl Deployer {
             version: env!("CARGO_PKG_VERSION").into(),
             images: self.cfg.images.clone(),
             results: states.filter_map(|s| s.last).collect(),
-            running: lock(&self.running).iter().copied().collect(),
+            running: lock(&self.running).iter().cloned().collect(),
             apps: self.apps(),
             cron: self.cron_results(),
         }
@@ -775,9 +775,9 @@ impl Deployer {
 
     pub fn apps(&self) -> Vec<AppState> {
         let containers = docker::ours();
-        let status = |app: &str, job: i64| {
+        let status = |app: &str, job: &str| {
             let Ok(all) = &containers else { return (AppStatus::Unknown, None, None) };
-            let found = all.iter().find(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&job.to_string()));
+            let found = all.iter().find(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(job));
             let address = found.filter(|c| c.state == "running").and_then(|c| c.address(&self.cfg.network));
             match found {
                 Some(c) if c.state == "restarting" || c.status.contains("(unhealthy)") => (AppStatus::Failing, None, address),
@@ -791,8 +791,8 @@ impl Deployer {
             let loaded = state::load(&self.cfg.state.join("apps").join(&app));
             match loaded {
                 Ok(s) => s.current.map(|c| {
-                    let (status, exit_code, address) = status(&app, c.job);
-                    AppState { status, exit_code, job: Some(c.job), app, address }
+                    let (status, exit_code, address) = status(&app, &c.job);
+                    AppState { status, exit_code, job: Some(c.job.clone()), app, address }
                 }),
                 Err(_) => Some(AppState { app, status: AppStatus::Unknown, job: None, exit_code: None, address: None }),
             }
@@ -821,8 +821,8 @@ pub fn useless(state: &State, app: &str, c: &docker::Listed) -> bool {
     c.label(docker::APP) == Some(app) && job != current.as_deref() && (current.is_some() || job == failed.as_deref()) && !cron
 }
 
-fn failed(job: i64, message: &str) -> JobResult {
-    JobResult { runtime: None, job, ok: false, message: message.into(), digest: None, warnings: vec![] }
+fn failed(job: &Job, message: &str) -> JobResult {
+    JobResult { runtime: None, job: job.clone(), ok: false, message: message.into(), digest: None, warnings: vec![] }
 }
 
 fn same_name(e: docker::Error) -> docker::Result<()> {
@@ -831,10 +831,10 @@ fn same_name(e: docker::Error) -> docker::Result<()> {
 
 /// The version that had to make room gets its name, its restart policy and its traffic back.
 fn bring_back(app: &str, old: &Version, start: bool) -> docker::Result<()> {
-    let Some(c) = docker::find(app, old.job)? else {
+    let Some(c) = docker::find(app, &old.job)? else {
         return Err(docker::Error::Refused { status: 404, message: "its container is gone".into() });
     };
-    let name = route::container(app, old.job, old.single);
+    let name = route::container(app, &old.job, old.single);
     if c.name() != name {
         docker::rename(&c.id, &name)?;
     }
@@ -853,7 +853,7 @@ fn old_route(folder: &Folder) -> std::io::Result<Option<String>> {
 }
 
 /// The container of a pre-deploy command.
-fn remove_pre(app: &str, job: i64) -> docker::Result<()> {
+fn remove_pre(app: &str, job: &str) -> docker::Result<()> {
     remove_labelled(app, &format!("{job}-pre"))
 }
 
@@ -1069,7 +1069,7 @@ mod tests {
     fn the_container_is_closed_by_default_and_unchanged_specs_are_seen() {
         let d = Deployer::new(config(&[]).unwrap(), Outbox::new().unwrap());
         let s = spec(&[("memory_mb", json!(64)), ("milli_cpus", json!(500))]);
-        let version = Version { job: 7, image: s.image.clone(), tag: s.tag.clone(), digest: "sha256:0".into(), spec: 0, stop_secs: 30, single: true, domains: vec![], restart: Restart::Always, cron: vec![] };
+        let version = Version { job: "7".into(), image: s.image.clone(), tag: s.tag.clone(), digest: "sha256:0".into(), spec: 0, stop_secs: 30, single: true, domains: vec![], restart: Restart::Always, cron: vec![] };
         let v = serde_json::to_value(d.container("shop", &version, &s, vec![])).unwrap();
         let h = &v["HostConfig"];
         assert_eq!((&v["Image"], &h["CapDrop"], &h["SecurityOpt"]), (&json!("ghcr.io/acme/shop@sha256:0"), &json!(["ALL"]), &json!(["no-new-privileges"])));
@@ -1087,53 +1087,56 @@ mod tests {
         assert_ne!(fingerprint(&s), fingerprint(&Spec { port: Some(81), ..s.clone() }));
     }
 
-    /// Deploys job 2 over job 1, which has to stop first.
+    /// A CUID2, as a hub since 1.1.0 sends it.
+    const NEW: &str = "k3xq9z0p1mmd2c8v7w6r5t4a";
+
+    /// Deploys job NEW over job 1 of an older hub, which has to stop first.
     fn second(fake: &Fake, domains: &[&str]) -> JobResult {
         second_with(fake, &[("domains", json!(domains))])
     }
 
     fn second_with(fake: &Fake, more: &[(&str, Value)]) -> JobResult {
         let d = &fake.deployer;
-        let version = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always, cron: vec![] };
+        let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always, cron: vec![] };
         Folder::lock(&d.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
         let digest = format!("sha256:{}", "0".repeat(64));
         let spec = spec(&[&[("tag", json!("v2")), ("digest", json!(digest)), ("domains", json!([])), ("health_path", json!(null))], more].concat());
-        d.work(2, "shop", Action::Deploy(Box::new(spec)));
+        d.work(&NEW.into(), "shop", Action::Deploy(Box::new(spec)));
         state::load(&d.cfg.state.join("apps/shop")).unwrap().last.unwrap()
     }
 
     const RUNS: (&str, &str) = ("/temuku-shop-live", "running");
 
-    fn runs(fake: &Fake, job: i64) -> bool {
+    fn runs(fake: &Fake, job: &str) -> bool {
         fake.find(job).is_some_and(|(name, state)| (&name[..], &state[..]) == RUNS)
     }
 
     #[test]
     fn a_failed_deploy_brings_back_what_it_stopped() {
         for (state, status) in [("running", "Up 3 hours"), ("running", "Up 3 hours (unhealthy)"), ("restarting", "Restarting (1) 5 seconds ago")] {
-            let fake = Fake::start(vec![container(1, "temuku-shop-live", state, status)], |asked| asked.contains("/create").then_some("no"));
+            let fake = Fake::start(vec![container("1", "temuku-shop-live", state, status)], |asked| asked.contains("/create").then_some("no"));
             let r = second(&fake, &[]);
             assert!(!r.ok && r.message.ends_with("v1 is still the active version.") && r.warnings.is_empty(), "{r:?}");
-            assert!(runs(&fake, 1) && fake.find(2).is_none(), "{status}: {:?}", fake.find(1));
+            assert!(runs(&fake, "1") && fake.find(NEW).is_none(), "{status}: {:?}", fake.find("1"));
         }
         // Somebody stopped it, so it stays stopped.
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "exited", "Exited (0)")], |asked| asked.contains("/create").then_some("no"));
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "exited", "Exited (0)")], |asked| asked.contains("/create").then_some("no"));
         second(&fake, &[]);
-        assert_eq!(fake.find(1), Some((RUNS.0.into(), "exited".into())));
+        assert_eq!(fake.find("1"), Some((RUNS.0.into(), "exited".into())));
     }
 
     #[test]
     fn an_old_version_that_does_not_start_is_tried_again_and_not_called_active() {
         let mut left = 1;
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], move |asked| {
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], move |asked| {
             let full = asked.contains("/create") || asked.ends_with("/id-1/start") && left > 0;
             left -= asked.ends_with("/id-1/start") as i32;
             full.then_some("no space left on device")
         });
         let r = second(&fake, &[]);
-        assert!(runs(&fake, 1) && r.message.ends_with("v1 is still the active version."), "{r:?}");
+        assert!(runs(&fake, "1") && r.message.ends_with("v1 is still the active version."), "{r:?}");
 
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |asked| (asked.contains("/create") || asked.ends_with("/id-1/start")).then_some("no space left on device"));
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |asked| (asked.contains("/create") || asked.ends_with("/id-1/start")).then_some("no space left on device"));
         let r = second(&fake, &[]);
         assert!(!r.ok && !r.message.contains("active") && r.message.contains("v1 does not run"), "{r:?}");
     }
@@ -1144,56 +1147,56 @@ mod tests {
 
     #[test]
     fn a_failing_pre_deploy_command_leaves_the_old_version_serving() {
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         let r = second_with(&fake, &[("pre_deploy", json!(["false"]))]);
         assert!(!r.ok && r.message.starts_with("The pre-deploy command ended with exit code 1, so the new version was not started."), "{r:?}");
         assert!(r.message.contains("Its output ends with: migrating / the password is [hidden]-value / failed") && !r.message.contains("s3cret"), "{r:?}");
         assert!(r.message.ends_with("v1 is still the active version."), "{r:?}");
-        assert!(runs(&fake, 1) && fake.find(2).is_none() && pre_containers(&fake) == 0, "{:?}", fake.containers.lock().unwrap());
+        assert!(runs(&fake, "1") && fake.find(NEW).is_none() && pre_containers(&fake) == 0, "{:?}", fake.containers.lock().unwrap());
         assert!(fake.deployer.cfg.state.join("apps/shop/failed.log").exists());
     }
 
     #[test]
     fn a_pre_deploy_command_runs_before_the_new_version_with_its_own_command() {
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         let more = [("pre_deploy", json!(["true"])), ("command", json!(["web", "--port", "80"])), ("restart", json!({ "policy": "on_failure", "retries": 3 }))];
         let r = second_with(&fake, &more);
         assert!(r.ok, "{r:?}");
         assert_eq!(pre_containers(&fake), 0, "removed after it worked");
         let all = fake.containers.lock().unwrap();
-        let new = all.iter().find(|c| c["Id"] == "id-2").unwrap();
+        let new = all.iter().find(|c| c["Id"] == format!("id-{NEW}")).unwrap();
         assert_eq!((&new["Cmd"], &new["RestartPolicy"]), (&json!(["web", "--port", "80"]), &json!({ "Name": "on-failure", "MaximumRetryCount": 3 })));
     }
 
     #[test]
     fn scheduled_jobs_change_without_a_new_container() {
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         assert!(second(&fake, &[]).ok);
         let jobs = json!([{ "name": "nightly", "schedule": "0 3 * * *", "command": ["rake", "cleanup"], "limit_secs": 600 }]);
         let digest = format!("sha256:{}", "0".repeat(64));
         let s = spec(&[("tag", json!("v2")), ("digest", json!(digest)), ("domains", json!([])), ("health_path", json!(null)), ("cron", jobs.clone())]);
-        fake.deployer.work(3, "shop", Action::Deploy(Box::new(s)));
+        fake.deployer.work(&"m9w2c7r4t1y8u5i0o3p6a2s5".into(), "shop", Action::Deploy(Box::new(s)));
         let state = state::load(&fake.deployer.cfg.state.join("apps/shop")).unwrap();
         assert!(state.last.unwrap().message.contains("already runs like this"));
         let current = state.current.unwrap();
-        assert_eq!((current.job, serde_json::to_value(&current.cron).unwrap()), (2, jobs));
+        assert_eq!((&*current.job, serde_json::to_value(&current.cron).unwrap()), (NEW, jobs));
     }
 
     #[test]
     fn a_database_gets_its_health_check_and_its_command_after_the_start() {
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         let more = [("health_cmd", json!(["pg_isready", "-h", "127.0.0.1"])), ("after_start", json!(["psql", "-f", "/etc/temuku/password.sql"]))];
         let r = second_with(&fake, &more);
         assert!(r.ok, "{r:?}");
         let all = fake.containers.lock().unwrap();
-        let check = &all.iter().find(|c| c["Id"] == "id-2").unwrap()["Body"]["Healthcheck"];
+        let check = &all.iter().find(|c| c["Id"] == format!("id-{NEW}")).unwrap()["Body"]["Healthcheck"];
         assert_eq!((&check["Test"], &check["StartInterval"]), (&json!(["CMD", "pg_isready", "-h", "127.0.0.1"]), &json!(1_000_000_000)));
         drop(all);
 
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         let r = second_with(&fake, &[("after_start", json!(["false"]))]);
         assert!(!r.ok && r.message.starts_with("The command after the start ended with exit code 1") && r.message.ends_with("v1 is still the active version."), "{r:?}");
-        assert!(runs(&fake, 1) && fake.find(2).is_none());
+        assert!(runs(&fake, "1") && fake.find(NEW).is_none());
         assert!(fake.containers.lock().unwrap()[0]["Body"].get("Healthcheck").is_none(), "an app without one keeps that of its image");
     }
 
@@ -1202,12 +1205,12 @@ mod tests {
         for data in [false, true] {
             let asked = Arc::new(Mutex::new(vec![]));
             let seen = asked.clone();
-            let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], move |a| {
+            let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], move |a| {
                 seen.lock().unwrap().push(a.to_string());
                 None
             });
             assert!(second(&fake, &[]).ok);
-            fake.deployer.work(3, "shop", Action::Remove { data });
+            fake.deployer.work(&"m9w2c7r4t1y8u5i0o3p6a2s5".into(), "shop", Action::Remove { data });
             let r = state::load(&fake.deployer.cfg.state.join("apps/shop")).unwrap().last.unwrap();
             let deleted: Vec<String> = asked.lock().unwrap().iter().filter(|a| a.starts_with("DELETE /volumes/")).cloned().collect();
             assert!(r.ok, "{r:?}");
@@ -1220,15 +1223,15 @@ mod tests {
 
     #[test]
     fn a_stopped_app_says_how_it_ended() {
-        let fake = Fake::start(vec![container(1, "temuku-shop-1", "exited", "Exited (1) 5 seconds ago")], |_| None);
-        let version = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Never, cron: vec![] };
+        let fake = Fake::start(vec![container("1", "temuku-shop-1", "exited", "Exited (1) 5 seconds ago")], |_| None);
+        let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Never, cron: vec![] };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
-        assert_eq!(fake.deployer.apps(), [AppState { app: "shop".into(), status: AppStatus::Stopped, job: Some(1), exit_code: Some(1), address: None }]);
+        assert_eq!(fake.deployer.apps(), [AppState { app: "shop".into(), status: AppStatus::Stopped, job: Some("1".into()), exit_code: Some(1), address: None }]);
     }
 
     #[test]
     fn a_route_that_cannot_be_written_ends_the_deploy() {
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         route::write(&fake.deployer.cfg, "shop", Some("the old route")).unwrap();
         // In the place of the temporary file, so that this also fails for root.
         fs::create_dir(fake.root.join("proxy/.temuku-shop.tmp")).unwrap();
@@ -1242,7 +1245,7 @@ mod tests {
         });
         let r = second(&fake, &["a.test"]);
         assert!(!r.ok && r.message.contains("route file cannot be written"), "{r:?}");
-        assert!(runs(&fake, 1) && fake.find(2).is_none());
+        assert!(runs(&fake, "1") && fake.find(NEW).is_none());
     }
 
     #[test]
@@ -1250,7 +1253,7 @@ mod tests {
         let mut busy = true;
         let fake = Fake::start(vec![], move |asked| (asked.starts_with("DELETE /images/") && std::mem::replace(&mut busy, false)).then_some("conflict"));
         let folder = Folder::lock(&fake.deployer.cfg.state, "shop").unwrap();
-        let current = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:0".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![] };
+        let current = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:0".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![] };
         let images = (0..6).map(|n| ("ghcr.io/acme/shop".into(), format!("sha256:{n}"))).collect();
         let mut state = State { current: Some(current), images, ..Default::default() };
         for left in [6, 5, 5] {

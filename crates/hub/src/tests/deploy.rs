@@ -108,7 +108,7 @@ fn hung_up(ws: &mut Agent) -> bool {
 }
 
 pub fn done(job: &str, ok: bool) -> Value {
-    json!({ "type": "done", "job": job.parse::<i64>().unwrap(), "ok": ok, "message": if ok { "Serves now." } else { "The health check failed." },
+    json!({ "type": "done", "job": job, "ok": ok, "message": if ok { "Serves now." } else { "The health check failed." },
             "digest": ok.then_some(DIGEST), "warnings": [] })
 }
 
@@ -157,7 +157,7 @@ async fn a_deploy_runs_from_the_button_to_the_result() {
     let run = hear(&mut ws);
     assert_eq!((run["type"].as_str(), run["app"].as_str(), run["action"]["tag"].as_str()), (Some("run"), Some("p-shop"), Some("v1")));
     assert_eq!(run["action"]["noindex"], true);
-    assert_eq!(run["job"].to_string(), job);
+    assert_eq!(run["job"].as_str().unwrap().to_string(), job);
     say(&mut ws, json!({ "type": "step", "job": run["job"], "step": "checking" }));
     let seen = until(&hub, &id, "/latest/step", "checking").await;
     assert_eq!((&seen["latest"]["status"], &seen["current"]), (&json!("running"), &Value::Null));
@@ -188,7 +188,7 @@ async fn a_deploy_runs_from_the_button_to_the_result() {
     assert_eq!(read(res).await["kind"], "stop");
     let run = hear(&mut ws);
     assert_eq!(run["action"], json!({ "do": "stop" }));
-    say(&mut ws, done(&run["job"].to_string(), true));
+    say(&mut ws, done(run["job"].as_str().unwrap(), true));
     let seen = until(&hub, &id, "/status", "stopped").await;
     assert_eq!(seen["current"]["id"], json!(job));
 }
@@ -459,7 +459,7 @@ async fn one_runs_and_one_waits() {
     assert_eq!(by_ci("v1").await["id"], v1["id"], "waiting: the same deploy");
     let mut ws = connect(addr, &token);
     let first = hear(&mut ws);
-    assert_eq!(first["job"].to_string(), v1["id"].as_str().unwrap());
+    assert_eq!(first["job"].as_str().unwrap().to_string(), v1["id"].as_str().unwrap());
     assert_eq!(by_ci("v1").await["id"], v1["id"], "running: the same deploy");
 
     let (v2, v3) = (by_ci("v2").await, by_ci("v3").await);
@@ -521,19 +521,19 @@ async fn a_restart_of_the_hub_fails_nothing() {
     assert_eq!(count(&hub, "SELECT count(*) FROM deploys WHERE status = 'failed'"), 0);
     let addr = listen(&hub).await;
     // One finished while the hub was away, the other still runs.
-    let result = json!({ "job": other.parse::<i64>().unwrap(), "ok": true, "message": "Serves now.", "digest": DIGEST, "warnings": [] });
-    let mut ws = dial_deployer(addr, &token, hello(json!([result]), json!([{ "app": "p-bank", "status": "running", "job": other.parse::<i64>().unwrap() }])));
+    let result = json!({ "job": other, "ok": true, "message": "Serves now.", "digest": DIGEST, "warnings": [] });
+    let mut ws = dial_deployer(addr, &token, hello(json!([result]), json!([{ "app": "p-bank", "status": "running", "job": other }])));
     assert_eq!(hear(&mut ws), before, "the same job again, which changes nothing for a deployer that has it");
     let seen = until(&hub, &bank, "/latest/status", "succeeded").await;
     assert_eq!(seen["current"]["id"], json!(other));
     say(&mut ws, done(&job, true));
-    assert_eq!(hear(&mut ws)["job"].to_string(), waiting);
+    assert_eq!(hear(&mut ws)["job"].as_str().unwrap().to_string(), waiting);
 
     // The deployer restarts and repeats its last results. Nothing happens twice.
     drop(ws);
-    let old = json!({ "job": job.parse::<i64>().unwrap(), "ok": false, "message": "x", "digest": null, "warnings": [] });
+    let old = json!({ "job": job, "ok": false, "message": "x", "digest": null, "warnings": [] });
     let mut ws = dial_deployer(addr, &token, hello(json!([result, old]), json!([])));
-    assert_eq!(hear(&mut ws)["job"].to_string(), waiting);
+    assert_eq!(hear(&mut ws)["job"].as_str().unwrap().to_string(), waiting);
     let seen = app(&hub, &shop).await;
     assert_eq!((&seen["current"]["id"], &seen["current"]["status"]), (&json!(job), &json!("succeeded")));
     assert_eq!(seen["status"], "unknown", "the deployer did not name it, which does not mean that it is gone");
@@ -561,10 +561,10 @@ async fn late_deploys_fail() {
     deploy::tick(&hub.app, start + 29 * 60).unwrap();
     assert_eq!(app(&hub, &id).await["latest"]["status"], "queued", "behind another deploy it may wait as long as that takes");
     deploy::tick(&hub.app, start + 31 * 60).unwrap();
-    assert_eq!(hear(&mut ws)["job"].to_string(), waiting, "the next one starts");
+    assert_eq!(hear(&mut ws)["job"].as_str().unwrap().to_string(), waiting, "the next one starts");
     // The slow one worked after all. It stays failed, but the page says what serves.
     say(&mut ws, done(&job, true));
-    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "running", "job": job.parse::<i64>().unwrap() }] }));
+    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "running", "job": job }] }));
     let seen = until(&hub, &id, "/current/id", job).await;
     assert_eq!(seen["current"]["status"], "failed");
 }
@@ -579,7 +579,7 @@ async fn a_hostile_deployer_reaches_only_its_own_server() {
     let mut victim = connect(addr, &good_token);
     let job = ask(&hub, &shop, json!({ "tag": "v1" })).await;
     hear(&mut victim);
-    let number = job.parse::<i64>().unwrap();
+    let number = job.clone();
     let mine = ask(&hub, &evil, json!({ "tag": "v1" })).await;
 
     let lie = json!({ "job": number, "ok": true, "message": "mine", "digest": DIGEST, "warnings": [] });
@@ -631,12 +631,12 @@ async fn a_hostile_deployer_reaches_only_its_own_server() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_restored_hub_uses_no_job_number_twice() {
+async fn a_restored_hub_takes_the_jobs_of_before_for_none_of_its_own() {
     let hub = Hub::ready().await;
     let addr = listen(&hub).await;
     let (server, token) = server(&hub).await;
     let id = app_on(&hub, &server, "shop").await;
-    for (claimed, expected) in [(41, 42), (i64::MAX, 43)] {
+    for claimed in [json!(41), json!(i64::MAX), json!("k8vq2m1x0c7w5r3t9y6u4p2n")] {
         let result = json!({ "job": claimed, "ok": true, "message": "x", "digest": DIGEST, "warnings": [] });
         let mut ws = dial_deployer(addr, &token, hello(json!([result]), json!([])));
         let seen = async || hub.json("GET", &format!("/api/servers/{server}/deploy"), Value::Null).await;
@@ -648,7 +648,8 @@ async fn a_restored_hub_uses_no_job_number_twice() {
         hear(&mut ws);
         drop(logs);
         drop(ws);
-        assert_eq!(ask(&hub, &id, json!({ "tag": "v1" })).await, expected.to_string(), "{claimed}");
+        let job = ask(&hub, &id, json!({ "tag": "v1" })).await;
+        assert!(job.len() == 24 && job.starts_with(|c: char| c.is_ascii_lowercase()) && claimed != json!(job), "{claimed}");
         while seen().await["deployer"]["connected"] == true {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
@@ -760,7 +761,7 @@ async fn an_old_deployer_gets_no_command_and_a_stopped_app_says_how_it_ended() {
     let path = format!("/api/deploy/apps/{id}");
     let mut old = hello(json!([]), json!([]));
     old["version"] = json!("0.5.0");
-    let mut ws = dial_deployer(addr, &token, old);
+    let ws = dial_deployer(addr, &token, old);
     while hub.json("GET", &format!("/api/servers/{server}/deploy"), Value::Null).await["deployer"]["version"] != "0.5.0" {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
@@ -775,8 +776,12 @@ async fn an_old_deployer_gets_no_command_and_a_stopped_app_says_how_it_ended() {
     assert_eq!(res.status(), 409);
     let body = read(res).await;
     assert!(body["error"]["code"] == "deployer_outdated" && !body.to_string().contains("s3cret"), "{body}");
-    // Without the new settings the spec is what that deployer knows.
+    // Without the new settings too: a deployer before 1.1.0 refuses a CUID2 as its job.
     hub.json("PATCH", &path, json!({ "command": [] })).await;
+    let res = hub.call("POST", &format!("{path}/deploys"), json!({ "tag": "v1" })).await;
+    assert_eq!((res.status(), code(res).await), (StatusCode::CONFLICT, "deployer_outdated".to_string()));
+    drop(ws);
+    let mut ws = dial_deployer(addr, &token, hello(json!([]), json!([])));
     let job = ask(&hub, &id, json!({ "tag": "v1" })).await;
     let run = hear(&mut ws);
     assert!(["pre_deploy", "command", "restart", "noindex"].iter().all(|k| run["action"].get(k).is_none()), "{run}");
@@ -784,10 +789,10 @@ async fn an_old_deployer_gets_no_command_and_a_stopped_app_says_how_it_ended() {
     until(&hub, &id, "/current/id", job.clone()).await;
 
     // Docker gave up restarting it.
-    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "stopped", "job": job.parse::<i64>().unwrap(), "exit_code": 3 }] }));
+    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "stopped", "job": job, "exit_code": 3 }] }));
     let seen = until(&hub, &id, "/exit_code", 3).await;
     assert_eq!(seen["status"], "stopped");
-    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "running", "job": job.parse::<i64>().unwrap() }] }));
+    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "running", "job": job }] }));
     until(&hub, &id, "/exit_code", Value::Null).await;
 }
 
@@ -857,7 +862,7 @@ async fn hostile_input_is_refused() {
         body["image"] = json!(image);
         assert_eq!(hub.call("POST", &apps, body).await.status(), 400, "{config}");
         // The same rules hold for a change.
-        assert_eq!(hub.call("PATCH", "/api/deploy/apps/1", config.clone()).await.status(), 400, "{config}");
+        assert_eq!(hub.call("PATCH", &format!("/api/deploy/apps/{}", hub.first("deploy_apps")), config.clone()).await.status(), 400, "{config}");
     }
     assert_eq!(count(&hub, "SELECT count(*) FROM deploy_apps"), 1, "only the one named a");
     let id = app_on(&hub, &server, "shop").await;
@@ -906,7 +911,7 @@ async fn an_app_goes_only_with_its_containers() {
         assert_eq!(run["action"], json!({ "do": "remove" }));
         // Nobody may bring it back while it goes.
         assert_eq!(code(hub.call("POST", &format!("{path}/deploys"), json!({ "tag": "v2" })).await).await, "being_removed");
-        say(ws.as_mut().unwrap(), done(&run["job"].to_string(), false));
+        say(ws.as_mut().unwrap(), done(run["job"].as_str().unwrap(), false));
     });
     assert_eq!((res.status().as_u16(), code(res).await.as_str()), (409, "remove_failed"));
     assert_eq!(app(&hub, &id).await["current"]["id"], json!(job), "it is still there");
@@ -914,7 +919,7 @@ async fn an_app_goes_only_with_its_containers() {
     let mut events = hub.app.events.subscribe();
     let (res, ()) = tokio::join!(hub.call("DELETE", &path, typed.clone()), async {
         let run = hear_aside(&mut ws).await;
-        say(ws.as_mut().unwrap(), done(&run["job"].to_string(), true));
+        say(ws.as_mut().unwrap(), done(run["job"].as_str().unwrap(), true));
     });
     assert_eq!(res.status(), 204);
     assert_eq!(hub.call("GET", &path, Value::Null).await.status(), 404);
@@ -935,7 +940,7 @@ async fn an_app_goes_only_with_its_containers() {
     until(&hub, &id, "/latest/status", "succeeded").await;
     drop(ws);
     for _ in 0..200 {
-        if !crate::deployer::connected(&hub.app, server.parse().unwrap()) {
+        if !crate::deployer::connected(&hub.app, &server) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -954,7 +959,7 @@ async fn logs_reach_admins_only_while_they_look() {
     let mut ws = connect(addr, &token);
     let (user, second) = hub.join("second", "admin", &[], &[]).await;
     for _ in 0..200 {
-        if crate::deployer::connected(&hub.app, server.parse().unwrap()) {
+        if crate::deployer::connected(&hub.app, &server) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1150,8 +1155,8 @@ async fn failed_deploys_do_not_push_out_what_worked() {
     }
     hub.app.conn().execute(
         "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 250)
-         INSERT INTO deploys (app_id, kind, tag, by, status, created_at, started_at, finished_at) SELECT ?, 'deploy', 'bad', 'GitHub Actions', 'failed', 1, 1, 2 FROM n",
-        [&app],
+         INSERT INTO deploys (app_id, kind, tag, by, status, created_at, started_at, finished_at) SELECT ?, 'deploy', 'bad', 'GitHub Actions', 'failed', ?, 1, 2 FROM n",
+        rusqlite::params![app, hub.app.now()],
     ).unwrap();
     ask(&hub, &app, json!({ "tag": "v3" })).await;
     assert_eq!(count(&hub, "SELECT count(*) FROM deploys"), 202, "the last 200, and what can be brought back");

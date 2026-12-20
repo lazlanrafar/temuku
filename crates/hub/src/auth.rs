@@ -81,14 +81,14 @@ const MAX_WAITING: u32 = 5;
 const MAX_AGENT_LOGS: u32 = 2;
 
 /// Who shares the places of held requests. Agents have their own, so that they cannot take those of others.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub enum Queue {
-    User(i64),
+    User(String),
     /// Waits for a deploy of one app.
-    Ci(i64),
-    Agents(i64),
+    Ci(String),
+    Agents(String),
     /// Log windows of one server.
-    AgentLogs(i64),
+    AgentLogs(String),
 }
 
 impl Limiter {
@@ -126,7 +126,7 @@ pub struct Place<'a>(&'a App, Queue);
 impl<'a> Place<'a> {
     pub fn take(app: &'a App, queue: Queue) -> Result<Self, ApiError> {
         let mut limiter = crate::lock(&app.limiter);
-        let waiting = limiter.waiting.entry(queue).or_default();
+        let waiting = limiter.waiting.entry(queue.clone()).or_default();
         if *waiting >= if matches!(queue, Queue::AgentLogs(_)) { MAX_AGENT_LOGS } else { MAX_WAITING } {
             return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy", "Too many requests at once. Try again in a moment."));
         }
@@ -203,7 +203,7 @@ pub async fn attempt<T: Send + 'static>(
 ) -> Result<T, ApiError> {
     let device = account.and_then(|account| known_device(app, account, &parts.headers));
     // Only for a browser the user logged in with: strangers could fill the places of others.
-    let _place = account.filter(|_| device.is_some()).map(|account| Place::take(app, Queue::User(account.id))).transpose()?;
+    let _place = account.filter(|_| device.is_some()).map(|account| Place::take(app, Queue::User(account.id.clone()))).transpose()?;
     let who = device.map_or_else(|| Who::Ip(caller_ip(&parts.headers, &parts.extensions)), Who::Device);
     crate::lock(&app.limiter).take(&who, app.now())?;
     let _one = app.hashing.acquire().await.map_err(|e| ApiError::internal("hashing queue", e))?;
@@ -250,7 +250,7 @@ fn base32(bytes: &[u8]) -> String {
 
 #[derive(Clone)]
 pub struct Account {
-    id: i64,
+    id: String,
     username: String,
     /// None until the invitation is accepted.
     pub password_hash: Option<String>,
@@ -262,7 +262,7 @@ pub struct Account {
 fn account_where(conn: &Connection, column: &str, value: impl rusqlite::ToSql) -> Result<Option<Account>, ApiError> {
     Ok(conn
         .prepare_cached(&format!("SELECT id, username, password_hash, totp_secret, totp_pending, totp_last_step FROM users WHERE {column} = ?"))?
-        .query_row([value], |r| {
+        .query_row([&value], |r| {
             Ok(Account {
                 id: r.get(0)?,
                 username: r.get(1)?,
@@ -275,12 +275,13 @@ fn account_where(conn: &Connection, column: &str, value: impl rusqlite::ToSql) -
         .optional()?)
 }
 
-pub fn account(conn: &Connection, id: i64) -> Result<Option<Account>, ApiError> {
+pub fn account(conn: &Connection, id: &str) -> Result<Option<Account>, ApiError> {
     account_where(conn, "id", id)
 }
 
-async fn own_account(app: &Shared, user: User) -> Result<Account, ApiError> {
-    app.blocking(move |app| account_where(&app.conn(), "id", user.id)?.ok_or_else(|| ApiError::unauthorized("unauthenticated", "Log in to continue."))).await
+async fn own_account(app: &Shared, user: &User) -> Result<Account, ApiError> {
+    let id = user.id.clone();
+    app.blocking(move |app| account_where(&app.conn(), "id", &id)?.ok_or_else(|| ApiError::unauthorized("unauthenticated", "Log in to continue."))).await
 }
 
 /// A hash with the usual cost that no password fits. Checked for unknown users, so the time tells nothing.
@@ -301,10 +302,10 @@ fn check_password(account: &Account, password: &str) -> Result<(), ApiError> {
 const MAX_SESSIONS: i64 = 50;
 
 /// Ends the oldest session of a user with too many. Nothing when the password changed since `hash` was read: whoever changed it ended all sessions.
-pub fn new_session(conn: &Connection, user: i64, hash: &str) -> Result<Option<String>, ApiError> {
+pub fn new_session(conn: &Connection, user: &str, hash: &str) -> Result<Option<String>, ApiError> {
     conn.execute(
         "DELETE FROM user_sessions WHERE user_id = ?1 AND token_hash NOT IN (SELECT token_hash FROM user_sessions WHERE user_id = ?1 ORDER BY expires_at DESC LIMIT ?2)",
-        [user, MAX_SESSIONS - 1],
+        params![user, MAX_SESSIONS - 1],
     )?;
     let token = random_hex(32);
     let added = conn.execute(
@@ -345,22 +346,22 @@ fn device_cookie(app: &App, password_hash: &str) -> (header::HeaderName, String)
 }
 
 /// Who sends a request. Handlers below `require_session` get it as an extension.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct User {
-    pub id: i64,
+    pub id: String,
     pub admin: bool,
     /// The hash of the session, or of the token of the connection.
     pub session: [u8; 32],
     /// The AI agent that asks for this user.
-    pub connection: Option<i64>,
+    pub connection: Option<String>,
 }
 
 impl User {
     /// The id to filter by in `visible`, or None for an admin in the web app, who sees everything.
-    pub fn viewer(self) -> Option<i64> {
-        match self.connection {
-            Some(connection) => Some(-connection),
-            None => (!self.admin).then_some(self.id),
+    pub fn viewer(&self) -> Option<&str> {
+        match &self.connection {
+            Some(connection) => Some(connection),
+            None => (!self.admin).then_some(&self.id),
         }
     }
 }
@@ -406,9 +407,9 @@ pub async fn me(State(app): State<Shared>, headers: HeaderMap) -> Result<Json<se
     app.blocking(move |app| {
         let conn = app.conn();
         let me = user.map(|user| {
-            conn.query_row("SELECT username, email, totp_secret IS NOT NULL FROM users WHERE id = ?", [user.id], |r| {
+            conn.query_row("SELECT username, email, totp_secret IS NOT NULL FROM users WHERE id = ?", [&user.id], |r| {
                 let role = if user.admin { users::Role::Admin } else { users::Role::Viewer };
-                let me = serde_json::json!({ "id": user.id.to_string(), "username": r.get::<_, String>(0)?, "email": r.get::<_, Option<String>>(1)?, "role": role });
+                let me = serde_json::json!({ "id": user.id, "username": r.get::<_, String>(0)?, "email": r.get::<_, Option<String>>(1)?, "role": role });
                 Ok((me, r.get::<_, bool>(2)?))
             })
         });
@@ -475,17 +476,18 @@ pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Set
         let hash = hash_password(&body.password)?;
         let conn = app.conn();
         // Two visitors at once: one statement decides who was first.
-        let first = conn.execute(
-            "INSERT INTO users (username, email, admin, password_hash) SELECT ?, ?, 1, ? WHERE NOT EXISTS (SELECT 1 FROM users)",
-            params![username, email, hash],
-        )?;
-        if first == 0 {
-            return Err(done());
-        }
+        let first: Option<String> = conn
+            .query_row(
+                "INSERT INTO users (username, email, admin, password_hash) SELECT ?, ?, 1, ? WHERE NOT EXISTS (SELECT 1 FROM users) RETURNING id",
+                params![username, email, hash],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(first) = first else { return Err(done()) };
         if let Err(e) = fs::remove_file(app.config.data_dir.join(SETUP_CODE_FILE)) {
             eprintln!("remove the setup code: {e}");
         }
-        Ok((new_session(&conn, conn.last_insert_rowid(), &hash)?.ok_or_else(done)?, hash))
+        Ok((new_session(&conn, &first, &hash)?.ok_or_else(done)?, hash))
     })
     .await?;
     Ok(logged_in(&app, &token, &hash))
@@ -517,19 +519,19 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Log
             let Some(code) = body.code.filter(|c| !c.trim().is_empty()) else {
                 return Err(ApiError::unauthorized("totp_required", "Enter the code from your authenticator app."));
             };
-            use_code(&conn, id, secret, &code)?;
+            use_code(&conn, &id, secret, &code)?;
         }
-        Ok((new_session(&conn, id, &hash)?.ok_or_else(wrong)?, hash))
+        Ok((new_session(&conn, &id, &hash)?.ok_or_else(wrong)?, hash))
     })
     .await?;
     Ok(logged_in(&app, &token, &hash))
 }
 
 /// Checks a code and marks its step as used, under the one database lock.
-fn use_code(conn: &Connection, user: i64, secret: &[u8], code: &str) -> Result<(), ApiError> {
+fn use_code(conn: &Connection, user: &str, secret: &[u8], code: &str) -> Result<(), ApiError> {
     let last: i64 = conn.query_row("SELECT totp_last_step FROM users WHERE id = ?", [user], |r| r.get(0))?;
     let step = check_code(secret, code, last, now())?;
-    conn.execute("UPDATE users SET totp_last_step = ? WHERE id = ?", [step, user])?;
+    conn.execute("UPDATE users SET totp_last_step = ? WHERE id = ?", params![step, user])?;
     Ok(())
 }
 
@@ -555,7 +557,7 @@ pub async fn change_password(
     parts: Parts,
     Body(body): Body<NewPassword>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let account = own_account(&app, user).await?;
+    let account = own_account(&app, &user).await?;
     let own = account.clone();
     let hash = attempt(&app, &parts, Some(&account), move |app| {
         check_password(&own, &body.current)?;
@@ -590,7 +592,7 @@ fn bad_link() -> ApiError {
 
 /// The user a link is for. The token is 256 random bits, so guesses need no limit.
 fn linked(conn: &Connection, token: &str, now: i64) -> Result<Account, ApiError> {
-    let id: Option<i64> = conn
+    let id: Option<String> = conn
         .prepare_cached("SELECT user_id FROM user_links WHERE token_hash = ? AND expires_at > ?")?
         .query_row(params![sha256(token), now], |r| r.get(0))
         .optional()?;
@@ -601,7 +603,7 @@ pub async fn check_link(State(app): State<Shared>, Body(body): Body<Link>) -> Re
     app.blocking(move |app| {
         let conn = app.conn();
         let account = linked(&conn, &body.token, app.now())?;
-        let email: Option<String> = conn.query_row("SELECT email FROM users WHERE id = ?", [account.id], |r| r.get(0))?;
+        let email: Option<String> = conn.query_row("SELECT email FROM users WHERE id = ?", [&account.id], |r| r.get(0))?;
         let kind = if account.password_hash.is_some() { "reset" } else { "invite" };
         Ok(Json(serde_json::json!({ "kind": kind, "username": account.username, "email": email })))
     })
@@ -623,7 +625,7 @@ pub async fn accept_link(State(app): State<Shared>, Body(body): Body<Accept>) ->
         let token = body.token.clone();
         app.blocking(move |app| linked(&app.conn(), &token, app.now())).await?
     };
-    let _place = Place::take(&app, Queue::User(found.id))?;
+    let _place = Place::take(&app, Queue::User(found.id.clone()))?;
     let _one = app.hashing.acquire().await.map_err(|e| ApiError::internal("hashing queue", e))?;
     let (token, hash) = app
         .blocking(move |app| {
@@ -636,8 +638,8 @@ pub async fn accept_link(State(app): State<Shared>, Body(body): Body<Accept>) ->
                 let email = users::clean_email(body.email.as_deref())?;
                 tx.execute("UPDATE users SET username = ?, email = ? WHERE id = ?", params![username, email, account.id]).map_err(users::constraint)?;
             }
-            let apps = set_password(&tx, account.id, &hash, app.now())?;
-            let token = new_session(&tx, account.id, &hash)?.ok_or_else(bad_link)?;
+            let apps = set_password(&tx, &account.id, &hash, app.now())?;
+            let token = new_session(&tx, &account.id, &hash)?.ok_or_else(bad_link)?;
             tx.commit()?;
             connections::ended(app, &conn, &apps)?;
             Ok((token, hash))
@@ -653,21 +655,21 @@ pub fn void_links(conn: &Connection) -> rusqlite::Result<usize> {
 
 /// For someone who lost the old password, and maybe the phone too: turns two-factor login off, removes the passkeys and ends
 /// every session and every connection, because whoever took the account over may have made some. Returns the apps for `ended`.
-fn set_password(conn: &Connection, user: i64, hash: &str, now: i64) -> rusqlite::Result<Vec<i64>> {
+fn set_password(conn: &Connection, user: &str, hash: &str, now: i64) -> rusqlite::Result<Vec<String>> {
     if conn.query_row("SELECT admin AND password_hash IS NOT NULL FROM users WHERE id = ?", [user], |r| r.get(0))? {
         void_links(conn)?;
     }
     conn.execute("UPDATE users SET password_hash = ?, totp_secret = NULL, totp_pending = NULL WHERE id = ?", params![hash, user])?;
-    conn.execute("DELETE FROM user_sessions WHERE user_id = ?", [user])?;
-    conn.execute("DELETE FROM passkeys WHERE user_id = ?", [user])?;
-    conn.execute("DELETE FROM user_links WHERE user_id = ?", [user])?;
+    conn.execute("DELETE FROM user_sessions WHERE user_id = ?", [&user])?;
+    conn.execute("DELETE FROM passkeys WHERE user_id = ?", [&user])?;
+    conn.execute("DELETE FROM user_links WHERE user_id = ?", [&user])?;
     connections::end_all(conn, user, "Temuku", "the password was reset", now)
 }
 
 // ---- two-factor login
 
 pub async fn totp_start(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<Json<serde_json::Value>, ApiError> {
-    let account = own_account(&app, user).await?;
+    let account = own_account(&app, &user).await?;
     app.blocking(move |app| {
         if account.totp_secret.is_some() {
             return Err(already_enabled());
@@ -706,7 +708,7 @@ pub async fn totp_enable(
     parts: Parts,
     Body(body): Body<TotpEnable>,
 ) -> Result<StatusCode, ApiError> {
-    let account = own_account(&app, user).await?;
+    let account = own_account(&app, &user).await?;
     let own = account.clone();
     attempt(&app, &parts, Some(&account), move |app| {
         if own.totp_secret.is_some() {
@@ -743,7 +745,7 @@ pub async fn totp_disable(
     parts: Parts,
     Body(body): Body<TotpDisable>,
 ) -> Result<StatusCode, ApiError> {
-    let account = own_account(&app, user).await?;
+    let account = own_account(&app, &user).await?;
     let own = account.clone();
     attempt(&app, &parts, Some(&account), move |app| {
         let Some(secret) = &own.totp_secret else {
@@ -751,8 +753,8 @@ pub async fn totp_disable(
         };
         check_password(&own, &body.password)?;
         let conn = app.conn();
-        use_code(&conn, user.id, secret, &body.code)?;
-        conn.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", [user.id])?;
+        use_code(&conn, &user.id, secret, &body.code)?;
+        conn.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", [&user.id])?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -768,7 +770,7 @@ pub fn reset_password(conn: &mut Connection, username: Option<&str>, password: &
     let name = match username {
         Some(name) => name.to_ascii_lowercase(),
         None => {
-            let admins: Vec<String> = tx.prepare("SELECT username FROM users WHERE admin ORDER BY id")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+            let admins: Vec<String> = tx.prepare("SELECT username FROM users WHERE admin ORDER BY rowid")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
             match <[String; 1]>::try_from(admins) {
                 Ok([name]) => name,
                 Err(names) => return Err(ApiError::bad("which_user", format!("There are several admins. Add a username: {}.", names.join(", ")))),
@@ -776,7 +778,7 @@ pub fn reset_password(conn: &mut Connection, username: Option<&str>, password: &
         }
     };
     let account = account_where(&tx, "username", name)?.ok_or_else(|| ApiError::not_found("There is no user with this name."))?;
-    set_password(&tx, account.id, &hash, now())?;
+    set_password(&tx, &account.id, &hash, now())?;
     tx.commit()?;
     Ok(account.username)
 }

@@ -22,7 +22,7 @@ impl Deployer {
         // Waits for a job of the database that runs, so that psql never meets a container that is being replaced.
         let folder = Folder::lock(&self.cfg.state, app).map_err(|e| format!("The state of {app} cannot be read ({e})."))?;
         let current = folder.load().ok().and_then(|s| s.current).ok_or_else(|| format!("{app} was not deployed yet."))?;
-        let running = docker::find(app, current.job).map_err(|e| e.to_string())?.filter(|c| c.state == "running");
+        let running = docker::find(app, &current.job).map_err(|e| e.to_string())?.filter(|c| c.state == "running");
         let c = running.ok_or_else(|| format!("{app} does not run. Start it, then try again."))?;
         let mut env = Vec::new();
         if !t.drop {
@@ -142,7 +142,7 @@ mod tests {
     }
 
     fn serving(fake: &Fake) {
-        let version = crate::state::Version { job: 1, image: "ghcr.io/acme/pg".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always, cron: vec![] };
+        let version = crate::state::Version { job: "1".into(), image: "ghcr.io/acme/pg".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always, cron: vec![] };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
     }
 
@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn psql_gets_the_passwords_through_its_env_and_the_sql_on_stdin() {
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         serving(&fake);
         assert_eq!(fake.deployer.run_tenant("shop", &tenant(true, false)), Ok(()));
         let execs = fake.execs.lock().unwrap();
@@ -204,7 +204,7 @@ mod tests {
 
     #[test]
     fn nothing_runs_without_a_running_database_or_with_a_bad_name() {
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "exited", "Exited (0)")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "exited", "Exited (0)")], |_| None);
         assert_eq!(fake.deployer.run_tenant("shop", &tenant(false, false)).unwrap_err(), "shop was not deployed yet.");
         serving(&fake);
         assert_eq!(fake.deployer.run_tenant("shop", &tenant(false, false)).unwrap_err(), "shop does not run. Start it, then try again.");
@@ -213,7 +213,7 @@ mod tests {
         assert!(fake.deployer.run_tenant("shop", &bad).unwrap_err().contains("not allowed"));
         assert!(fake.execs.lock().unwrap().is_empty());
 
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |asked| asked.ends_with("/exec").then_some("no such file"));
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |asked| asked.ends_with("/exec").then_some("no such file"));
         serving(&fake);
         assert_eq!(fake.deployer.run_tenant("shop", &tenant(false, false)).unwrap_err(), "psql could not run. Docker says: no such file.");
     }

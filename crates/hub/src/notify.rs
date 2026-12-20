@@ -105,9 +105,9 @@ pub fn send_webhook(url: &str, event: &Value) -> Result<(), String> {
 pub fn drain_outbox(app: &App, channel: &str, now: i64) -> Result<(), ApiError> {
     let mut others = true;
     while others {
-        let due: Option<(i64, String, usize, bool)> = app
+        let due: Option<(String, String, usize, bool)> = app
             .conn()
-            .query_row("SELECT id, event, attempts, who IS NULL FROM outbox WHERE channel = ? AND next_at <= ? ORDER BY who IS NOT NULL, id LIMIT 1", params![channel, now], |r| {
+            .query_row("SELECT id, event, attempts, who IS NULL FROM outbox WHERE channel = ? AND next_at <= ? ORDER BY who IS NOT NULL, rowid LIMIT 1", params![channel, now], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as usize, r.get(3)?))
             })
             .optional()?;
@@ -120,11 +120,11 @@ pub fn drain_outbox(app: &App, channel: &str, now: i64) -> Result<(), ApiError> 
             let text = event["message"].as_str().unwrap_or_default();
             telegram_settings(app)?.map(|(token, chat_id)| send_telegram(&app.telegram_api, &token, &chat_id, text))
         };
-        let forget = || app.conn().execute("DELETE FROM outbox WHERE id = ?", [id]);
+        let forget = || app.conn().execute("DELETE FROM outbox WHERE id = ?", [&id]);
         match sent {
             // The channel was turned off.
             None => {
-                app.conn().execute("DELETE FROM outbox WHERE channel = ?", [channel])?;
+                app.conn().execute("DELETE FROM outbox WHERE channel = ?", [&channel])?;
                 return Ok(());
             }
             Some(Ok(())) => {

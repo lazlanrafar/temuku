@@ -12,7 +12,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use temuku_proto::deploy::FromDeployer;
+use temuku_proto::deploy::{check, FromDeployer};
 
 const MAX_STREAMS: usize = 4;
 const MAX_TAIL: u32 = 500;
@@ -81,8 +81,9 @@ impl Streams {
 /// The newest container of the app, so that a deploy that does not get healthy can be watched too.
 fn show(hub: &Outbox, stream: u32, app: &str, tail: u32, stop: &Stop) -> Result<(), String> {
     let all = docker::ours().map_err(|e| e.to_string())?;
-    let job = |c: &&docker::Listed| c.label(docker::JOB).and_then(|j| j.parse::<i64>().ok());
-    let newest = all.iter().filter(|c| c.label(docker::APP) == Some(app)).max_by_key(job).ok_or("The app has no container.")?;
+    // A job is random since 1.1.0: the newest is the one made last, and a deploy before its pre-deploy or scheduled run.
+    let newest = |c: &&docker::Listed| (c.label(docker::JOB).is_some_and(check::job), c.created);
+    let newest = all.iter().filter(|c| c.label(docker::APP) == Some(app)).max_by_key(newest).ok_or("The app has no container.")?;
     let (mut log, handle) = docker::logs(&newest.id, tail.min(MAX_TAIL), true).map_err(|e| e.to_string())?;
     *lock(&stop.docker) = Some(handle);
     let mut limit = Limit { left: BURST, at: Instant::now(), dropped: 0 };
