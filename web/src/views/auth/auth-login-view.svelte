@@ -4,6 +4,10 @@
   import Form from '../../components/molecules/form.svelte'
   import AuthLayout from '../../components/layouts/auth-layout.svelte'
   import { loadMe } from '../../store.svelte'
+  import Button from '../../components/atoms/button.svelte'
+  import Icon from '../../components/atoms/icon.svelte'
+  import { message } from '../../api'
+  import { passkeyLogin, passkeysWork } from '../../passkey'
 
   let name = $state('')
   let password = $state('')
@@ -21,6 +25,20 @@
       throw e
     }
     await loadMe()
+  }
+
+  let busy = $state(false)
+  let failed = $state('')
+  async function withPasskey() {
+    busy = true
+    failed = ''
+    try {
+      if (await passkeyLogin()) await loadMe()
+    } catch (e) {
+      failed = message(e)
+    } finally {
+      busy = false
+    }
   }
 </script>
 
@@ -41,4 +59,10 @@
         </label>
       {/if}
     </Form>
+    {#if passkeysWork}
+      <div class="grid gap-3 border-t pt-4">
+        {#if failed}<p role="alert" class="alert">{failed}</p>{/if}
+        <Button pending={busy} onclick={withPasskey}><Icon name="lock" />Log in with a passkey</Button>
+      </div>
+    {/if}
 </AuthLayout>

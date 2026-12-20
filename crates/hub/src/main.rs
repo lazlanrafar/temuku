@@ -19,6 +19,7 @@ mod mcp;
 mod monitor;
 mod notify;
 mod oauth;
+mod passkey;
 mod projects;
 mod projects_api;
 mod proposals;
@@ -86,6 +87,7 @@ pub struct App {
     pub github: backups::GitHub,
     /// The GitHub Apps for the backups that admins started to make.
     pub github_states: Mutex<github_app::States>,
+    pub passkeys: passkey::Challenges,
     /// The time the tests set; 0 is the real one.
     #[cfg(test)]
     pub clock: std::sync::atomic::AtomicI64,
@@ -116,6 +118,7 @@ impl App {
             check_repository: backups::check_github,
             github: Box::new(backups::call_github),
             github_states: Mutex::default(),
+            passkeys: Default::default(),
             #[cfg(test)]
             clock: Default::default(),
         }))

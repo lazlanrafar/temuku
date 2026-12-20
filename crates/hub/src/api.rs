@@ -4,7 +4,7 @@ use crate::{
     auth::{self, User},
     connections, cron, db, deploy, deploy_api, deployer, disk, github_app,
     live::{self, Viewer},
-    mcp, monitor, notify, oauth, projects, projects_api, proposals, users, App, Shared, VERSION,
+    mcp, monitor, notify, oauth, passkey, projects, projects_api, proposals, users, App, Shared, VERSION,
 };
 use axum::{
     body::{to_bytes, Body as Content},
@@ -171,6 +171,9 @@ pub fn router(app: Shared) -> Router {
         .route("/api/totp/start", post(auth::totp_start))
         .route("/api/totp/enable", post(auth::totp_enable))
         .route("/api/totp/disable", post(auth::totp_disable))
+        .route("/api/passkeys", get(passkey::list).post(passkey::add))
+        .route("/api/passkeys/challenge", post(passkey::start))
+        .route("/api/passkeys/{id}", delete(passkey::remove))
         .route("/api/servers", get(list_servers))
         .route("/api/servers/{id}", get(get_server))
         .route("/api/servers/{id}/history", get(history))
@@ -250,6 +253,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/me", get(auth::me))
         .route("/api/setup", post(auth::setup))
         .route("/api/login", post(auth::login))
+        .route("/api/passkey/challenge", post(passkey::start))
+        .route("/api/passkey/login", post(passkey::login))
         .route("/api/link/check", post(auth::check_link))
         .route("/api/link/accept", post(auth::accept_link))
         .merge(private)

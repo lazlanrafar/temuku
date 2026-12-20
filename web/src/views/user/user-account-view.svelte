@@ -7,6 +7,7 @@
   import UserIdentityFields from '../../components/organisms/user/user-identity-fields.svelte'
   import NewPassword from '../../components/molecules/new-password.svelte'
   import UserTotp from '../../components/organisms/user/user-totp.svelte'
+  import UserPasskeys from '../../components/organisms/user/user-passkeys.svelte'
   import { loadMe, store } from '../../store.svelte'
 
   const user = $derived(store.me?.user)
@@ -29,6 +30,7 @@
     profile: 'You log in with either of them.',
     password: 'A new password logs you out on every other device.',
     totp: 'A code from your phone on top of the password.',
+    passkeys: 'Log in with a fingerprint, face or PIN instead of the password and the code.',
   }
 </script>
 
@@ -49,5 +51,6 @@
   </Form>
 {/snippet}
 {#snippet totp()}<UserTotp />{/snippet}
+{#snippet passkeys()}<UserPasskeys />{/snippet}
 
-<SettingsTabs sections={ACCOUNT_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { profile, password: secret, totp }[id]! }))} />
+<SettingsTabs sections={ACCOUNT_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { profile, password: secret, totp, passkeys }[id]! }))} />

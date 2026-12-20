@@ -20,6 +20,7 @@ mod backups;
 mod deploy;
 mod mcp;
 mod oauth;
+mod passkey;
 mod projects;
 
 const PASSWORD: &str = "correct horse battery";
@@ -1123,6 +1124,10 @@ const EVERYONE: &[(&str, &str)] = &[
     ("POST", "/api/totp/start"),
     ("POST", "/api/totp/enable"),
     ("POST", "/api/totp/disable"),
+    ("GET", "/api/passkeys"),
+    ("POST", "/api/passkeys"),
+    ("POST", "/api/passkeys/challenge"),
+    ("DELETE", "/api/passkeys/{id}"),
     ("GET", "/api/servers"),
     ("GET", "/api/servers/{id}"),
     ("GET", "/api/servers/{id}/history"),
@@ -1219,6 +1224,8 @@ const PUBLIC: &[(&str, &str)] = &[
     ("GET", "/api/me"),
     ("POST", "/api/setup"),
     ("POST", "/api/login"),
+    ("POST", "/api/passkey/challenge"),
+    ("POST", "/api/passkey/login"),
     ("POST", "/api/link/check"),
     ("POST", "/api/link/accept"),
     ("POST", "/api/agent/report"),

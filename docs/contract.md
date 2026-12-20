@@ -31,6 +31,8 @@ The response carries no instructions.
 | `GET /api/me` (no login) | | `Me` |
 | `POST /api/setup` (no login, while there is no user) | `{username, email?, password}` | 204 and a session as the first admin; 409 `already_set_up` |
 | `POST /api/login` (no login) | `{login, password, code?}`, login is a username or an email | 204; 401 `invalid_login`, or `totp_required` when the password is right and a code is missing |
+| `POST /api/passkey/challenge` (no login) | | `{challenge, rp_id}` for `navigator.credentials.get`; the hub stores nothing until a login with it works |
+| `POST /api/passkey/login` (no login) | `{id, client_data, authenticator_data, signature}`, base64url | 204 and the session cookie, without a TOTP code: the device checked who holds the passkey. 401 `invalid_passkey`, counted like a wrong password. Each challenge logs in once. The relying party is the host of `TEMUKU_PUBLIC_URL`, so passkeys need a domain name or localhost, not an IP address. A password reset removes every passkey of the user |
 | `POST /api/link/check` (no login) | `{token}` | `LinkInfo`; 400 `invalid_link` when it is wrong, used or expired |
 | `POST /api/link/accept` (no login) | `{token, username?, email?, password}` | 204 and a session; a reset link ignores username and email |
 | `PATCH /api/me` | `{username, email}`, an empty email clears it | 204; 409 `username_taken`, `email_taken` |
@@ -39,6 +41,10 @@ The response carries no instructions.
 | `POST /api/totp/start` | | `{secret, otpauth_url}` |
 | `POST /api/totp/enable` | `{code}` | 204 |
 | `POST /api/totp/disable` | `{password, code}` | 204 |
+| `GET /api/passkeys` | | `{id, name, credential, created_at, used_at}[]`, the passkeys of the caller; `credential` is the WebAuthn id in base64url |
+| `POST /api/passkeys/challenge` | | `{challenge, rp_id}` for `navigator.credentials.create`, signed by the hub for this user, valid 5 minutes |
+| `POST /api/passkeys` | `{name, id, client_data, authenticator_data, public_key, alg}`, base64url; `public_key` from `getPublicKey()` (SPKI), `alg` -7 (ES256) or -8 (EdDSA) | 201 `{id}`; 400 `invalid_passkey` when the origin, the relying party, the challenge or user verification do not match, `unsupported_passkey`; 409 `passkey_exists`, `too_many_passkeys` (20) |
+| `DELETE /api/passkeys/{id}` | | 204 |
 | `GET /api/servers` | | `ServerSummary[]` |
 | `POST /api/servers` (admin) | `{name}` | `Enrolled` (the token is shown once, inside the command) |
 | `GET /api/servers/{id}` | | `ServerDetail` |

@@ -191,7 +191,7 @@ pub fn caller_ip(headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
 
 /// Runs one password or code check: counted against the limits, one at a time (argon2 takes 19 MB each).
 /// `account` is the one the check is about, if there is one.
-async fn attempt<T: Send + 'static>(
+pub async fn attempt<T: Send + 'static>(
     app: &Shared,
     parts: &Parts,
     account: Option<&Account>,
@@ -245,11 +245,11 @@ fn base32(bytes: &[u8]) -> String {
 // ---- accounts and sessions
 
 #[derive(Clone)]
-struct Account {
+pub struct Account {
     id: i64,
     username: String,
     /// None until the invitation is accepted.
-    password_hash: Option<String>,
+    pub password_hash: Option<String>,
     totp_secret: Option<Vec<u8>>,
     totp_pending: Option<Vec<u8>>,
     totp_last_step: i64,
@@ -269,6 +269,10 @@ fn account_where(conn: &Connection, column: &str, value: impl rusqlite::ToSql) -
             })
         })
         .optional()?)
+}
+
+pub fn account(conn: &Connection, id: i64) -> Result<Option<Account>, ApiError> {
+    account_where(conn, "id", id)
 }
 
 async fn own_account(app: &Shared, user: User) -> Result<Account, ApiError> {
@@ -293,7 +297,7 @@ fn check_password(account: &Account, password: &str) -> Result<(), ApiError> {
 const MAX_SESSIONS: i64 = 50;
 
 /// Ends the oldest session of a user with too many. Nothing when the password changed since `hash` was read: whoever changed it ended all sessions.
-fn new_session(conn: &Connection, user: i64, hash: &str) -> Result<Option<String>, ApiError> {
+pub fn new_session(conn: &Connection, user: i64, hash: &str) -> Result<Option<String>, ApiError> {
     conn.execute(
         "DELETE FROM user_sessions WHERE user_id = ?1 AND token_hash NOT IN (SELECT token_hash FROM user_sessions WHERE user_id = ?1 ORDER BY expires_at DESC LIMIT ?2)",
         [user, MAX_SESSIONS - 1],
@@ -320,7 +324,7 @@ fn set_cookie(app: &App, name: &str, value: &str, max_age: i64) -> (header::Head
     (header::SET_COOKIE, format!("{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"))
 }
 
-fn logged_in(app: &App, token: &str, password_hash: &str) -> impl IntoResponse + use<> {
+pub fn logged_in(app: &App, token: &str, password_hash: &str) -> impl IntoResponse + use<> {
     let cookies = [set_cookie(app, "temuku_session", token, SESSION_SECS), device_cookie(app, password_hash)];
     (StatusCode::NO_CONTENT, AppendHeaders(cookies))
 }
@@ -605,7 +609,7 @@ pub fn void_links(conn: &Connection) -> rusqlite::Result<usize> {
     conn.execute("DELETE FROM user_links", [])
 }
 
-/// For someone who lost the old password, and maybe the phone too: turns two-factor login off and ends
+/// For someone who lost the old password, and maybe the phone too: turns two-factor login off, removes the passkeys and ends
 /// every session and every connection, because whoever took the account over may have made some. Returns the apps for `ended`.
 fn set_password(conn: &Connection, user: i64, hash: &str, now: i64) -> rusqlite::Result<Vec<i64>> {
     if conn.query_row("SELECT admin AND password_hash IS NOT NULL FROM users WHERE id = ?", [user], |r| r.get(0))? {
@@ -613,6 +617,7 @@ fn set_password(conn: &Connection, user: i64, hash: &str, now: i64) -> rusqlite:
     }
     conn.execute("UPDATE users SET password_hash = ?, totp_secret = NULL, totp_pending = NULL WHERE id = ?", params![hash, user])?;
     conn.execute("DELETE FROM user_sessions WHERE user_id = ?", [user])?;
+    conn.execute("DELETE FROM passkeys WHERE user_id = ?", [user])?;
     conn.execute("DELETE FROM user_links WHERE user_id = ?", [user])?;
     connections::end_all(conn, user, "Temuku", "the password was reset", now)
 }
@@ -640,7 +645,7 @@ fn already_enabled() -> ApiError {
 }
 
 /// The session is fine when only a code or password is wrong; a 401 would send the browser to the login page.
-fn not_a_logout(mut e: ApiError) -> ApiError {
+pub fn not_a_logout(mut e: ApiError) -> ApiError {
     if e.status == StatusCode::UNAUTHORIZED {
         e.status = StatusCode::BAD_REQUEST;
     }

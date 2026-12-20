@@ -45,6 +45,7 @@ export const ACCOUNT_SETTINGS: [string, string, IconName][] = [
   ['profile', 'Profile', 'user'],
   ['password', 'Password', 'lock'],
   ['totp', 'Two-step login', 'lock'],
+  ['passkeys', 'Passkeys', 'lock'],
 ]
 /** The sections of the hub settings, in the second side bar. */
 export const HUB_SETTINGS: [string, string, IconName][] = [

@@ -507,6 +507,20 @@ ALTER TABLE settings ADD COLUMN backup_installation INTEGER;
 ","
 -- What the serving image of an app runs (bun, node, python...), as its deployer read the image, for the logo on the page.
 ALTER TABLE deploy_apps ADD COLUMN runtime TEXT;
+","
+-- Passkeys: the credential id and the public key (the P-256 point or the Ed25519 key) of each.
+CREATE TABLE passkeys (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    credential BLOB NOT NULL UNIQUE,
+    public_key BLOB NOT NULL,
+    alg INTEGER NOT NULL,
+    sign_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    used_at INTEGER
+);
+CREATE INDEX passkeys_user ON passkeys (user_id);
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,
