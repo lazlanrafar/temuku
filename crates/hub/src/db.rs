@@ -521,7 +521,222 @@ CREATE TABLE passkeys (
     used_at INTEGER
 );
 CREATE INDEX passkeys_user ON passkeys (user_id);
+","
+-- Every integer id becomes a CUID2: cuid_ids() rebuilds the tables after this. The old number stays in old_id where it is
+-- part of a name outside the row: the place of a sealed value, a backup release, the job of a container.
+ALTER TABLE projects ADD COLUMN old_id INTEGER;
+ALTER TABLE services ADD COLUMN old_id INTEGER;
+ALTER TABLE deploys ADD COLUMN old_id INTEGER;
+ALTER TABLE proposals ADD COLUMN old_id INTEGER;
+ALTER TABLE tenants ADD COLUMN old_id INTEGER;
+UPDATE projects SET old_id = id;
+UPDATE services SET old_id = id;
+UPDATE deploys SET old_id = id;
+UPDATE proposals SET old_id = id;
+UPDATE tenants SET old_id = id;
+CREATE INDEX deploys_old ON deploys (old_id) WHERE old_id IS NOT NULL;
+-- Lists that were in the order of the id are in that of the time now, with the rowid after it.
+DROP INDEX deploys_app;
+CREATE INDEX deploys_app ON deploys (app_id, created_at);
+DROP INDEX deploy_activity_server;
+CREATE INDEX deploy_activity_server ON deploy_activity (server_id, at);
+DROP INDEX deploy_activity_by;
+CREATE INDEX deploy_activity_by ON deploy_activity (server_id, by, app, at);
+DROP VIEW visible;
+DROP VIEW granted;
 "];
+
+/// The migration after which `cuid_ids` runs.
+const CUID_IDS: usize = 20;
+
+/// Each column that held an integer id, with the table whose id it is. Columns without REFERENCES are here too.
+pub(crate) const INTEGER_IDS: &[(&str, &str, &str)] = &[
+    ("servers", "id", "servers"),
+    ("latest_report", "server_id", "servers"),
+    ("latest_disk_usage", "server_id", "servers"),
+    ("samples", "server_id", "servers"),
+    ("samples_hourly", "server_id", "servers"),
+    ("groups", "id", "groups"),
+    ("groups", "server_id", "servers"),
+    ("group_samples", "group_id", "groups"),
+    ("group_samples_hourly", "group_id", "groups"),
+    ("outbox", "id", "outbox"),
+    ("over_limit", "server_id", "servers"),
+    ("alerts", "id", "alerts"),
+    ("alerts", "server_id", "servers"),
+    ("apps", "id", "apps"),
+    ("apps", "server_id", "servers"),
+    ("apps", "alert_id", "alerts"),
+    ("disk_snapshots", "server_id", "servers"),
+    ("users", "id", "users"),
+    ("user_sessions", "user_id", "users"),
+    ("user_links", "user_id", "users"),
+    ("server_groups", "id", "server_groups"),
+    ("server_group_servers", "group_id", "server_groups"),
+    ("server_group_servers", "server_id", "servers"),
+    ("user_server_groups", "user_id", "users"),
+    ("user_server_groups", "group_id", "server_groups"),
+    ("user_servers", "user_id", "users"),
+    ("user_servers", "server_id", "servers"),
+    ("deployers", "server_id", "servers"),
+    ("projects", "id", "projects"),
+    ("projects", "server_id", "servers"),
+    ("services", "id", "services"),
+    ("services", "project_id", "projects"),
+    ("externals", "id", "services"),
+    ("deploy_apps", "id", "services"),
+    ("deploy_apps", "server_id", "servers"),
+    ("deploy_apps", "current_id", "deploys"),
+    ("deploy_apps", "cron_alert", "alerts"),
+    ("deploy_apps", "backup_alert", "alerts"),
+    ("deploy_domains", "server_id", "servers"),
+    ("deploy_domains", "app_id", "services"),
+    ("deploys", "id", "deploys"),
+    ("deploys", "app_id", "services"),
+    ("deploys", "connection_id", "connections"),
+    ("deploy_activity", "id", "deploy_activity"),
+    ("deploy_activity", "server_id", "servers"),
+    ("connections", "id", "connections"),
+    ("connections", "user_id", "users"),
+    ("connection_servers", "connection_id", "connections"),
+    ("connection_servers", "server_id", "servers"),
+    ("proposals", "id", "proposals"),
+    ("proposals", "connection_id", "connections"),
+    ("proposals", "server_id", "servers"),
+    ("proposals", "project_id", "projects"),
+    ("proposals", "app_id", "services"),
+    ("proposals", "user_id", "users"),
+    ("cron_runs", "id", "cron_runs"),
+    ("cron_runs", "app_id", "services"),
+    ("tenants", "id", "tenants"),
+    ("tenants", "app_id", "services"),
+    ("tenants", "project_id", "projects"),
+    ("backups", "id", "backups"),
+    ("backups", "app_id", "services"),
+    ("passkeys", "id", "passkeys"),
+    ("passkeys", "user_id", "users"),
+];
+
+/// What somebody who is not an admin in the web app may see, as `granted` and `visible` say it since ids are CUID2s.
+const VIEWS: &str = "
+-- What was given to a viewer.
+CREATE VIEW granted AS
+  SELECT user_id, server_id FROM user_servers
+  UNION
+  SELECT u.user_id, s.server_id FROM user_server_groups u JOIN server_group_servers s ON s.group_id = u.group_id;
+-- What somebody who is not an admin in the web app may see. The one place that says so.
+-- A connection is here under its own id: its servers are those of its list that its user sees now.
+CREATE VIEW visible AS
+  SELECT user_id, server_id FROM granted
+  UNION ALL
+  SELECT c.id, s.id FROM connections c JOIN users u ON u.id = c.user_id JOIN servers s
+  WHERE (c.all_servers OR EXISTS (SELECT 1 FROM connection_servers l WHERE l.connection_id = c.id AND l.server_id = s.id))
+    AND (u.admin OR EXISTS (SELECT 1 FROM granted g WHERE g.user_id = c.user_id AND g.server_id = s.id));
+";
+
+/// A new id: a CUID2 of 24 characters, a letter and then a-z and 0-9, from the system's random source.
+pub fn cuid() -> String {
+    const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    let mut id = String::with_capacity(24);
+    while id.len() < 24 {
+        let mut bytes = [0u8; 32];
+        getrandom::fill(&mut bytes).expect("the system has no random source");
+        for b in bytes {
+            let range = if id.is_empty() { 26 } else { 36 };
+            // A byte past the last whole multiple would make the first characters likelier.
+            if usize::from(b) < 256 / range * range && id.len() < 24 {
+                id.push(char::from(ALPHABET[usize::from(b) % range]));
+            }
+        }
+    }
+    id
+}
+
+/// `col INTEGER` as a column, not as the end of a longer name.
+fn column_at(sql: &str, column: &str, from: usize) -> Option<usize> {
+    let wanted = format!("{column} INTEGER");
+    let mut at = from;
+    while let Some(found) = sql[at..].find(&wanted).map(|i| i + at) {
+        if sql[..found].ends_with(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            return Some(found);
+        }
+        at = found + 1;
+    }
+    None
+}
+
+/// Rebuilds every table with an integer id or a column that points at one: each old number gets one new CUID2, also a
+/// number that points at a row that is gone, so that every link stays as it was. Rows keep their rowid, so their order
+/// stays. Foreign keys are off while it runs; the caller checks them after.
+fn cuid_ids(tx: &rusqlite::Transaction) -> Result<(), Box<dyn std::error::Error>> {
+    let mut targets: Vec<&str> = INTEGER_IDS.iter().map(|(_, _, target)| *target).collect();
+    targets.sort_unstable();
+    targets.dedup();
+    for target in &targets {
+        let used: Vec<String> = INTEGER_IDS.iter().filter(|(_, _, t)| t == target)
+            .map(|(table, column, _)| format!("SELECT {column} AS old FROM {table} WHERE {column} IS NOT NULL")).collect();
+        tx.execute_batch(&format!(
+            "CREATE TEMP TABLE ids_{target} (old INTEGER PRIMARY KEY, new TEXT NOT NULL UNIQUE);
+             INSERT INTO ids_{target} (old, new) SELECT old, cuid() FROM ({});",
+            used.join(" UNION ")
+        ))?;
+    }
+    let mut tables: Vec<&str> = INTEGER_IDS.iter().map(|(table, _, _)| *table).collect();
+    tables.sort_unstable();
+    tables.dedup();
+    let mut indexes = Vec::new();
+    for table in &tables {
+        let sql: String = tx.query_row("SELECT sql FROM sqlite_schema WHERE type = 'table' AND name = ?", [table], |r| r.get(0))?;
+        let mut new = sql.replacen(&format!("CREATE TABLE {table} "), &format!("CREATE TABLE {table}__new "), 1);
+        assert_ne!(new, sql, "the table {table} is made as CREATE TABLE {table} (");
+        let mut copied = Vec::new();
+        for (_, column, target) in INTEGER_IDS.iter().filter(|(t, _, _)| t == table) {
+            let at = column_at(&new, column, 0).ok_or_else(|| format!("{table}.{column} is not an INTEGER column"))?;
+            let rest = &new[at + column.len() + " INTEGER".len()..];
+            let own = target == table;
+            let replaced = if let Some(rest) = rest.strip_prefix(" PRIMARY KEY AUTOINCREMENT").or_else(|| rest.strip_prefix(" PRIMARY KEY")) {
+                let default = if own { " DEFAULT (cuid())" } else { "" };
+                format!("{column} TEXT NOT NULL PRIMARY KEY{default}{rest}")
+            } else {
+                format!("{column} TEXT{rest}")
+            };
+            new = format!("{}{replaced}", &new[..at]);
+            copied.push((*column, *target));
+        }
+        tx.execute_batch(&new)?;
+        let columns: Vec<String> = tx.prepare(&format!("SELECT name FROM pragma_table_info('{table}')"))?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        let values: Vec<String> = columns.iter().map(|c| match copied.iter().find(|(column, _)| column == c) {
+            Some((_, target)) => format!("(SELECT new FROM ids_{target} WHERE old = t.{c})"),
+            None => format!("t.{c}"),
+        }).collect();
+        let rowid = !sql.contains("WITHOUT ROWID");
+        let (into, from) = if rowid { ("rowid, ", "t.rowid, ") } else { ("", "") };
+        tx.execute_batch(&format!(
+            "INSERT INTO {table}__new ({into}{}) SELECT {from}{} FROM {table} t;",
+            columns.join(", "),
+            values.join(", ")
+        ))?;
+        let mut stmt = tx.prepare("SELECT sql FROM sqlite_schema WHERE type = 'index' AND tbl_name = ? AND sql IS NOT NULL")?;
+        indexes.extend(stmt.query_map([&table], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?);
+    }
+    for table in &tables {
+        tx.execute_batch(&format!("DROP TABLE {table}; ALTER TABLE {table}__new RENAME TO {table};"))?;
+    }
+    for index in indexes {
+        tx.execute_batch(&index)?;
+    }
+    tx.execute_batch(VIEWS)?;
+    for target in &targets {
+        tx.execute_batch(&format!("DROP TABLE ids_{target};"))?;
+    }
+    Ok(())
+}
+
+/// For the migration and for the DEFAULT of every id.
+fn add_cuid(conn: &Connection) -> rusqlite::Result<()> {
+    use rusqlite::functions::FunctionFlags;
+    conn.create_scalar_function("cuid", 0, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS, |_| Ok(cuid()))
+}
 
 pub fn open(dir: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     if !dir.exists() {
@@ -535,29 +750,46 @@ pub fn open(dir: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
-    conn.pragma_update(None, "foreign_keys", true)?;
     conn.set_prepared_statement_cache_capacity(64);
+    add_cuid(&conn)?;
+    migrate(&mut conn)?;
+    conn.pragma_update(None, "foreign_keys", true)?;
+    Ok(conn)
+}
+
+/// Off while it runs: a rebuilt table is dropped, which would delete what points at it.
+fn migrate(conn: &mut Connection) -> Result<(), Box<dyn std::error::Error>> {
+    conn.pragma_update(None, "foreign_keys", false)?;
     let version: usize = conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))? as usize;
     if version > MIGRATIONS.len() {
         return Err("the database was written by a newer version of temuku-hub".into());
     }
+    let broken = |tx: &rusqlite::Transaction| tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| r.get::<_, i64>(0));
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(version) {
         let tx = conn.transaction()?;
         tx.execute_batch(sql)?;
+        if i + 1 == CUID_IDS {
+            // A row that pointed at nothing before still does: the hub starts, as it did with it.
+            let before = broken(&tx)?;
+            cuid_ids(&tx)?;
+            if broken(&tx)? > before {
+                return Err("the new ids left a row that points at nothing; the database stays as it was".into());
+            }
+        }
         tx.pragma_update(None, "user_version", i as i64 + 1)?;
         tx.commit()?;
     }
-    Ok(conn)
+    Ok(())
 }
 
-fn ids(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<i64>> {
+fn ids(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
     conn.prepare_cached(sql)?.query_map([], |r| r.get(0))?.collect()
 }
 
 /// Drops what is older or newer. Two statements, because one with OR would read every row.
-fn keep(conn: &Connection, table: &str, owner: &str, id: i64, from: i64, to: i64) -> rusqlite::Result<()> {
-    conn.prepare_cached(&format!("DELETE FROM {table} WHERE {owner} = ? AND t < ?"))?.execute([id, from])?;
-    conn.prepare_cached(&format!("DELETE FROM {table} WHERE {owner} = ? AND t > ?"))?.execute([id, to]).map(drop)
+fn keep(conn: &Connection, table: &str, owner: &str, id: &str, from: i64, to: i64) -> rusqlite::Result<()> {
+    conn.prepare_cached(&format!("DELETE FROM {table} WHERE {owner} = ? AND t < ?"))?.execute(params![id, from])?;
+    conn.prepare_cached(&format!("DELETE FROM {table} WHERE {owner} = ? AND t > ?"))?.execute(params![id, to]).map(drop)
 }
 
 /// Recomputes hourly averages from the last stored hour on, drops what is past retention and renews the disk forecasts.
@@ -577,12 +809,12 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
              WHERE server_id = ?1 AND t >= coalesce((SELECT max(t) FROM samples_hourly WHERE server_id = ?1), 0)
              GROUP BY t / 3600",
         )?
-        .execute([id])?;
-        keep(&tx, "samples", "server_id", id, day, ahead)?;
-        keep(&tx, "samples_hourly", "server_id", id, month, ahead)?;
-        let groups: Vec<i64> = tx
+        .execute([&id])?;
+        keep(&tx, "samples", "server_id", &id, day, ahead)?;
+        keep(&tx, "samples_hourly", "server_id", &id, month, ahead)?;
+        let groups: Vec<String> = tx
             .prepare_cached("SELECT id FROM groups WHERE server_id = ?")?
-            .query_map([id], |r| r.get(0))?
+            .query_map([&id], |r| r.get(0))?
             .collect::<Result<_, _>>()?;
         for group in groups {
             tx.prepare_cached(
@@ -591,16 +823,16 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
                  WHERE group_id = ?1 AND t >= coalesce((SELECT max(t) FROM group_samples_hourly WHERE group_id = ?1), 0)
                  GROUP BY t / 3600",
             )?
-            .execute([group])?;
-            keep(&tx, "group_samples", "group_id", group, day, ahead)?;
-            keep(&tx, "group_samples_hourly", "group_id", group, month, ahead)?;
+            .execute([&group])?;
+            keep(&tx, "group_samples", "group_id", &group, day, ahead)?;
+            keep(&tx, "group_samples_hourly", "group_id", &group, month, ahead)?;
         }
         // Containers get a new name on each deploy: forget the ones with no history left.
         tx.execute(
             "DELETE FROM groups WHERE server_id = ?
              AND NOT EXISTS (SELECT 1 FROM group_samples WHERE group_id = groups.id)
              AND NOT EXISTS (SELECT 1 FROM group_samples_hourly WHERE group_id = groups.id)",
-            [id],
+            [&id],
         )?;
         tx.execute("DELETE FROM alerts WHERE server_id = ? AND resolved_at IS NOT NULL AND opened_at < ?", params![id, now - 90 * DAY])?;
         tx.execute("DELETE FROM disk_snapshots WHERE server_id = ? AND day < ?", params![id, now / DAY - 30])?;
@@ -608,11 +840,11 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
             "DELETE FROM apps WHERE server_id = ? AND watched IS NOT 1 AND missing_secs IS NOT NULL AND last_seen < ?",
             params![id, now - 7 * DAY],
         )?;
-        crate::disk::refresh_forecast(&tx, id, now)?;
+        crate::disk::refresh_forecast(&tx, &id, now)?;
         tx.commit()?;
     }
     let conn = crate::lock(lock);
-    conn.execute("DELETE FROM user_sessions WHERE expires_at < ?", [now])?;
+    conn.execute("DELETE FROM user_sessions WHERE expires_at < ?", [&now])?;
     // They stay in the list for a while, so that somebody can see why an agent stopped.
     conn.execute("DELETE FROM connections WHERE coalesce(refresh_ends, expires_at) < ?", [now - 30 * DAY])?;
     conn.execute("DELETE FROM proposals WHERE status <> 'open' AND created_at < ?", [now - 90 * DAY])?;

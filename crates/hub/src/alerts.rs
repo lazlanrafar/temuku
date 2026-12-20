@@ -21,13 +21,13 @@ const SOON_RESOLVES: f64 = 10.0;
 const SENT: i64 = 1;
 const SKIPPED: i64 = 2;
 
-pub fn open(conn: &Connection, server: &Server, kind: &str, subject: Option<&str>, message: String, now: i64) -> rusqlite::Result<i64> {
-    conn.prepare_cached("INSERT INTO alerts (server_id, kind, subject, message, opened_at, muted) VALUES (?, ?, ?, ?, ?, ?)")?
-        .insert(params![server.id, kind, subject, clip(message), now, server.muted_until > now])
+pub fn open(conn: &Connection, server: &Server, kind: &str, subject: Option<&str>, message: String, now: i64) -> rusqlite::Result<String> {
+    conn.prepare_cached("INSERT INTO alerts (server_id, kind, subject, message, opened_at, muted) VALUES (?, ?, ?, ?, ?, ?) RETURNING id")?
+        .query_row(params![server.id, kind, subject, clip(message), now, server.muted_until > now], |r| r.get(0))
 }
 
 /// Ends an alert. The end is told only when the opening was.
-pub fn resolve(conn: &Connection, id: i64, message: &str, now: i64) -> rusqlite::Result<()> {
+pub fn resolve(conn: &Connection, id: &str, message: &str, now: i64) -> rusqlite::Result<()> {
     conn.prepare_cached(
         "UPDATE alerts SET resolved_at = ?1, resolve_message = ?2,
            open_state = CASE open_state WHEN 1 THEN 1 ELSE 2 END,
@@ -38,14 +38,14 @@ pub fn resolve(conn: &Connection, id: i64, message: &str, now: i64) -> rusqlite:
     Ok(())
 }
 
-pub fn resolve_silently(conn: &Connection, id: i64, now: i64) -> rusqlite::Result<()> {
+pub fn resolve_silently(conn: &Connection, id: &str, now: i64) -> rusqlite::Result<()> {
     resolve(conn, id, "", now)?;
-    conn.prepare_cached("UPDATE alerts SET resolve_state = 2 WHERE id = ?")?.execute([id])?;
+    conn.prepare_cached("UPDATE alerts SET resolve_state = 2 WHERE id = ?")?.execute([&id])?;
     Ok(())
 }
 
 /// The open alert of a kind that a server has at most once.
-pub fn find_open(conn: &Connection, server: i64, kind: &str) -> rusqlite::Result<Option<i64>> {
+pub fn find_open(conn: &Connection, server: &str, kind: &str) -> rusqlite::Result<Option<String>> {
     conn.prepare_cached("SELECT id FROM alerts WHERE server_id = ? AND kind = ? AND resolved_at IS NULL")?
         .query_row(params![server, kind], |r| r.get(0))
         .optional()
@@ -62,11 +62,11 @@ pub fn evaluate(conn: &Connection, server: &Server, report: &Report, now: i64, m
         ("mem", "memory", pct(report.mem_used, report.mem_total), t.mem, 120),
         ("disk", "disk", disk, t.disk, 0),
     ] {
-        let opened = find_open(conn, server.id, kind)?;
+        let opened = find_open(conn, &server.id, kind)?;
         if value < limit {
             conn.prepare_cached("DELETE FROM over_limit WHERE server_id = ? AND kind = ?")?.execute(params![server.id, kind])?;
             if let Some(id) = opened.filter(|_| value < limit - margin) {
-                resolve(conn, id, &format!("{}: {title} is back to {value:.0}% (limit {limit}%).", server.name), now)?;
+                resolve(conn, &id, &format!("{}: {title} is back to {value:.0}% (limit {limit}%).", server.name), now)?;
             }
         } else if opened.is_none() {
             conn.prepare_cached("INSERT OR IGNORE INTO over_limit (server_id, kind, since) VALUES (?, ?, ?)")?
@@ -76,7 +76,7 @@ pub fn evaluate(conn: &Connection, server: &Server, report: &Report, now: i64, m
                 .query_row(params![server.id, kind], |r| r.get(0))?;
             if now - since >= hold {
                 let held = if hold > 0 { format!(" for {}", duration(hold)) } else { String::new() };
-                let largest = largest(conn, server.id, kind, report)?;
+                let largest = largest(conn, &server.id, kind, report)?;
                 open(conn, server, kind, None, format!("{}: {title} {value:.0}% used{held} (limit {limit}%).{largest}", server.name), now)?;
                 conn.prepare_cached("DELETE FROM over_limit WHERE server_id = ? AND kind = ?")?.execute(params![server.id, kind])?;
             }
@@ -86,30 +86,30 @@ pub fn evaluate(conn: &Connection, server: &Server, report: &Report, now: i64, m
 }
 
 fn disk_soon(conn: &Connection, server: &Server, report: &Report, disk: f64, now: i64) -> Result<(), ApiError> {
-    let soon = find_open(conn, server.id, "disk_soon")?;
-    if find_open(conn, server.id, "disk")?.is_some() {
+    let soon = find_open(conn, &server.id, "disk_soon")?;
+    if find_open(conn, &server.id, "disk")?.is_some() {
         // The disk alert says it all; "no longer about to fill up" would be wrong here.
         if let Some(id) = soon {
-            resolve_silently(conn, id, now)?;
+            resolve_silently(conn, &id, now)?;
         }
         return Ok(());
     }
     match (soon, server.disk_full_days) {
         (None, Some(days)) if days <= SOON_OPENS => {
             let left = if days < 1.5 { "a day".into() } else { format!("{days:.0} days") };
-            let largest = largest(conn, server.id, "disk", report)?;
+            let largest = largest(conn, &server.id, "disk", report)?;
             let text = format!("{}: disk will be full in about {left} at the recent pace ({disk:.0}% used).{largest}", server.name);
             open(conn, server, "disk_soon", None, text, now)?;
         }
         (Some(id), days) if days.is_none_or(|d| d >= SOON_RESOLVES) => {
-            resolve(conn, id, &format!("{}: disk is no longer about to fill up ({disk:.0}% used).", server.name), now)?;
+            resolve(conn, &id, &format!("{}: disk is no longer about to fill up ({disk:.0}% used).", server.name), now)?;
         }
         _ => {}
     }
     Ok(())
 }
 
-fn largest(conn: &Connection, id: i64, kind: &str, report: &Report) -> Result<String, ApiError> {
+fn largest(conn: &Connection, id: &str, kind: &str, report: &Report) -> Result<String, ApiError> {
     let name = match kind {
         "cpu" => report.groups.iter().max_by(|a, b| a.cpu_pct.total_cmp(&b.cpu_pct)).map(|g| format!("{} {:.0}%", label(g), g.cpu_pct)),
         "mem" => report.groups.iter().max_by_key(|g| g.mem_bytes).map(|g| format!("{} {}", label(g), size(g.mem_bytes))),
@@ -123,7 +123,7 @@ fn largest(conn: &Connection, id: i64, kind: &str, report: &Report) -> Result<St
 pub fn tick(app: &App, now: i64) -> Result<(), ApiError> {
     let mut conn = app.conn();
     let tx = conn.transaction()?;
-    let hub_mute_ended = tx.execute("UPDATE settings SET muted_until = 0 WHERE muted_until BETWEEN 1 AND ?", [now])? > 0;
+    let hub_mute_ended = tx.execute("UPDATE settings SET muted_until = 0 WHERE muted_until BETWEEN 1 AND ?", [&now])? > 0;
     let mut changed = Vec::new();
     for server in monitor::servers(&tx, None)? {
         let own_mute_ended = tx
@@ -132,7 +132,7 @@ pub fn tick(app: &App, now: i64) -> Result<(), ApiError> {
             > 0;
         let mut change = hub_mute_ended || own_mute_ended;
         if let Some(seen) = server.last_seen {
-            if now - seen.max(app.started) >= server.thresholds.offline_secs && find_open(&tx, server.id, "offline")?.is_none() {
+            if now - seen.max(app.started) >= server.thresholds.offline_secs && find_open(&tx, &server.id, "offline")?.is_none() {
                 open(&tx, &server, "offline", None, format!("{}: offline, no report for {}.", server.name, duration(now - seen)), now)?;
                 change = true;
             }
@@ -150,8 +150,8 @@ pub fn tick(app: &App, now: i64) -> Result<(), ApiError> {
 // ---- telling
 
 struct Due {
-    id: i64,
-    server_id: i64,
+    id: String,
+    server_id: String,
     server: String,
     kind: String,
     subject: Option<String>,
@@ -169,9 +169,9 @@ pub fn announce(conn: &Connection, now: i64) -> Result<(), ApiError> {
              FROM alerts a JOIN servers s ON s.id = a.server_id
              WHERE (a.open_state = 0 OR (a.resolved_at IS NOT NULL AND a.resolve_state = 0))
                AND s.muted_until <= ?1 AND (SELECT muted_until FROM settings) <= ?1
-             ORDER BY coalesce(a.resolved_at, a.opened_at), a.kind <> 'offline', a.id",
+             ORDER BY coalesce(a.resolved_at, a.opened_at), a.kind <> 'offline', a.rowid",
         )?
-        .query_map([now], |r| {
+        .query_map([&now], |r| {
             Ok(Due {
                 id: r.get(0)?,
                 server_id: r.get(1)?,
@@ -251,7 +251,7 @@ pub fn duration(secs: i64) -> String {
 
 #[derive(Serialize)]
 pub struct AlertEvent {
-    id: i64,
+    id: String,
     server_id: String,
     server_name: String,
     kind: String,
@@ -265,24 +265,27 @@ pub struct AlertEvent {
 #[derive(Serialize)]
 pub struct AlertPage {
     items: Vec<AlertEvent>,
-    next: Option<i64>,
+    next: Option<String>,
 }
 
 /// `viewer` limits the log to the servers that user may see.
-pub fn page(conn: &Connection, viewer: Option<i64>, server: Option<i64>, open: bool, before: Option<i64>, limit: usize) -> rusqlite::Result<AlertPage> {
+/// The newest first. `before` is an alert of the page before.
+pub fn page(conn: &Connection, viewer: Option<&str>, server: Option<&str>, open: bool, before: Option<&str>, limit: usize) -> rusqlite::Result<AlertPage> {
     let mine = if viewer.is_some() { "a.server_id IN (SELECT server_id FROM visible WHERE user_id = ?) AND" } else { "" };
     let filter = if server.is_some() { "a.server_id = ? AND" } else { "" };
     let open = if open { "a.resolved_at IS NULL AND" } else { "" };
-    let args = viewer.into_iter().chain(server).chain([before.unwrap_or(i64::MAX), limit as i64 + 1]).map(Sql::from);
+    let ids = viewer.into_iter().chain(server).map(|id| Sql::from(id.to_string()));
+    let args = ids.chain([Sql::from(before.map(String::from)), Sql::from(before.map(String::from)), Sql::from(limit as i64 + 1)]);
     let mut items: Vec<AlertEvent> = conn
         .prepare_cached(&format!(
             "SELECT a.id, a.server_id, s.name, a.kind, a.subject, a.message, a.opened_at, a.resolved_at, a.muted
-             FROM alerts a JOIN servers s ON s.id = a.server_id WHERE {mine} {filter} {open} a.id < ? ORDER BY a.id DESC LIMIT ?"
+             FROM alerts a JOIN servers s ON s.id = a.server_id WHERE {mine} {filter} {open}
+               (? IS NULL OR (a.opened_at, a.rowid) < (SELECT opened_at, rowid FROM alerts WHERE id = ?)) ORDER BY a.opened_at DESC, a.rowid DESC LIMIT ?"
         ))?
         .query_map(rusqlite::params_from_iter(args), |r| {
             Ok(AlertEvent {
                 id: r.get(0)?,
-                server_id: r.get::<_, i64>(1)?.to_string(),
+                server_id: r.get(1)?,
                 server_name: r.get(2)?,
                 kind: r.get(3)?,
                 subject: r.get(4)?,
@@ -295,6 +298,6 @@ pub fn page(conn: &Connection, viewer: Option<i64>, server: Option<i64>, open: b
         .collect::<Result<_, _>>()?;
     let more = items.len() > limit;
     items.truncate(limit);
-    let next = items.last().filter(|_| more).map(|e| e.id);
+    let next = items.last().filter(|_| more).map(|e| e.id.clone());
     Ok(AlertPage { items, next })
 }

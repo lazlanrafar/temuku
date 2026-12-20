@@ -23,7 +23,7 @@ pub struct Thresholds {
 }
 
 pub struct Server {
-    pub id: i64,
+    pub id: String,
     pub name: String,
     pub created_at: i64,
     pub last_seen: Option<i64>,
@@ -56,18 +56,18 @@ fn server_row(r: &Row) -> rusqlite::Result<Server> {
 }
 
 /// Every server, or only those the viewer may see.
-pub fn servers(conn: &Connection, viewer: Option<i64>) -> rusqlite::Result<Vec<Server>> {
+pub fn servers(conn: &Connection, viewer: Option<&str>) -> rusqlite::Result<Vec<Server>> {
     conn.prepare_cached(&format!(
-        "{SERVER_COLUMNS} WHERE ?1 IS NULL OR id IN (SELECT server_id FROM visible WHERE user_id = ?1) ORDER BY name COLLATE NOCASE, id"
+        "{SERVER_COLUMNS} WHERE ?1 IS NULL OR id IN (SELECT server_id FROM visible WHERE user_id = ?1) ORDER BY name COLLATE NOCASE, rowid"
     ))?
-    .query_map([viewer], server_row)?
+    .query_map([&viewer], server_row)?
     .collect()
 }
 
 /// For the paths a viewer can call. A server they may not see answers like one that does not exist.
-pub fn server_for(conn: &Connection, user: User, id: i64) -> Result<Server, ApiError> {
+pub fn server_for(conn: &Connection, user: &User, id: &str) -> Result<Server, ApiError> {
     if let Some(viewer) = user.viewer() {
-        if !conn.prepare_cached("SELECT 1 FROM visible WHERE user_id = ? AND server_id = ?")?.exists([viewer, id])? {
+        if !conn.prepare_cached("SELECT 1 FROM visible WHERE user_id = ? AND server_id = ?")?.exists([&viewer, &id])? {
             return Err(no_server());
         }
     }
@@ -78,9 +78,9 @@ fn no_server() -> ApiError {
     ApiError::not_found("This server does not exist. It may have been deleted.")
 }
 
-pub fn server(conn: &Connection, id: i64) -> Result<Server, ApiError> {
+pub fn server(conn: &Connection, id: &str) -> Result<Server, ApiError> {
     conn.prepare_cached(&format!("{SERVER_COLUMNS} WHERE id = ?"))?
-        .query_row([id], server_row)
+        .query_row([&id], server_row)
         .optional()?
         .ok_or_else(no_server)
 }
@@ -92,12 +92,12 @@ pub fn server_by_token(conn: &Connection, hash: &[u8; 32]) -> Result<Server, Api
         .ok_or_else(|| ApiError::unauthorized("invalid_token", "The agent token is unknown or revoked. Run the install command from the hub again."))
 }
 
-pub fn stored<T: serde::de::DeserializeOwned>(conn: &Connection, sql: &str, id: i64) -> Result<Option<T>, ApiError> {
-    let json: Option<String> = conn.prepare_cached(sql)?.query_row([id], |r| r.get(0)).optional()?;
+pub fn stored<T: serde::de::DeserializeOwned>(conn: &Connection, sql: &str, id: &str) -> Result<Option<T>, ApiError> {
+    let json: Option<String> = conn.prepare_cached(sql)?.query_row([&id], |r| r.get(0)).optional()?;
     json.map(|j| serde_json::from_str(&j)).transpose().map_err(|e| ApiError::internal("stored report", e))
 }
 
-pub fn latest_report(conn: &Connection, id: i64) -> Result<Option<Report>, ApiError> {
+pub fn latest_report(conn: &Connection, id: &str) -> Result<Option<Report>, ApiError> {
     stored(conn, "SELECT json FROM latest_report WHERE server_id = ?", id)
 }
 
@@ -135,11 +135,11 @@ pub struct Summary {
 pub fn summary(conn: &Connection, server: Server, report: Option<&Report>, now: i64) -> Result<Summary, ApiError> {
     let alerts: Vec<String> = conn
         .prepare_cached("SELECT DISTINCT kind FROM alerts WHERE server_id = ? AND resolved_at IS NULL ORDER BY kind")?
-        .query_map([server.id], |r| r.get(0))?
+        .query_map([&server.id], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     let apps_down: Vec<String> = conn
         .prepare_cached("SELECT subject FROM alerts WHERE server_id = ? AND kind = 'app' AND resolved_at IS NULL ORDER BY subject")?
-        .query_map([server.id], |r| r.get(0))?
+        .query_map([&server.id], |r| r.get(0))?
         .collect::<Result<_, _>>()?;
     // Offline is exactly the open alert, so the status, the event and the message never disagree.
     let status = match server.last_seen {
@@ -177,7 +177,7 @@ pub fn top(r: &Report) -> Option<Top> {
 }
 
 pub fn load_summary(conn: &Connection, server: Server, now: i64) -> Result<Summary, ApiError> {
-    let report = latest_report(conn, server.id)?;
+    let report = latest_report(conn, &server.id)?;
     summary(conn, server, report.as_ref(), now)
 }
 
@@ -273,10 +273,10 @@ pub fn ingest(app: &App, token_hash: &[u8; 32], mut report: Report, now: i64) ->
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let mut server = server_by_token(&tx, token_hash)?;
-    let id = server.id;
+    let id = server.id.clone();
     if let Some(mut usage) = report.disk_usage.take() {
         usage.scanned_at = now;
-        disk::save(&tx, id, &usage)?;
+        disk::save(&tx, &id, &usage)?;
     }
     // About 20 KB, so once a minute: readers other than the live page take a report up to a minute old.
     if server.last_seen.is_none_or(|seen| seen / 60 != now / 60) {
@@ -293,25 +293,25 @@ pub fn ingest(app: &App, token_hash: &[u8; 32], mut report: Report, now: i64) ->
         for g in &report.groups {
             let known = tx
                 .prepare_cached("SELECT id FROM groups WHERE server_id = ? AND name = ?")?
-                .query_row(params![id, g.name], |r| r.get::<_, i64>(0))
+                .query_row(params![id, g.name], |r| r.get::<_, String>(0))
                 .optional()?;
             let group = match known {
                 Some(group) => group,
-                None => tx.prepare_cached("INSERT INTO groups (server_id, name) VALUES (?, ?)")?.insert(params![id, g.name])?,
+                None => tx.prepare_cached("INSERT INTO groups (server_id, name) VALUES (?, ?) RETURNING id")?.query_row(params![id, g.name], |r| r.get::<_, String>(0))?,
             };
             tx.prepare_cached("INSERT OR REPLACE INTO group_samples (group_id, t, cpu, mem) VALUES (?, ?, ?, ?)")?
                 .execute(params![group, now, g.cpu_pct, g.mem_bytes as f64])?;
         }
     }
     let mut fresh = server.last_seen.is_none_or(|seen| now - seen > server.thresholds.offline_secs);
-    if let Some(offline) = alerts::find_open(&tx, id, "offline")? {
+    if let Some(offline) = alerts::find_open(&tx, &id, "offline")? {
         fresh = true;
         let away = alerts::duration(now - server.last_seen.unwrap_or(now));
-        alerts::resolve(&tx, offline, &format!("{}: online again after {away}.", server.name), now)?;
+        alerts::resolve(&tx, &offline, &format!("{}: online again after {away}.", server.name), now)?;
     }
     if fresh {
         // Nothing was measured in the gap, so "over the limit for 10 minutes" starts again.
-        tx.prepare_cached("DELETE FROM over_limit WHERE server_id = ?")?.execute([id])?;
+        tx.prepare_cached("DELETE FROM over_limit WHERE server_id = ?")?.execute([&id])?;
     }
     alerts::evaluate(&tx, &server, &report, now, alerts::RESOLVE_MARGIN)?;
     apps::update(&tx, &server, &report, now, fresh)?;
@@ -319,11 +319,11 @@ pub fn ingest(app: &App, token_hash: &[u8; 32], mut report: Report, now: i64) ->
     server.last_seen = Some(now);
     tx.prepare_cached("UPDATE servers SET last_seen = ?, groups_at = ?, disk_mount = ?, disk_since = ?, disk_full_days = ? WHERE id = ?")?
         .execute(params![now, server.groups_at, server.disk_mount, server.disk_since, server.disk_full_days, id])?;
-    let projects = projects::watch(&tx, id, &report)?;
+    let projects = projects::watch(&tx, &id, &report)?;
     let summary = summary(&tx, server, Some(&report), now)?;
     tx.commit()?;
     app.publish(&summary);
-    projects.into_iter().for_each(|project| projects::changed(app, id, project));
+    projects.into_iter().for_each(|project| projects::changed(app, &id, &project));
     Ok(())
 }
 

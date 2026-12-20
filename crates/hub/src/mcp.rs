@@ -64,7 +64,7 @@ macro_rules! object {
 
 macro_rules! id {
     ($name:literal, $about:literal) => {
-        concat!('"', $name, r#"":{"type":"string","maxLength":20,"description":""#, $about, r#""}"#)
+        concat!('"', $name, r#"":{"type":"string","maxLength":32,"description":""#, $about, r#""}"#)
     };
 }
 
@@ -233,7 +233,7 @@ const TOOLS: &[Tool] = &[
             values!("files", "The same by path in the container, like /etc/app/config.yml"), "}}";
             r#""reason","change""#
         ),
-        run: Run::Now(|app, caller, args, _| proposals::propose(app, caller.user, args)),
+        run: Run::Now(|app, caller, args, _| proposals::propose(app, &caller.user, args)),
     },
     Tool {
         name: "get_proposal",
@@ -241,7 +241,7 @@ const TOOLS: &[Tool] = &[
         acts: false,
         about: "The state of a proposal of this connection, and what the admin wrote when rejecting it.",
         schema: object!(id!("proposal", "From propose_change"); r#""proposal""#),
-        run: Run::Now(|app, caller, args, _| proposals::state(app, caller.user, text(args, "proposal"))),
+        run: Run::Now(|app, caller, args, _| proposals::state(app, &caller.user, text(args, "proposal"))),
     },
 ];
 
@@ -373,7 +373,7 @@ fn server(app: &App, summary: monitor::Summary) -> Result<Value, ApiError> {
     out["mem_pct"] = pct("mem_used", "mem_total").into();
     out["disk_pct"] = pct("disk_used", "disk_total").into();
     out["last_seen"] = ago(app.now(), &s["last_seen"]);
-    out["deployer_connected"] = deployer::connected(app, id).into();
+    out["deployer_connected"] = deployer::connected(app, &id).into();
     Ok(out)
 }
 
@@ -385,8 +385,8 @@ fn list_servers(app: &App, caller: &Caller, _: &Args, _: &Mark) -> Result<Value,
 
 fn get_server(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value, ApiError> {
     let conn = app.conn();
-    let found = monitor::server_for(&conn, caller.user, parse_id(text(args, "server"))?)?;
-    let report = monitor::latest_report(&conn, found.id)?;
+    let found = monitor::server_for(&conn, &caller.user, &parse_id(text(args, "server"))?)?;
+    let report = monitor::latest_report(&conn, &found.id)?;
     let mut out = server(app, monitor::summary(&conn, found, report.as_ref(), app.now())?)?;
     let Some(mut report) = report else { return Ok(out) };
     for (key, value) in [("mem_total", report.mem_total), ("mem_used", report.mem_used), ("swap_used", report.swap_used)] {
@@ -405,10 +405,10 @@ fn get_server(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Va
 
 fn get_storage(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value, ApiError> {
     let conn = app.conn();
-    let found = monitor::server_for(&conn, caller.user, parse_id(text(args, "server"))?)?;
-    let disks = monitor::latest_report(&conn, found.id)?.map(|r| r.disks).unwrap_or_default();
+    let found = monitor::server_for(&conn, &caller.user, &parse_id(text(args, "server"))?)?;
+    let disks = monitor::latest_report(&conn, &found.id)?.map(|r| r.disks).unwrap_or_default();
     let disks: Vec<Value> = disks.iter().take(10).map(|d| json!({ "untrusted_name": mark.text(&d.mount), "used": monitor::size(d.used), "total": monitor::size(d.total) })).collect();
-    let Some(usage) = disk::latest(&conn, found.id)? else {
+    let Some(usage) = disk::latest(&conn, &found.id)? else {
         return Ok(json!({ "disks": disks, "note": "The folders of this server were not measured yet." }));
     };
     let mut docker: Map<String, Value> = Map::new();
@@ -427,11 +427,11 @@ fn get_storage(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<V
 fn list_alerts(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value, ApiError> {
     let conn = app.conn();
     let server = args.get("server").and_then(Value::as_str).map(parse_id).transpose()?;
-    if let Some(id) = server {
-        monitor::server_for(&conn, caller.user, id)?;
+    if let Some(ref id) = server {
+        monitor::server_for(&conn, &caller.user, id)?;
     }
     let open = args.get("open") == Some(&Value::Bool(true));
-    let page = json_of(alerts::page(&conn, caller.user.viewer(), server, open, None, MOST)?)?;
+    let page = json_of(alerts::page(&conn, caller.user.viewer(), server.as_deref(), open, None, MOST)?)?;
     let all = page["items"].as_array().into_iter().flatten().map(|a| {
         let mut out = pick(a, &["server_id", "server_name", "kind", "muted"]);
         (out["opened"], out["open"]) = (ago(app.now(), &a["opened_at"]), a["resolved_at"].is_null().into());
@@ -444,9 +444,9 @@ fn list_alerts(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<V
 fn list_projects(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Value, ApiError> {
     let server = args.get("server");
     if let Some(id) = server.and_then(Value::as_str) {
-        monitor::server_for(&app.conn(), caller.user, parse_id(id)?)?;
+        monitor::server_for(&app.conn(), &caller.user, &parse_id(id)?)?;
     }
-    let all = json_of(projects::summaries(app, caller.user)?)?;
+    let all = json_of(projects::summaries(app, &caller.user)?)?;
     let all = all.as_array().into_iter().flatten().filter(|p| server.is_none_or(|id| p["server_id"] == *id)).map(|p| {
         let mut out = pick(p, &["id", "name", "server_id", "is_shared"]);
         let service = |s: &Value| json!({ "id": s["id"], "name": s["name"], "kind": s["icon"], "status": s["status"] });
@@ -463,7 +463,7 @@ fn waits(config: &Value) -> Value {
 }
 
 fn get_project(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Value, ApiError> {
-    let view = json_of(projects::read(app, caller.user, text(args, "project"))?)?;
+    let view = json_of(projects::read(app, &caller.user, text(args, "project"))?)?;
     let both = || ["apps", "externals"].into_iter().flat_map(|kind| view[kind].as_array().into_iter().flatten());
     // A service of a shared project goes by PROJECT/NAME.
     let linked = |id: &Value| view["linked"].as_array().into_iter().flatten().find(|s| s["id"] == *id).map(|s| json!(format!("{}/{}", s["project"].as_str().unwrap_or_default(), s["name"].as_str().unwrap_or_default())));
@@ -501,7 +501,7 @@ fn shown_deploy(now: i64, deploy: &Value, mark: &Mark) -> Value {
 }
 
 fn get_app(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value, ApiError> {
-    let view = json_of(deploy::read(app, caller.user, text(args, "app"))?)?;
+    let view = json_of(deploy::read(app, &caller.user, text(args, "app"))?)?;
     let mut out = pick(&view, &["id", "name", "project_id", "server_id", "image", "status", "exit_code", "domains"]);
     for (name, key) in [("serves", "current"), ("newest_deploy", "latest")] {
         if !view[key].is_null() {
@@ -530,7 +530,7 @@ fn get_backups(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Valu
         return Ok(json!({ "note": "Only an admin's connection sees where the backups go." }));
     }
     if !text(args, "app").is_empty() {
-        let view = json_of(backup_runs::view(app, caller.user, text(args, "app"))?)?;
+        let view = json_of(backup_runs::view(app, &caller.user, text(args, "app"))?)?;
         let runs: Vec<Value> = view["runs"].as_array().into_iter().flatten().take(10).map(|r| pick(r, &["kind", "started", "ended", "outcome", "message", "tag", "databases"])).collect();
         let test = (!view["test"].is_null()).then(|| pick(&view["test"], &["started", "ended", "outcome", "message", "databases"]));
         return Ok(json!({ "on": view["on"], "keep_days": view["keep"], "next": view["next"], "backups": runs, "last_test": test }));
@@ -540,18 +540,18 @@ fn get_backups(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Valu
 }
 
 fn list_deploys(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value, ApiError> {
-    let all = json_of(deploy_api::read_deploys(app, caller.user, text(args, "app"), None)?)?;
+    let all = json_of(deploy_api::read_deploys(app, &caller.user, text(args, "app"), None)?)?;
     Ok(json!({ "deploys": all.as_array().into_iter().flatten().take(20).map(|d| shown_deploy(app.now(), d, mark)).collect::<Vec<_>>() }))
 }
 
 fn order(app: &App, caller: &Caller, args: &Args, order: &Order) -> Result<Value, ApiError> {
-    let deploy = deploy_api::order(app, caller.user, text(args, "app"), order)?;
+    let deploy = deploy_api::order(app, &caller.user, text(args, "app"), order)?;
     Ok(json!({ "deploy": deploy.id, "status": deploy.status, "next": format!("Call get_deploy with deploy {} and wait 50 to learn how it ends.", deploy.id) }))
 }
 
 fn deploy_app(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Value, ApiError> {
     // Read before: afterwards they no longer wait if the deploy is quick.
-    let before = json_of(deploy::read(app, caller.user, text(args, "app"))?)?;
+    let before = json_of(deploy::read(app, &caller.user, text(args, "app"))?)?;
     let mut out = order(app, caller, args, &Order::Deploy { tag: text(args, "tag").into() })?;
     let along = waits(&before["config"]).as_array().into_iter().flatten().filter(|what| *what != "tag").cloned().collect::<Vec<_>>();
     if !along.is_empty() {
@@ -576,7 +576,7 @@ async fn get_deploy(app: &Shared, caller: &Caller, args: &Args) -> Result<Value,
     let look = move |app: &App| {
         let conn = app.conn();
         let caller = connections::enter(&conn, &token, app.now())?;
-        deploy::find_deploy(&conn, caller.user, &id)
+        deploy::find_deploy(&conn, &caller.user, &id)
     };
     let (row, deploy) = deploy_api::wait_for(app, args.get("wait").and_then(Value::as_u64).unwrap_or(0), Queue::Agents, look).await?;
     let mut out = shown_deploy(app.now(), &json_of(&deploy)?, &Mark::new());
@@ -585,29 +585,32 @@ async fn get_deploy(app: &Shared, caller: &Caller, args: &Args) -> Result<Value,
 }
 
 async fn get_logs(app: &Shared, caller: &Caller, args: &Args) -> Result<Value, ApiError> {
-    let (user, id) = (caller.user, text(args, "app").to_owned());
+    let (user, id) = (caller.user.clone(), text(args, "app").to_owned());
     let lines = args.get("lines").and_then(Value::as_u64).unwrap_or(100) as usize;
     let mut access = app.access.subscribe();
+    let who = user.clone();
     let (row, server, before) = app
         .blocking({
             let id = id.clone();
             move |app| {
                 let conn = app.conn();
-                let row = deploy::find(&conn, user, &id)?;
-                Ok((row.id, row.server_id, deploy::hidden(app, &conn, row.id)?))
+                let row = deploy::find(&conn, &who, &id)?;
+                let hidden = deploy::hidden(app, &conn, &row.id)?;
+                Ok((row.id, row.server_id, hidden))
             }
         })
         .await?;
     let place = Place::take(app, Queue::AgentLogs(server))?;
+    let who = user.clone();
     let mut window = app.blocking({
         let id = id.clone();
-        move |app| deployer::open_logs(app, user, &id)
+        move |app| deployer::open_logs(app, &who, &id)
     }).await?;
     let token = user.session;
     let still = move |app: &App| {
         let conn = app.conn();
         let caller = connections::enter(&conn, &token, app.now())?.need(Right::Logs)?;
-        deploy::find(&conn, caller.user, &id).map(drop)
+        deploy::find(&conn, &caller.user, &id).map(drop)
     };
     // The stream has no end: it is over when nothing more comes for a moment.
     let (mut all, mut bytes, mut lost) = (VecDeque::new(), 0, false);
@@ -648,7 +651,7 @@ async fn get_logs(app: &Shared, caller: &Caller, args: &Args) -> Result<Value, A
         still(app)?;
         let all: Vec<String> = all.into();
         // Both: a deploy may have started or ended in between, and brought other values. It is let go before the long work.
-        let hidden = before.and(deploy::hidden(app, &app.conn(), row)?);
+        let hidden = before.and(deploy::hidden(app, &app.conn(), &row)?);
         // Docker counts pieces of a long line as lines, so a full tail may begin in the middle of one.
         let cut = lost || all.len() >= deployer::TAIL as usize || all.iter().any(|line| redact::is_gap(line));
         let all = hidden.log(&all, cut);
@@ -719,7 +722,7 @@ async fn answer(app: &Shared, req: Request, id: &mut Value) -> Result<Response, 
     let token = api::agent_token(&headers).map_err(|_| ApiError::unauthorized("invalid_token", "Send the token of a connection as a Bearer token."))?;
     // Before the body is read, so strangers cannot hold anything.
     let caller = app.blocking(move |app| connections::enter(&app.conn(), &token, app.now())).await?;
-    let _slot = Slot::take(app, caller.id)?;
+    let _slot = Slot::take(app, &caller.id)?;
     let json = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).and_then(|v| v.split(';').next());
     if !json.is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json")) {
         return Err(Refusal::new(StatusCode::UNSUPPORTED_MEDIA_TYPE, -32600, "Send Content-Type: application/json."));
@@ -752,7 +755,7 @@ async fn answer(app: &Shared, req: Request, id: &mut Value) -> Result<Response, 
     let caller = app.blocking(move |app| {
         let conn = app.conn();
         let caller = connections::enter(&conn, &token, app.now())?;
-        connections::used(&conn, caller.id, app.now())?;
+        connections::used(&conn, &caller.id, app.now())?;
         Ok(caller)
     });
     let caller = caller.await?;

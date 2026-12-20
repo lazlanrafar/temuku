@@ -57,7 +57,7 @@ The response carries no instructions.
 | `PUT /api/servers/{id}/apps` (admin) | `{key, watched}` | `WatchedApp[]` |
 | `GET /api/servers/{id}/growth?days=7` | days 1 to 30 | `Growth` |
 | `POST /api/servers/{id}/mute` (admin) | `{minutes}`, 0 to 10080; 0 ends it | `ServerSummary` |
-| `GET /api/alerts?server=ID&before=N&limit=50` | all optional, limit at most 200 | `AlertPage`, newest first |
+| `GET /api/alerts?server=ID&before=ID&limit=50` | all optional, limit at most 200; `before` is the `next` of the page before | `AlertPage`, newest first |
 | `GET /api/settings` (admin) | | `Settings` |
 | `PUT /api/settings` (admin) | `{telegram_token?, webhook_url?, telegram_chat_id, ping_url}`; an omitted token or webhook is kept, an empty one clears it | `Settings` |
 | `POST /api/settings/test-telegram`, `POST /api/settings/test-webhook` (admin) | | 204 |
@@ -118,5 +118,6 @@ type BackupSettings = { set: boolean; repository: string | null
 - Failed logins: 10 in 15 minutes per address, 100 in total. A browser that logged in before (cookie `temuku_device`, `__Host-` in front over https, one year, void after a password reset) is counted on its own when it logs in as the same user, so strangers cannot lock anyone out and a viewer cannot use it to guess the password of somebody else. During an attack a new browser may have to wait 15 minutes; invitations and reset links work all the time. A wrong username and a wrong password give the same answer in the same time. Restarting the hub clears the counts.
 - Hub environment: `TEMUKU_LISTEN` (0.0.0.0:8090), `TEMUKU_DATA_DIR` (./data), `TEMUKU_PUBLIC_URL` (required for the install command; `:443` of https and `:80` of http are dropped), `TEMUKU_AGENT_DIR`.
 - Data file: `temuku.db` in the data folder.
+- Ids: every id is a CUID2 since v1.1.0, 24 characters, a lowercase letter and then a-z and 0-9, made by the hub from the system's random source. Lists are in the order of their time. The first start of v1.1.0 gives every row of an older hub its new id in one transaction, links and names included, and keeps the old number where it is part of a name outside the hub: a sealed value, a backup release, the job of a running container.
 - Agent environment (`/etc/temuku/agent.env`, mode 0600): `TEMUKU_HUB`, `TEMUKU_TOKEN`, `TEMUKU_INTERVAL` (10), `TEMUKU_DISK_SCAN_HOURS` (6).
 - https is required for `TEMUKU_HUB` unless the host is loopback or `TEMUKU_ALLOW_HTTP=1`.

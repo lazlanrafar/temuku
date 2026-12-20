@@ -563,8 +563,8 @@ async fn what_happens_to_the_person_happens_to_the_client() {
     assert_eq!(bad(refresh(&hub, &id, &refresh_token).await).await, invalid_grant());
     assert_eq!(bad(exchange(&hub, &id, &code).await).await, invalid_grant());
     let code = code_of(&hub, &id, "d", &[]).await;
-    let mut conn = rusqlite::Connection::open(hub.app.config.data_dir.join("temuku.db")).unwrap();
-    conn.pragma_update(None, "foreign_keys", true).unwrap();
+    // Like `temuku-hub reset-password` beside the running hub.
+    let mut conn = db::open(&hub.app.config.data_dir).unwrap();
     auth::reset_password(&mut conn, Some("admin"), "a third long password").unwrap();
     assert_eq!((works(&hub, &mine).await, count(&hub, "SELECT count(*) FROM connections")), (false, 0));
     assert_eq!(bad(exchange(&hub, &id, &code).await).await, invalid_grant());

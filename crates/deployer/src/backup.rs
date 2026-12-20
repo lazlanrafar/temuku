@@ -143,7 +143,7 @@ impl Deployer {
 fn serving(state: &Path, app: &str) -> Result<String, String> {
     let folder = Folder::lock(state, app).map_err(|e| format!("The state of {app} cannot be read ({e})."))?;
     let current = folder.load().ok().and_then(|s| s.current).ok_or_else(|| format!("{app} was not deployed yet."))?;
-    let running = docker::find(app, current.job).map_err(|e| e.to_string())?.filter(|c| c.state == "running");
+    let running = docker::find(app, &current.job).map_err(|e| e.to_string())?.filter(|c| c.state == "running");
     Ok(running.ok_or_else(|| format!("{app} does not run. Start it, then try again."))?.id)
 }
 
@@ -650,7 +650,7 @@ mod tests {
     }
 
     fn serving(fake: &Fake) {
-        let version = Version { job: 1, image: "ghcr.io/acme/pg".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always, cron: vec![] };
+        let version = Version { job: "1".into(), image: "ghcr.io/acme/pg".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always, cron: vec![] };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
     }
 
@@ -668,7 +668,7 @@ mod tests {
     #[test]
     fn dumps_each_database_as_its_owner_encrypts_and_uploads_and_keeps_nothing() {
         let taken = github();
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         serving(&fake);
         let identity = temuku_age::Identity::generate().unwrap();
         let b = backup(&identity, &[("postgres", "postgres.dump.age"), ("my-shop", "my-shop.031500.dump.age"), ("broken", "broken.dump.age"), ("refused", "refused.dump.age")]);
@@ -707,7 +707,7 @@ mod tests {
 
     #[test]
     fn refuses_what_is_not_allowed_and_leaves_nothing_on_failure() {
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |asked| asked.ends_with("/exec").then_some("no such container"));
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |asked| asked.ends_with("/exec").then_some("no such container"));
         let identity = temuku_age::Identity::generate().unwrap();
         let ok = backup(&identity, &[("postgres", "postgres.dump.age")]);
         assert_eq!(fake.deployer.run_backup("shop", &ok).unwrap_err(), "shop was not deployed yet.");
@@ -740,7 +740,7 @@ mod tests {
     #[test]
     fn restores_through_one_redirect_that_never_gets_the_token() {
         github();
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         serving(&fake);
         assert_eq!(fake.deployer.run_restore("shop", &restore(1, "my-shop", Some("my-shop_restored_20261219"))), Ok(3));
         let calls: Vec<_> = asked().lock().unwrap().iter().filter(|(_, p, ..)| p.ends_with("/assets/1") || p.starts_with("/release-asset/1?")).cloned().collect();
@@ -766,7 +766,7 @@ mod tests {
     #[test]
     fn the_weekly_test_drops_its_database_on_every_path() {
         github();
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         serving(&fake);
         // `postgres` by the superuser, then a changed file, then a pg_restore that fails.
         assert_eq!(fake.deployer.run_restore("shop", &restore(7, "postgres", None)), Ok(3));
@@ -788,7 +788,7 @@ mod tests {
     #[test]
     fn a_file_that_is_not_the_uploaded_one_never_reaches_pg_restore() {
         github();
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         serving(&fake);
         // Another file for the same key, as anybody who may write to the repository can upload: for `postgres`, restored
         // by the superuser, and for a project, and for the weekly test.
@@ -805,7 +805,7 @@ mod tests {
     #[test]
     fn a_restore_needs_room_on_the_disk_before_and_while_it_runs() {
         github();
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         serving(&fake);
         let size = file().1.len() as u64;
         // A file whose size would leave less than MIN_FREE is not downloaded, and nothing is made.
@@ -830,7 +830,7 @@ mod tests {
     #[test]
     fn follows_one_hop_only_to_a_github_host_for_files() {
         github();
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         serving(&fake);
         for (asset, why) in [(2, "not one of its hosts for files"), (4, "not one of its hosts for files"), (3, "objects.githubusercontent.com answered the download with HTTP 302."), (6, "GitHub refused the download (HTTP 404)")] {
             let e = fake.deployer.run_restore("shop", &restore(asset, "my-shop", Some("my-shop_restored_20261219"))).unwrap_err();
@@ -850,7 +850,7 @@ mod tests {
 
     #[test]
     fn makes_nothing_of_a_bad_restore_and_drops_nothing_it_did_not_make() {
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |asked| asked.ends_with("/exec").then_some("no such container"));
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |asked| asked.ends_with("/exec").then_some("no such container"));
         serving(&fake);
         let mut bad = restore(1, "my-shop", Some("my-shop_restored_20261219"));
         bad.identity = "AGE-SECRET-KEY-1NOTAKEY".into();
@@ -868,7 +868,7 @@ mod tests {
 
     #[test]
     fn a_start_drops_the_test_database_that_a_dead_deployer_left() {
-        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
         serving(&fake);
         let dir = fake.deployer.cfg.state.join("backup");
         fs::create_dir_all(&dir).unwrap();

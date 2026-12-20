@@ -73,24 +73,24 @@ pub enum Lines {
     End(String),
 }
 
-pub fn connected(app: &App, server: i64) -> bool {
-    lock(&app.deployers).contains_key(&server)
+pub fn connected(app: &App, server: &str) -> bool {
+    lock(&app.deployers).contains_key(server)
 }
 
 /// Ends the connection, because its token is no longer good. Call it after the database changed.
-pub fn disconnect(app: &App, server: i64) {
-    lock(&app.deployers).remove(&server);
+pub fn disconnect(app: &App, server: &str) {
+    lock(&app.deployers).remove(server);
 }
 
 /// Says that the queue of a server changed. Without a connection the next one looks by itself.
-pub fn wake(app: &App, server: i64) {
-    if let Some(link) = lock(&app.deployers).get(&server) {
+pub fn wake(app: &App, server: &str) {
+    if let Some(link) = lock(&app.deployers).get(server) {
         // When it is full, the connection will look at the queue anyway.
         let _ = link.tell.try_send(Tell::Wake);
     }
 }
 
-fn server_of(app: &App, hash: &[u8; 32]) -> Result<i64, ApiError> {
+fn server_of(app: &App, hash: &[u8; 32]) -> Result<String, ApiError> {
     app.conn()
         .prepare_cached("SELECT server_id FROM deployers WHERE token_hash = ?")?
         .query_row(params![hash], |r| r.get(0))
@@ -121,7 +121,7 @@ struct Hello {
     version: String,
 }
 
-async fn serve(app: Shared, hash: [u8; 32], server: i64, mut ws: WebSocket) {
+async fn serve(app: Shared, hash: [u8; 32], server: String, mut ws: WebSocket) {
     let bye = match timeout(HELLO, ws.recv()).await {
         Ok(Some(Ok(Message::Text(text)))) => greet(&app, hash, server, &mut ws, text.to_string()).await,
         _ => None,
@@ -130,19 +130,21 @@ async fn serve(app: Shared, hash: [u8; 32], server: i64, mut ws: WebSocket) {
 }
 
 /// Runs the connection after its first message. Returns what to say at the end.
-async fn greet(app: &Shared, hash: [u8; 32], server: i64, ws: &mut WebSocket, text: String) -> Option<CloseFrame> {
+async fn greet(app: &Shared, hash: [u8; 32], server: String, ws: &mut WebSocket, text: String) -> Option<CloseFrame> {
     let hello: Hello = serde_json::from_str(&text).ok()?;
     let same = hello.protocol == DEPLOY_PROTOCOL;
     let (keep, mut ended) = oneshot::channel();
     let (tell, mut told) = mpsc::channel(16);
     if same {
-        let old = lock(&app.deployers).insert(server, Link { replaced: keep, tell });
+        let old = lock(&app.deployers).insert(server.clone(), Link { replaced: keep, tell });
         if let Some(old) = old {
             let _ = old.replaced.send(());
         }
     }
     // After disconnect() can find this connection: the token may have just been revoked.
+    let id = server.clone();
     let known = app.blocking(move |app| {
+        let server = id;
         let version = deploy::plain(&hello.version).chars().take(32).collect::<String>();
         let known = app.conn().execute(
             "UPDATE deployers SET protocol = ?, version = ?, last_seen = ? WHERE server_id = ? AND token_hash = ?",
@@ -152,12 +154,12 @@ async fn greet(app: &Shared, hash: [u8; 32], server: i64, ws: &mut WebSocket, te
             return Err(ApiError::unauthorized("invalid_token", "revoked"));
         }
         if same {
-            welcome(app, server, &text)?;
+            welcome(app, &server, &text)?;
         }
         Ok(())
     });
     if known.await.is_ok() && same {
-        follow(app, server, ws, &mut ended, &mut told).await;
+        follow(app, &server, ws, &mut ended, &mut told).await;
     }
     drop((ended, told));
     lock(&app.deployers).retain(|_, link| !link.tell.is_closed());
@@ -167,7 +169,7 @@ async fn greet(app: &Shared, hash: [u8; 32], server: i64, ws: &mut WebSocket, te
 }
 
 /// Takes in what happened while there was no connection.
-fn welcome(app: &App, server: i64, text: &str) -> Result<(), ApiError> {
+fn welcome(app: &App, server: &str, text: &str) -> Result<(), ApiError> {
     let Ok(FromDeployer::Hello { mut images, mut apps, mut results, mut cron, .. }) = serde_json::from_str(text) else {
         return Err(ApiError::bad("invalid_hello", "not a hello"));
     };
@@ -177,8 +179,6 @@ fn welcome(app: &App, server: i64, text: &str) -> Result<(), ApiError> {
     app.conn().execute("UPDATE deployers SET images = ? WHERE server_id = ?", params![images, server])?;
     results.truncate(2 * deploy::MAX_APPS);
     apps.truncate(2 * deploy::MAX_APPS);
-    let highest = results.iter().map(|r| r.job).chain(apps.iter().filter_map(|a| a.job)).max().unwrap_or_default();
-    deploy::skip_used_jobs(&app.conn(), highest)?;
     for result in results {
         deploy::done(app, server, result)?;
     }
@@ -209,7 +209,7 @@ async fn answers(ws: &mut WebSocket) -> bool {
 }
 
 /// The token may be in the wrong hands, and whoever has it gets the env values of every deploy.
-fn two_deployers(app: &App, server: i64) -> Result<(), ApiError> {
+fn two_deployers(app: &App, server: &str) -> Result<(), ApiError> {
     const WHAT: &str = "Two programs use the token of this deployer at the same time. If you did not start a second one, make a new install command now and change the secrets of its apps.";
     let mut conn = app.conn();
     let tx = conn.transaction()?;
@@ -223,7 +223,7 @@ fn two_deployers(app: &App, server: i64) -> Result<(), ApiError> {
 }
 
 /// Returns when the connection should end.
-async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut oneshot::Receiver<()>, told: &mut mpsc::Receiver<Tell>) {
+async fn follow(app: &Shared, server: &str, ws: &mut WebSocket, ended: &mut oneshot::Receiver<()>, told: &mut mpsc::Receiver<Tell>) {
     let mut stopping = app.stopping.subscribe();
     let mut ping = interval(PING);
     let mut heard = Instant::now();
@@ -236,7 +236,7 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
     loop {
         if std::mem::take(&mut look) {
             let again = std::mem::take(&mut again);
-            let Ok(jobs) = app.blocking(move |app| deploy::next_jobs(app, server, again)).await else { return };
+            let Ok(jobs) = app.blocking({ let server = server.to_string(); move |app| deploy::next_jobs(app, &server, again) }).await else { return };
             for job in jobs {
                 if !send(ws, job).await {
                     return;
@@ -254,7 +254,7 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
         let message = tokio::select! {
             end = &mut *ended => {
                 if end.is_ok() && answers(ws).await {
-                    let _ = app.blocking(move |app| two_deployers(app, server)).await;
+                    let _ = app.blocking({ let server = server.to_string(); move |app| two_deployers(app, &server) }).await;
                 }
                 return;
             }
@@ -337,12 +337,12 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
                 continue;
             }
             FromDeployer::Hello { .. } => return,
-            FromDeployer::Step { job, step } => app.blocking(move |app| deploy::step(app, server, job, step)).await,
+            FromDeployer::Step { job, step } => app.blocking({ let server = server.to_string(); move |app| deploy::step(app, &server, &job, step) }).await,
             FromDeployer::Done(result) => {
                 look = true;
-                app.blocking(move |app| deploy::done(app, server, result)).await
+                app.blocking({ let server = server.to_string(); move |app| deploy::done(app, &server, result) }).await
             }
-            FromDeployer::Cron(run) => app.blocking(move |app| cron::record(app, server, run)).await,
+            FromDeployer::Cron(run) => app.blocking({ let server = server.to_string(); move |app| cron::record(app, &server, run) }).await,
             FromDeployer::Docker(Docker { ask, .. }) | FromDeployer::Tenant { ask, .. } | FromDeployer::Backup { ask, .. } | FromDeployer::Restore { ask, .. } => {
                 if let Some(to) = asks.remove(&ask) {
                     let _ = to.send(message);
@@ -351,7 +351,7 @@ async fn follow(app: &Shared, server: i64, ws: &mut WebSocket, ended: &mut onesh
             }
             FromDeployer::Apps { mut apps } => {
                 apps.truncate(2 * deploy::MAX_APPS);
-                app.blocking(move |app| deploy::states(app, server, &apps, false)).await
+                app.blocking({ let server = server.to_string(); move |app| deploy::states(app, &server, &apps, false) }).await
             }
         };
         // The deployer says its results again when it comes back, so none is lost.
@@ -424,13 +424,13 @@ impl Drop for Window {
 }
 
 /// A run of a scheduled job now. The deployer reports it like the others.
-pub fn run_cron(app: &App, server: i64, slug: String, name: String) -> Result<(), ApiError> {
-    let tell = lock(&app.deployers).get(&server).map(|link| link.tell.clone()).ok_or_else(offline)?;
+pub fn run_cron(app: &App, server: &str, slug: String, name: String) -> Result<(), ApiError> {
+    let tell = lock(&app.deployers).get(server).map(|link| link.tell.clone()).ok_or_else(offline)?;
     tell.try_send(Tell::Cron { app: slug, name }).map_err(|_| offline())
 }
 
 /// Asks the deployer what it keeps, its logins and settings, after a cleanup when `clean`, and waits for the answer.
-pub async fn docker(app: &App, server: i64, registries: Vec<String>, clean: bool) -> Result<Docker, ApiError> {
+pub async fn docker(app: &App, server: &str, registries: Vec<String>, clean: bool) -> Result<Docker, ApiError> {
     let ask = Box::new(move |ask| ToDeployer::Docker { ask, registries, clean });
     match timeout(if clean { CLEANUP } else { LOOK }, asked(app, server, ask)?).await {
         Ok(Ok(FromDeployer::Docker(answer))) => Ok(answer),
@@ -441,7 +441,7 @@ pub async fn docker(app: &App, server: i64, registries: Vec<String>, clean: bool
 }
 
 /// Has psql make, change or drop the database and roles of a project in the running database `slug`, and waits for it.
-pub async fn tenant(app: &App, server: i64, slug: String, tenant: Tenant) -> Result<(), ApiError> {
+pub async fn tenant(app: &App, server: &str, slug: String, tenant: Tenant) -> Result<(), ApiError> {
     let ask = Box::new(move |ask| ToDeployer::Tenant { ask, app: slug, tenant });
     match timeout(TENANT, asked(app, server, ask)?).await {
         Ok(Ok(FromDeployer::Tenant { error: None, .. })) => Ok(()),
@@ -455,7 +455,7 @@ pub async fn tenant(app: &App, server: i64, slug: String, tenant: Tenant) -> Res
 /// Has the deployer dump, encrypt and upload every database of the running Postgres `slug`, and waits for it. The token
 /// in `backup` goes only into the message over the deployer's TLS connection. Also returns the other databases that
 /// Postgres has.
-pub async fn backup(app: &App, server: i64, slug: String, backup: Backup) -> Result<(Vec<Dumped>, Vec<String>), String> {
+pub async fn backup(app: &App, server: &str, slug: String, backup: Backup) -> Result<(Vec<Dumped>, Vec<String>), String> {
     let ask = Box::new(move |ask| ToDeployer::Backup { ask, app: slug, backup });
     match timeout(BACKUP, asked(app, server, ask).map_err(|e| e.message)?).await {
         // Written by the deployer, which never puts a value into it.
@@ -470,7 +470,7 @@ pub async fn backup(app: &App, server: i64, slug: String, backup: Backup) -> Res
 /// token and the private key in `restore` go only into the message over the deployer's TLS connection, and are wiped when
 /// it is dropped. The error says whether it is unknown how the restore ended: without an answer, the deployer may still be
 /// at it.
-pub async fn restore(app: &App, server: i64, slug: String, restore: Restore) -> Result<u64, (String, bool)> {
+pub async fn restore(app: &App, server: &str, slug: String, restore: Restore) -> Result<u64, (String, bool)> {
     let ask = Box::new(move |ask| ToDeployer::Restore { ask, app: slug, restore });
     match timeout(BACKUP, asked(app, server, ask).map_err(|e| (e.message, false))?).await {
         // Written by the deployer, which never puts a value into it.
@@ -481,8 +481,8 @@ pub async fn restore(app: &App, server: i64, slug: String, restore: Restore) -> 
     }
 }
 
-fn asked(app: &App, server: i64, ask: Box<dyn FnOnce(u32) -> ToDeployer + Send>) -> Result<oneshot::Receiver<FromDeployer>, ApiError> {
-    let tell = lock(&app.deployers).get(&server).map(|link| link.tell.clone()).ok_or_else(offline)?;
+fn asked(app: &App, server: &str, ask: Box<dyn FnOnce(u32) -> ToDeployer + Send>) -> Result<oneshot::Receiver<FromDeployer>, ApiError> {
+    let tell = lock(&app.deployers).get(server).map(|link| link.tell.clone()).ok_or_else(offline)?;
     let (to, answer) = oneshot::channel();
     tell.try_send(Tell::Ask { ask, to }).map_err(|_| offline())?;
     Ok(answer)
@@ -492,7 +492,7 @@ fn busy() -> ApiError {
     ApiError::conflict("deployer_busy", "The deployer is busy with other questions, or it lost its connection. Try again in a moment.")
 }
 
-pub fn open_logs(app: &App, user: User, id: &str) -> Result<Window, ApiError> {
+pub fn open_logs(app: &App, user: &User, id: &str) -> Result<Window, ApiError> {
     if !user.admin {
         return Err(ApiError::admin_only());
     }
@@ -511,7 +511,8 @@ pub async fn logs(
 ) -> Result<(HeaderMap, Sse<impl Stream<Item = Result<Event, Infallible>>>), ApiError> {
     let mut stopping = app.stopping.subscribe();
     let mut access = app.access.subscribe();
-    let mut window = Some(app.blocking(move |app| open_logs(app, user, &id)).await?);
+    let who = user.clone();
+    let mut window = Some(app.blocking(move |app| open_logs(app, &who, &id)).await?);
     let mut recheck = tokio::time::interval(Duration::from_secs(60));
     recheck.reset();
     let next = async move || loop {

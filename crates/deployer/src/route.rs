@@ -32,11 +32,11 @@ pub fn proof_host(domain: &str) -> String {
 
 /// Versions that replace each other at once have a name each. One that has to stop first hands its name on, after the
 /// check: a request that Traefik holds keeps asking for the name it started with.
-pub fn container(app: &str, job: i64, single: bool) -> String {
+pub fn container(app: &str, job: &str, single: bool) -> String {
     if single { format!("temuku-{app}-live") } else { format!("temuku-{app}-{job}") }
 }
 
-pub fn proof_path(job: i64) -> String {
+pub fn proof_path(job: &str) -> String {
     format!("/.well-known/temuku/{job}")
 }
 
@@ -52,7 +52,7 @@ fn blocked(path: &str) -> String {
 }
 
 /// The server is a name on the shared network, never an address: Docker hands addresses out again.
-pub fn render(cfg: &Config, app: &str, job: i64, single: bool, port: u16, spec: &Spec, reached: &[String]) -> String {
+pub fn render(cfg: &Config, app: &str, job: &str, single: bool, port: u16, spec: &Spec, reached: &[String]) -> String {
     let (plain, main) = match &cfg.entrypoints[..] {
         [one] => (None, one),
         [http, https, ..] => (Some(http), https),
@@ -161,19 +161,20 @@ pub fn write(cfg: &Config, app: &str, content: Option<&str>) -> io::Result<()> {
 
 /// Does each entrypoint use the route of this job? A closed path answers like a proof, but for every job: also for
 /// number 0, which never exists.
-fn proofs<'a>(cfg: &'a Config, domain: &'a str, job: i64) -> impl Iterator<Item = Result<bool, String>> + 'a {
+fn proofs<'a>(cfg: &'a Config, domain: &'a str, job: &'a str) -> impl Iterator<Item = Result<bool, String>> + 'a {
     cfg.proxy.iter().map(move |p| {
         let ask = |job| web::get(&p.address, p.tls, &proof_host(domain), &proof_path(job), PROBE);
-        Ok(ask(job)? == 418 && ask(0) != Ok(418))
+        // No job is named 0: a hub numbered from 1 and a CUID2 starts with a letter.
+        Ok(ask(job)? == 418 && ask("0") != Ok(418))
     })
 }
 
 /// True when every entrypoint answers the proof of this job, so the file that holds it is the one in use.
-pub fn confirmed(cfg: &Config, domain: &str, job: i64) -> bool {
+pub fn confirmed(cfg: &Config, domain: &str, job: &str) -> bool {
     proofs(cfg, domain, job).all(|seen| seen == Ok(true))
 }
 
-pub fn confirm(cfg: &Config, domain: &str, job: i64, wait: Duration) -> bool {
+pub fn confirm(cfg: &Config, domain: &str, job: &str, wait: Duration) -> bool {
     let until = Instant::now() + wait;
     loop {
         if confirmed(cfg, domain, job) {
@@ -187,13 +188,13 @@ pub fn confirm(cfg: &Config, domain: &str, job: i64, wait: Duration) -> bool {
 }
 
 /// True when no entrypoint uses the route of this job. False also means "cannot tell".
-pub fn gone(cfg: &Config, domain: &str, job: i64) -> bool {
+pub fn gone(cfg: &Config, domain: &str, job: &str) -> bool {
     proofs(cfg, domain, job).all(|seen| seen.map_or_else(|e| e == web::CLOSED, |seen| !seen))
 }
 
 /// Does the name lead here from outside? Only then may Traefik ask for a certificate: every failed try counts
 /// against the limit of Let's Encrypt. Works behind a proxy like Cloudflare too, where the address would differ.
-pub fn reaches_us(domain: &str, job: i64) -> bool {
+pub fn reaches_us(domain: &str, job: &str) -> bool {
     [(80, false), (443, true)].iter().any(|(port, tls)| web::get(&format!("{domain}:{port}"), *tls, domain, &proof_path(job), OUTSIDE) == Ok(418))
 }
 
@@ -257,7 +258,7 @@ mod tests {
     #[test]
     fn one_server_by_name_and_certificates_only_when_reached() {
         let cfg = config(&[("TEMUKU_CERT_RESOLVER", "le"), ("TEMUKU_WILDCARD_RESOLVER", "dns")]).unwrap();
-        let text = render(&cfg, "shop", 12, false, 80, &spec(&["a.test", "b.test", "*.c.test"]), &["b.test".into()]);
+        let text = render(&cfg, "shop", "12", false, 80, &spec(&["a.test", "b.test", "*.c.test"]), &["b.test".into()]);
         assert!(!text.contains("{{"));
         let v: Value = serde_json::from_str(&text).unwrap();
         let r = &v["http"]["routers"];
@@ -274,7 +275,7 @@ mod tests {
         assert!(blocked("/v1.0/in").starts_with(r"PathRegexp(`(?i)^/v1\.0(/|\\|%2f|%5c)+in([/;\\]|"));
 
         let one = config(&[("TEMUKU_ENTRYPOINTS", "web"), ("TEMUKU_PROXY", "http://127.0.0.1:80")]).unwrap();
-        let v: Value = serde_json::from_str(&render(&one, "shop", 1, true, 80, &spec(&["a.test"]), &[])).unwrap();
+        let v: Value = serde_json::from_str(&render(&one, "shop", "1", true, 80, &spec(&["a.test"]), &[])).unwrap();
         assert_eq!(v["http"]["services"]["temuku-shop"]["loadBalancer"]["servers"][0]["url"], "http://temuku-shop-live:80");
         assert!(v["http"]["routers"]["temuku-shop-0"]["tls"].is_null() && v["http"]["routers"]["temuku-shop-0-http"].is_null());
     }
@@ -283,7 +284,7 @@ mod tests {
     fn compressed_except_events_and_hidden_from_search_only_when_asked() {
         let cfg = config(&[]).unwrap();
         let mut spec = spec(&["a.test", "*.c.test"]);
-        let v: Value = serde_json::from_str(&render(&cfg, "shop", 1, false, 80, &spec, &[])).unwrap();
+        let v: Value = serde_json::from_str(&render(&cfg, "shop", "1", false, 80, &spec, &[])).unwrap();
         let (r, m) = (&v["http"]["routers"], &v["http"]["middlewares"]);
         for app in ["temuku-shop-0", "temuku-shop-1"] {
             assert_eq!(r[app]["middlewares"], json!(["temuku-shop-compress", "temuku-shop-retry"]), "{app}");
@@ -293,7 +294,7 @@ mod tests {
         assert!(m["temuku-shop-noindex"].is_null() && r["temuku-shop-proof"]["middlewares"].is_null() && r["temuku-shop-blocked"]["middlewares"].is_null());
 
         spec.noindex = true;
-        let v: Value = serde_json::from_str(&render(&cfg, "shop", 1, false, 80, &spec, &[])).unwrap();
+        let v: Value = serde_json::from_str(&render(&cfg, "shop", "1", false, 80, &spec, &[])).unwrap();
         let (r, m) = (&v["http"]["routers"], &v["http"]["middlewares"]);
         for app in ["temuku-shop-0", "temuku-shop-1"] {
             assert_eq!(r[app]["middlewares"], json!(["temuku-shop-noindex", "temuku-shop-compress", "temuku-shop-retry"]), "{app}");
@@ -353,9 +354,9 @@ mod tests {
                 let _ = io::Write::write_all(&mut s, format!("HTTP/1.1 {code} X\r\n\r\n").as_bytes());
             }
         });
-        assert!(!confirmed(&cfg, "a.test", 7) && gone(&cfg, "a.test", 7), "the old version closes the path");
+        assert!(!confirmed(&cfg, "a.test", "7") && gone(&cfg, "a.test", "7"), "the old version closes the path");
         closed.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(confirmed(&cfg, "a.test", 7) && !gone(&cfg, "a.test", 7), "the new version serves");
-        assert!(!confirmed(&cfg, "a.test", 8) && gone(&cfg, "a.test", 8), "another one serves");
+        assert!(confirmed(&cfg, "a.test", "7") && !gone(&cfg, "a.test", "7"), "the new version serves");
+        assert!(!confirmed(&cfg, "a.test", "8") && gone(&cfg, "a.test", "8"), "another one serves");
     }
 }

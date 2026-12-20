@@ -509,6 +509,9 @@ pub struct Listed {
     pub image_id: String,
     #[serde(default)]
     pub network_settings: Option<NetworkSettings>,
+    /// Unix seconds.
+    #[serde(default)]
+    pub created: i64,
 }
 
 impl Listed {
@@ -540,9 +543,8 @@ pub fn ours() -> Result<Vec<Listed>> {
     Ok(all.into_iter().filter(Listed::made_by_us).collect())
 }
 
-pub fn find(app: &str, job: i64) -> Result<Option<Listed>> {
-    let job = job.to_string();
-    Ok(ours()?.into_iter().find(|c| c.label(APP) == Some(app) && c.label(JOB) == Some(&job)))
+pub fn find(app: &str, job: &str) -> Result<Option<Listed>> {
+    Ok(ours()?.into_iter().find(|c| c.label(APP) == Some(app) && c.label(JOB) == Some(job)))
 }
 
 /// Docker changes the name in its DNS too, while the container runs.
