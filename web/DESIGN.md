@@ -57,7 +57,7 @@ Defined in `src/app.css`, for light and dark. Use the Tailwind names, never a co
 | `s2`, `s3`, `s4` | Further lines in a chart |
 
 - Text has a contrast of at least 4.5 to 1.
-- Type: Geist, and Geist Mono for code, images and log lines. Body 14 px, small text and buttons on large screens 12 px. Numbers are tabular everywhere.
+- Type: Geist, and Geist Mono for code, images and log lines. Body and buttons 14 px, small text 13 px, as in Vercel's dashboard. Numbers are tabular everywhere.
 - Radius: 10 px for a card, 8 px for buttons, menus and fields, 6 px for rows.
-- Colours and sizes follow the neutral theme of shadcn/ui. On large screens a button is 32 px high with 12 px text, a small one (in a row) 28 px with 11 px text, a field 36 px with 14 px text and no fill. A field shows its focus with the `ring` colour on its border.
+- Colours and sizes follow the neutral theme of shadcn/ui; the dark colours and the text sizes follow Vercel's dashboard. On large screens a button is 32 px high with 14 px text, a small one (in a row) 28 px with 11 px text, a field 36 px with 14 px text and no fill. A field shows its focus with the `ring` colour on its border.
 - Touch targets are 40 px high on small screens. The focus of a field changes only the colour of its border.
