@@ -2,7 +2,6 @@
   import { tick } from 'svelte'
   import { places, search } from '../../../search'
   import { isAdmin, store } from '../../../store.svelte'
-  import Button from '../../atoms/button.svelte'
   import Icon from '../../atoms/icon.svelte'
   import SearchInput from '../../molecules/search-input.svelte'
 
@@ -34,7 +33,7 @@
 </script>
 
 <dialog bind:this={dialog} class="card bg-card text-ink mx-auto mt-3 mb-auto w-[min(36rem,calc(100vw-1.5rem))] max-w-none overflow-hidden border sm:mt-[12vh]" aria-label="Search" {onclose} onclick={(e) => e.target === dialog && dialog.close()} {@attach (el) => el.showModal()}>
-  <div class="flex items-center gap-1 border-b p-3">
+  <div class="border-b p-3">
     <SearchInput
       class="flex-1"
       bind:value={text}
@@ -47,8 +46,8 @@
       aria-expanded={shown.length > 0}
       aria-controls="{id}-list"
       aria-activedescendant={shown.length ? `${id}-${at}` : undefined}
+      onescape={() => dialog.close()}
     />
-    <Button variant="icon" aria-label="Close the search" onclick={() => dialog.close()}><Icon name="close" /></Button>
   </div>
   <div bind:this={list} id="{id}-list" class="max-h-[min(26rem,60dvh)] overflow-y-auto overscroll-contain p-2 empty:hidden" role="listbox" aria-label="Places">
     {#each shown as p, i (p.href)}

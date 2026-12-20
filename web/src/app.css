@@ -92,6 +92,10 @@
   body {
     overscroll-behavior-y: none;
   }
+  /* No clear button of the browser in a search field: Escape clears it, and the search dialog shows "esc". */
+  input[type='search']::-webkit-search-cancel-button {
+    appearance: none;
+  }
   body {
     @apply bg-bg text-ink font-sans text-sm;
     font-variant-numeric: tabular-nums;
