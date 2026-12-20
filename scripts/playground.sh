@@ -89,7 +89,7 @@ connect() {
 	done
 	rm -rf "$tmp"
 	docker exec -d -e TEMUKU_HUB="$1" -e TEMUKU_ALLOW_HTTP=1 -e TEMUKU_TOKEN="$2" $NAME sh -c 'exec temuku-agent >/var/log/agent.log 2>&1'
-	docker exec -d -e TEMUKU_HUB="$1" -e TEMUKU_ALLOW_HTTP=1 -e TEMUKU_TOKEN="$3" -e TEMUKU_IMAGES='localhost:5000/acme/*' \
+	docker exec -d -e TEMUKU_HUB="$1" -e TEMUKU_ALLOW_HTTP=1 -e TEMUKU_TOKEN="$3" -e TEMUKU_IMAGES="${TEMUKU_PLAYGROUND_IMAGES:-localhost:5000/acme/*,docker.io/library/postgres,docker.io/library/redis}" \
 		-e TEMUKU_ROUTES=/routes -e TEMUKU_NETWORK=coolify -e TEMUKU_ENTRYPOINTS=http,https -e TEMUKU_CERT_RESOLVER=le \
 		-e TEMUKU_PROXY=http://127.0.0.1:80,https://127.0.0.1:443 \
 		$NAME sh -c 'exec temuku-deployer >/var/log/deployer.log 2>&1'
