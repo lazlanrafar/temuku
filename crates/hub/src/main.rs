@@ -188,20 +188,8 @@ fn public_url(value: &str) -> Result<String, String> {
     }
 }
 
-/// Falls back to the name from before v0.5, when the app was called Ronda.
-/// shortcut: both names work, drop the old one when no hub of v0.4 or older is left to update.
-fn setting(name: &str, get: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let get = |name: &str| get(name).filter(|v| !v.is_empty());
-    get(name).or_else(|| {
-        let old = name.replacen("TEMUKU", "RONDA", 1);
-        let value = get(&old)?;
-        eprintln!("{old} is the old name of this setting. Rename it to {name}: a later version stops reading it.");
-        Some(value)
-    })
-}
-
 fn config() -> Result<Config, String> {
-    let var = |name: &str| setting(name, |name| env::var(name).ok());
+    let var = |name: &str| env::var(name).ok().filter(|v| !v.is_empty());
     Ok(Config {
         listen: var("TEMUKU_LISTEN")
             .unwrap_or_else(|| "0.0.0.0:8090".into())

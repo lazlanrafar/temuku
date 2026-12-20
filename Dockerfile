@@ -24,7 +24,6 @@ FROM scratch
 COPY --from=build /out/temuku-hub /temuku-hub
 COPY --from=build /out/agents /agents
 COPY --from=build --chown=65532:65532 /out/data /data
-# The data folder is the default, ./data. Setting it here would hide an old RONDA_DATA_DIR.
 WORKDIR /
 ENV TEMUKU_AGENT_DIR=/agents
 USER 65532:65532
