@@ -775,9 +775,9 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
 /// Every value that the containers of an app may know: what it was deployed with, and what is saved now.
 pub fn hidden(app: &App, conn: &Connection, id: i64) -> Result<Hidden, ApiError> {
     let row = by_id(conn, id)?.ok_or_else(no_app)?;
-    // Whoever sees the app reads these names anyway; a role or database named alike would turn them into holes.
-    let names = [&row.project, &row.name, &row.slug];
-    let secret = |value: &str| !names.iter().any(|name| name.as_str() == value);
+    // Whoever sees the app reads these names and its domains anyway; a role, database or host named alike would turn them into holes.
+    let names: Vec<&str> = [&row.project, &row.name, &row.slug].into_iter().chain(&row.config.domains).map(String::as_str).collect();
+    let secret = |value: &str| !names.contains(&value);
     let mut hidden = Hidden::default();
     let mut add = |stored: Stored| {
         stored.spec.env.iter().chain(&stored.borrowed).filter(|(_, value)| secret(value)).for_each(|(key, value)| hidden.value(key, value));
