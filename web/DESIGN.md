@@ -30,6 +30,7 @@ Modules: agent, alert, auth, hub, project, server, service, storage, user.
 - A setting shows its value, a switch or a button, not an empty field: `setting-block` gives title and note, `reveal-field` opens a field only when asked for or filled, `list-field` shows one row per item and opens a field to add one. Forms that make something new keep their fields.
 - A service shows the logo of what it runs (`service-logo`): found by words of its image name in `src/logos.ts` (Simple Icons, CC0), Docker for any other image. Logos load with the views that show them, never with the first load.
 - What cannot be undone is said in a `.caution` box before its button.
+- Every chart is the `plot` molecule (through `chart` or directly). It shows one tooltip beside the point under the pointer, a tap or the arrow keys (the chart is a slider: Home, End, Escape), with the time and each line with its swatch, and the limit when there is one. It flips at the edges and never covers the point. Synced charts move their point but show no tooltip.
 - The first load stays under 80 kB of JavaScript (gzip). Views, dialogs and charts load when they open.
 
 ## Atoms with variants
@@ -43,7 +44,7 @@ Modules: agent, alert, auth, hub, project, server, service, storage, user.
 
 A button whose `onclick` returns a promise shows a ring over its text until the promise ends, and takes no further click. A form does the same with its button. Pass `pending` only when the work starts elsewhere.
 
-The menu molecule has `icon` (default), `more` and `row`. In a `row` the content of the button brings its own padding.
+The menu molecule has `icon` (default), `more`, `row` and `crumb`. In a `row` the content of the button brings its own padding. A `crumb` is text in the breadcrumb of the top bar that shows a background on hover and keeps its place: on the canvas the server and the project switch that way.
 
 ## Tokens
 

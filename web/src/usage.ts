@@ -112,3 +112,12 @@ export function spread(ys: number[], gap: number, min: number, max: number): num
   for (const o of order) out[o.i] = o.y
   return out
 }
+
+/** Where a tooltip of `w` by `h` goes in a plot of `width` by `height`, `gap` beside the point (x, y): right of it, left near the right edge, above or below when neither side has room. Never on the point. */
+export function tipAt(x: number, y: number, w: number, h: number, width: number, height: number, gap = 12): { left: number; top: number } {
+  const clamp = (v: number, hi: number) => Math.max(0, Math.min(v, hi))
+  const top = clamp(y - h / 2, height - h)
+  if (x + gap + w <= width) return { left: x + gap, top }
+  if (x - gap - w >= 0) return { left: x - gap - w, top }
+  return { left: clamp(x - w / 2, width - w), top: y - gap - h >= 0 ? y - gap - h : y + gap }
+}
