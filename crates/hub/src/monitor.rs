@@ -9,7 +9,9 @@ use std::{collections::HashSet, io::Read};
 pub const MAX_INFLATED: u64 = 8 * 1024 * 1024;
 /// Largest integer a browser reads exactly.
 const MAX_INT: u64 = 1 << 53;
-const GROUP_SAMPLE_SECS: i64 = 60;
+/// Container samples, written this often. Each container's row lands on a page of its own,
+/// so every minute cost about 700 MB of WAL a day with 90 containers; the page shows live data while it is open.
+const GROUP_SAMPLE_SECS: i64 = 300;
 pub const MAX_GROUPS: usize = 500;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -276,7 +278,10 @@ pub fn ingest(app: &App, token_hash: &[u8; 32], mut report: Report, now: i64) ->
         usage.scanned_at = now;
         disk::save(&tx, id, &usage)?;
     }
-    tx.prepare_cached("INSERT OR REPLACE INTO latest_report VALUES (?, ?)")?.execute(params![id, to_json(&report)?])?;
+    // About 20 KB, so once a minute: readers other than the live page take a report up to a minute old.
+    if server.last_seen.is_none_or(|seen| seen / 60 != now / 60) {
+        tx.prepare_cached("INSERT OR REPLACE INTO latest_report VALUES (?, ?)")?.execute(params![id, to_json(&report)?])?;
+    }
     let fullest = fullest_disk(&report);
     disk::track(&mut server, &report, fullest, now);
     let disk = fullest.map_or(0.0, |d| pct(d.used, d.total));

@@ -326,8 +326,8 @@ async fn reports_and_history() {
     hub.app.conn().execute("INSERT INTO samples VALUES (1, ?, 80, 30, 40, 1, 2)", [end - 2 * db::DAY]).unwrap();
     monitor::ingest(&hub.app, &hash, sample(1.0, 1, 1), end + 30).unwrap();
     let groups = |hub: &Hub| hub.app.conn().query_row("SELECT count(*) FROM group_samples", [], |r| r.get::<_, i64>(0)).unwrap();
-    assert_eq!(groups(&hub), 2, "groups at most once per 60 s");
-    monitor::ingest(&hub.app, &hash, sample(1.0, 1, 1), end + 61).unwrap();
+    assert_eq!(groups(&hub), 2, "groups at most once per 5 minutes");
+    monitor::ingest(&hub.app, &hash, sample(1.0, 1, 1), end + 301).unwrap();
     assert_eq!(groups(&hub), 4);
 
     let points = |range: &str| format!("/api/servers/{id}/history?range={range}");

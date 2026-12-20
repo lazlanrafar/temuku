@@ -43,7 +43,7 @@ const ASK_AT_ONCE: usize = 8;
 pub struct Deployer {
     pub cfg: Config,
     pub hub: Outbox,
-    running: Mutex<HashSet<i64>>,
+    pub(crate) running: Mutex<HashSet<i64>>,
     pulls: (Mutex<usize>, Condvar),
     /// One switch at a time, so that two apps cannot take the same domain at the same moment.
     switch: Mutex<()>,

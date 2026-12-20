@@ -104,7 +104,7 @@ type Ref = { key: string; service: string; service_id: string | null; target: st
 type Change = { what: string; how: 'added' | 'changed' | 'removed'; before: string | null; after: string | null }
   // before and after only for settings that are no secret, and for a reference that stands alone
 type ProjectSummary = { id: string; server_id: string; name: string; is_shared: boolean
-  services: { id: string; name: string; icon: string; status: string }[]; pending: number; last_deploy: number | null }
+  services: { id: string; name: string; icon: string; status: string; image: string | null; runtime: string | null }[]; pending: number; last_deploy: number | null }
 type Project = { id: string; server_id: string; name: string; is_shared: boolean; shared: { keys: string[]; refs: Ref[] } | null   // null for a viewer
   apps: DeployApp[]; externals: External[]; linked: Linked[] }
 type Tenant = { id: string; name: string | null; redis: number | null; project_id: string | null; project: string | null; ready: boolean }

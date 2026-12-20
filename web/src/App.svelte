@@ -13,7 +13,6 @@
   import { follow, isAdmin, loadMe, store, watchServer } from './store.svelte'
   import AlertListView from './views/alert/alert-list-view.svelte'
   import NotFound from './components/molecules/not-found.svelte'
-  import ServerView from './views/server/server-view.svelte'
 
   const authenticated = $derived(store.me?.authenticated ?? false)
   const path = $derived(route.current.path)
@@ -158,7 +157,7 @@
       {:else if store.agents}<Lazy load={() => import('./views/agent/agent-list-view.svelte')} />
       {:else if !store.error}<p class="text-muted-ink" role="status">Loading connections.</p>{/if}
     {:else if at}
-      {#key at.id}<ServerView id={at.id} page={at.page} />{/key}
+      {#key at.id}<Lazy load={() => import('./views/server/server-view.svelte')}>{#snippet children(Server)}<Server id={at.id} page={at.page} />{/snippet}</Lazy>{/key}
     {:else}
       <NotFound title="Page not found" note="Nothing lives at this address." />
     {/if}

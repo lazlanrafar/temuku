@@ -79,9 +79,11 @@ impl Deployer {
     /// ours recorded, one by one without force, then build cache unused for CACHE_DAYS. A failure leaves the rest as it is.
     pub fn cleanup_wide(&self) {
         let _one = lock(&self.cleaning);
-        let states = state::apps(&self.cfg.state).into_iter().map(|a| state::load(&self.cfg.state.join("apps").join(&a)).ok()).collect::<Option<Vec<_>>>();
+        // A deploy that runs pulled an image without a name that its state does not hold yet.
+        let idle = lock(&self.running).is_empty();
         // Without the record of every app nothing is known to be somebody else's.
-        if let (Some(states), Ok(containers), Ok(images)) = (states, docker::list(), docker::images()) {
+        if let (true, Some(states), Ok(containers), Ok(images)) = (idle, every_state(&self.cfg.state), docker::list(), docker::images()) {
+            let states: Vec<State> = states.into_iter().map(|(_, s)| s).collect();
             for image in untagged(&states, &containers, &images) {
                 if let Err(e) = docker::remove_image_id(&image.id) {
                     eprintln!("an untagged image stays: {e}");
@@ -128,12 +130,28 @@ impl Deployer {
 
     /// Two lists of Docker. Unknown when one of them or the state of an app cannot be read.
     fn unused(&self) -> Option<Unused> {
-        let states = state::apps(&self.cfg.state).into_iter().map(|a| state::load(&self.cfg.state.join("apps").join(&a)).ok().map(|s| (a, s)));
-        let mut unused = unused(&states.collect::<Option<Vec<_>>>()?, &docker::list().ok()?, &docker::images().ok()?);
+        let mut unused = unused(&every_state(&self.cfg.state)?, &docker::list().ok()?, &docker::images().ok()?);
         // An older Docker without the build cache in its usage counts none.
         unused.build_cache_bytes = docker::old_cache(crate::cron::now()).unwrap_or(0);
         Some(unused)
     }
+}
+
+/// The state of every app, or None when the folder or any state cannot be read: `state::apps` would leave those out.
+fn every_state(root: &std::path::Path) -> Option<Vec<(String, State)>> {
+    let dir = match std::fs::read_dir(root.join("apps")) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
+        Err(_) => return None,
+    };
+    let mut all = Vec::new();
+    for entry in dir {
+        let Ok(name) = entry.ok()?.file_name().into_string() else { continue };
+        if check::name(&name) {
+            all.push((name.clone(), state::load(&root.join("apps").join(&name)).ok()?));
+        }
+    }
+    Some(all)
 }
 
 /// What `cleanup` would remove. An image that a container uses, also one of somebody else, is not counted: Docker
@@ -273,6 +291,24 @@ mod tests {
         assert_eq!(removed, HashSet::from(["DELETE /images/img-left", "DELETE /images/img-old-pull"]), "{asked:?}");
         assert!(asked.iter().all(|a| !a.contains("force")), "Docker decides what a container needs");
         assert!(asked.iter().any(|a| a.starts_with("POST /build/prune?filters=%7B%22until%22%3A%5B%22168h%22%5D%7D")), "{asked:?}");
+    }
+
+    #[test]
+    fn a_wide_cleanup_leaves_images_while_a_deploy_runs_or_a_state_is_unreadable() {
+        let (fake, asked) = server();
+        let d = &fake.deployer;
+        fake.images.lock().unwrap().push(json!({ "Id": "img-pulled", "RepoTags": [], "RepoDigests": ["ghcr.io/acme/shop@sha256:9"], "Size": 500 }));
+        let deletes = || asked.lock().unwrap().iter().filter(|a| a.starts_with("DELETE /images")).count();
+        lock(&d.running).insert(1);
+        d.cleanup_wide();
+        assert_eq!(deletes(), 0, "the image a running deploy just pulled");
+        lock(&d.running).clear();
+        let apps = d.cfg.state.join("apps");
+        std::fs::create_dir_all(apps.join("broken")).unwrap();
+        std::fs::write(apps.join("broken").join("state.json"), "not json").unwrap();
+        assert!(d.unused().is_none(), "no count without every record");
+        d.cleanup_wide();
+        assert_eq!(deletes(), 0, "an unreadable state could hold this image");
     }
 
     #[test]
