@@ -258,7 +258,9 @@ fn reset_password() -> Result<(), Box<dyn std::error::Error>> {
 fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new(config()?, now())?;
     if app.conn().query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0))? == 0 {
-        println!("No user yet: the first visitor becomes the admin. Open Temuku now and create your account.");
+        let code = auth::setup_code(&app.config.data_dir)?;
+        let file = app.config.data_dir.join(auth::SETUP_CODE_FILE);
+        eprintln!("No user yet. Setup code for the first account: {code} (also in {}). Open Temuku now and create your account with it.", file.display());
     }
     if app.config.public_url.is_empty() {
         eprintln!("TEMUKU_PUBLIC_URL is not set: servers cannot be added until it is.");

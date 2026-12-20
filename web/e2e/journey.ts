@@ -75,8 +75,11 @@ const deployed = (name: string, kind = 'deploy', tag?: string) =>
 
 try {
   await until('the hub answers', 30, () => fetch(`${HUB}/api/me`).then((r) => r.ok))
-  expect('a new hub asks for the first admin, without a code', (await (await fetch(`${HUB}/api/me`)).json()).setup_required === true)
+  expect('a new hub asks for the first admin', (await (await fetch(`${HUB}/api/me`)).json()).setup_required === true)
+  const setupCode = sh(`docker logs ${NAME} 2>&1`).match(/Setup code for the first account: (\w+)/)?.[1]
+  expect('the hub prints a setup code', setupCode)
   await p.goto('/')
+  await p.getByLabel('Setup code').fill(setupCode as string)
   await p.getByLabel('Username').fill('admin')
   await p.getByLabel('Password, at least 10 characters').fill(crypto.randomUUID())
   await p.getByRole('button', { name: 'Create admin account' }).click()

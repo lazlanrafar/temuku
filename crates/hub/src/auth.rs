@@ -18,7 +18,11 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
+    fs::{self, OpenOptions},
+    io::Write,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::unix::fs::OpenOptionsExt,
+    path::Path,
 };
 
 const SESSION_SECS: i64 = 30 * crate::db::DAY;
@@ -154,8 +158,8 @@ fn sign_device(password_hash: &str, id: &str) -> String {
 
 /// The id in the request's device cookie, when this hub signed it for this account. It opens nothing by itself.
 /// A cookie of somebody else does not count: every login makes a new one, so its owner could guess without a limit.
-fn known_device(account: &Account, headers: &HeaderMap) -> Option<String> {
-    let value = cookie(headers, "temuku_device=")?;
+fn known_device(app: &App, account: &Account, headers: &HeaderMap) -> Option<String> {
+    let value = cookie(app, headers, "temuku_device")?;
     let id = value.split('.').next()?;
     (sha256(&sign_device(account.password_hash.as_deref()?, id)) == sha256(value)).then(|| id.to_owned())
 }
@@ -197,7 +201,7 @@ pub async fn attempt<T: Send + 'static>(
     account: Option<&Account>,
     f: impl FnOnce(&App) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
-    let device = account.and_then(|account| known_device(account, &parts.headers));
+    let device = account.and_then(|account| known_device(app, account, &parts.headers));
     // Only for a browser the user logged in with: strangers could fill the places of others.
     let _place = account.filter(|_| device.is_some()).map(|account| Place::take(app, Queue::User(account.id))).transpose()?;
     let who = device.map_or_else(|| Who::Ip(caller_ip(&parts.headers, &parts.extensions)), Who::Device);
@@ -310,18 +314,25 @@ pub fn new_session(conn: &Connection, user: i64, hash: &str) -> Result<Option<St
     Ok((added == 1).then_some(token))
 }
 
-fn cookie<'a>(headers: &'a HeaderMap, name_and_equals: &str) -> Option<&'a str> {
+/// `__Host-` cookies cannot be set by an app on a sibling subdomain, with Domain= the parent. Browsers take the prefix over https only.
+fn prefix(app: &App) -> &'static str {
+    if app.config.public_url.starts_with("https://") { "__Host-" } else { "" }
+}
+
+fn cookie<'a>(app: &App, headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    let name_and_equals = format!("{}{name}=", prefix(app));
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
-        .find_map(|c| c.trim().strip_prefix(name_and_equals))
+        .find_map(|c| c.trim().strip_prefix(name_and_equals.as_str()))
 }
 
 fn set_cookie(app: &App, name: &str, value: &str, max_age: i64) -> (header::HeaderName, String) {
-    let secure = if app.config.public_url.starts_with("https://") { "; Secure" } else { "" };
-    (header::SET_COOKIE, format!("{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"))
+    let prefix = prefix(app);
+    let secure = if prefix.is_empty() { "" } else { "; Secure" };
+    (header::SET_COOKIE, format!("{prefix}{name}={value}; Path=/; HttpOnly; SameSite=Strict; Max-Age={max_age}{secure}"))
 }
 
 pub fn logged_in(app: &App, token: &str, password_hash: &str) -> impl IntoResponse + use<> {
@@ -361,7 +372,7 @@ pub fn user_of(conn: &Connection, session: [u8; 32]) -> rusqlite::Result<Option<
 }
 
 async fn user(app: &Shared, headers: &HeaderMap) -> Result<Option<User>, ApiError> {
-    let Some(session) = cookie(headers, "temuku_session=").map(sha256) else { return Ok(None) };
+    let Some(session) = cookie(app, headers, "temuku_session").map(sha256) else { return Ok(None) };
     app.blocking(move |app| Ok(user_of(&app.conn(), session)?)).await
 }
 
@@ -418,19 +429,47 @@ fn no_user_yet(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row("SELECT NOT EXISTS (SELECT 1 FROM users)", [], |r| r.get(0))
 }
 
+/// No I, O, 0 or 1, which look alike. 32 of them, so that each is as likely.
+const SETUP_LETTERS: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+pub const SETUP_CODE_FILE: &str = "setup-code";
+
+/// The code the first account needs: bots that see a new hub in the certificate logs could else become its admin.
+/// Kept in the data folder (mode 0600), so a restart keeps it; setup removes it.
+pub fn setup_code(data_dir: &Path) -> std::io::Result<String> {
+    let file = data_dir.join(SETUP_CODE_FILE);
+    match fs::read_to_string(&file) {
+        Ok(code) if !code.trim().is_empty() => return Ok(code.trim().to_owned()),
+        Ok(_) => fs::remove_file(&file)?, // a write that was cut short
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut bytes = [0u8; 10];
+    getrandom::fill(&mut bytes).expect("the system has no random source");
+    let code: String = bytes.iter().map(|b| SETUP_LETTERS[usize::from(b % 32)] as char).collect();
+    OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).and_then(|mut f| writeln!(f, "{code}").and_then(|()| f.sync_all()))?;
+    Ok(code)
+}
+
 #[derive(Deserialize)]
 pub struct Setup {
+    code: String,
     username: String,
     email: Option<String>,
     password: String,
 }
 
-/// The first visitor becomes the admin. After that this path only says no.
+/// The first visitor with the setup code becomes the admin. After that this path only says no.
 pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Setup>) -> Result<impl IntoResponse, ApiError> {
     let done = || ApiError::conflict("already_set_up", "Temuku is already set up. Log in instead.");
     let (token, hash) = attempt(&app, &parts, None, move |app| {
         if !no_user_yet(&app.conn())? {
             return Err(done());
+        }
+        let code = setup_code(&app.config.data_dir).map_err(|e| ApiError::internal("setup code", e))?;
+        let given: String = body.code.chars().filter(|c| c.is_ascii_alphanumeric()).collect::<String>().to_ascii_uppercase();
+        // Hashed first, so the time does not tell how much of the code is right.
+        if sha256(&given) != sha256(&code) {
+            return Err(ApiError::unauthorized("invalid_setup_code", "The setup code is wrong. The hub prints it in its log at the start."));
         }
         let (username, email) = (users::clean_username(&body.username)?, users::clean_email(body.email.as_deref())?);
         let hash = hash_password(&body.password)?;
@@ -442,6 +481,9 @@ pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Set
         )?;
         if first == 0 {
             return Err(done());
+        }
+        if let Err(e) = fs::remove_file(app.config.data_dir.join(SETUP_CODE_FILE)) {
+            eprintln!("remove the setup code: {e}");
         }
         Ok((new_session(&conn, conn.last_insert_rowid(), &hash)?.ok_or_else(done)?, hash))
     })
@@ -655,6 +697,7 @@ pub fn not_a_logout(mut e: ApiError) -> ApiError {
 #[derive(Deserialize)]
 pub struct TotpEnable {
     code: String,
+    password: String,
 }
 
 pub async fn totp_enable(
@@ -669,9 +712,11 @@ pub async fn totp_enable(
         if own.totp_secret.is_some() {
             return Err(already_enabled());
         }
-        let Some(secret) = own.totp_pending else {
+        let Some(secret) = own.totp_pending.clone() else {
             return Err(ApiError::conflict("totp_not_started", "Start the two-factor setup first."));
         };
+        // A session left open on another computer must not lock its owner out with a phone of somebody else.
+        check_password(&own, &body.password)?;
         let step = check_code(&secret, &body.code, own.totp_last_step, now())?;
         let done = app.conn().execute(
             "UPDATE users SET totp_secret = ?1, totp_pending = NULL, totp_last_step = ?2 WHERE id = ?3 AND totp_pending = ?1",

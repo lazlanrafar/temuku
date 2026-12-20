@@ -52,7 +52,7 @@ temuku.example.com {
 }
 ```
 
-Then open the address **right away** and create your account: the first visitor becomes the admin. If somebody else was faster, delete the hub's data and start again. Turn on two-step login under **Account** (your name at the bottom of the menu).
+Then open the address and create your account with the setup code. While the hub has no user it prints that code in its log at every start, and keeps it in the file `setup-code` in its data folder until the first account exists. Find it with `docker logs CONTAINER` (Coolify shows the same log), or `journalctl -u temuku-hub` or `sudo cat /var/lib/temuku/setup-code` without Docker. Turn on two-step login under **Account** (your name at the bottom of the menu).
 
 ## Add a server
 
@@ -103,6 +103,8 @@ When the hub's own server goes down, its alerts stop too. Create a check at a se
 | Hub without Docker | run `install-hub.sh` again, without options | the same script with `--uninstall`; data stays in `/var/lib/temuku` |
 | Agent | run `install.sh` from the hub again, without options | the same script with `--uninstall`, then delete the server in the hub |
 
+From 0.7 or older to 1.0 over https: the login cookie gets a new name, so everybody logs in once more.
+
 From 0.3 or older: your account is now called `admin`. Log in with that name and your old password, and change the name under **Account**.
 
 Back up the hub's data before you update it: an older hub cannot open the data of a newer one. Stop the hub, then copy the volume or `/var/lib/temuku`.
@@ -143,6 +145,7 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 - The agent runs as root, because Docker access and folder sizes need it. Its systemd unit blocks direct writes to the file system, but access to the Docker socket still equals root. The agent only sends read requests to it.
 - Each server has its own token, which you can rotate. Processes are reported by name, never with arguments.
 - Passwords are stored as argon2id hashes, and session, invitation and agent tokens as SHA-256 hashes.
+- Over https the login cookies carry the `__Host-` prefix, so an app on a sibling subdomain cannot plant its own, and the hub sends HSTS.
 - Failed logins are limited. A browser you logged in with before keeps its own limit, so an attack does not lock you out of it. From a new browser, restart the hub to clear the limit.
 
 ## Develop

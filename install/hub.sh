@@ -152,7 +152,9 @@ U
   remove_old
   systemctl daemon-reload
   echo "temuku: $("$BIN" --version) runs on $listen. Point your https proxy for $url at it."
-  echo "temuku: first time? Open the hub now: the first visitor becomes the admin"
+  # The hub writes it at the start while it has no user; give a fresh hub a moment.
+  for _ in 1 2 3; do [ -f "$DATA/setup-code" ] || sleep 1; done
+  [ ! -f "$DATA/setup-code" ] || echo "temuku: open the hub and create the admin with the setup code $(cat "$DATA/setup-code"), also in journalctl -u temuku-hub and $DATA/setup-code"
 }
 
 main "$@"

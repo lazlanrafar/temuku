@@ -24,12 +24,12 @@ The response carries no instructions.
 | `GET /install.sh` | the agent installer (`install/agent.sh`, embedded in the hub) |
 | `GET /download/temuku-agent-linux-{amd64,arm64}` and the same plus `.sha256` | from `TEMUKU_AGENT_DIR`, else redirect to the GitHub release of the hub's version. The hub sends at most 16 files at once, each for at most 5 minutes; while all places are taken it redirects too |
 
-## Browser (cookie `temuku_session`, HttpOnly, SameSite=Strict, Secure when the public URL is https)
+## Browser (cookie `temuku_session`, HttpOnly, SameSite=Strict; when the public URL is https it is `__Host-temuku_session` and Secure, and so is `temuku_device`. Changing that name from v1.0 logs everybody out once)
 
 | Method and path | Body | Result |
 |---|---|---|
 | `GET /api/me` (no login) | | `Me` |
-| `POST /api/setup` (no login, while there is no user) | `{username, email?, password}` | 204 and a session as the first admin; 409 `already_set_up` |
+| `POST /api/setup` (no login, while there is no user) | `{code, username, email?, password}`, code is the setup code from the hub log or `setup-code` in the data folder, without case | 204 and a session as the first admin, and the code file is removed; 401 `invalid_setup_code`, counted like a wrong password; 409 `already_set_up` |
 | `POST /api/login` (no login) | `{login, password, code?}`, login is a username or an email | 204; 401 `invalid_login`, or `totp_required` when the password is right and a code is missing |
 | `POST /api/passkey/challenge` (no login) | | `{challenge, rp_id}` for `navigator.credentials.get`; the hub stores nothing until a login with it works |
 | `POST /api/passkey/login` (no login) | `{id, client_data, authenticator_data, signature}`, base64url | 204 and the session cookie, without a TOTP code: the device checked who holds the passkey. 401 `invalid_passkey`, counted like a wrong password. Each challenge logs in once. The relying party is the host of `TEMUKU_PUBLIC_URL`, so passkeys need a domain name or localhost, not an IP address. A password reset removes every passkey of the user |
@@ -39,7 +39,7 @@ The response carries no instructions.
 | `POST /api/me/password` | `{current, password}` | 204; every other session of this user ends; 400 `invalid_password` |
 | `POST /api/logout` | | 204 |
 | `POST /api/totp/start` | | `{secret, otpauth_url}` |
-| `POST /api/totp/enable` | `{code}` | 204 |
+| `POST /api/totp/enable` | `{code, password}` | 204; 400 `invalid_password`, `invalid_code` |
 | `POST /api/totp/disable` | `{password, code}` | 204 |
 | `GET /api/passkeys` | | `{id, name, credential, created_at, used_at}[]`, the passkeys of the caller; `credential` is the WebAuthn id in base64url |
 | `POST /api/passkeys/challenge` | | `{challenge, rp_id}` for `navigator.credentials.create`, signed by the hub for this user, valid 5 minutes |
@@ -100,7 +100,7 @@ type BackupSettings = { set: boolean; repository: string | null
 ## Rules
 
 - Users: an admin sees and changes everything. A viewer reads the servers given to them directly or through a group; every other server answers 404 as if it did not exist, and never shows up in a list, the alert log or the events. Paths marked (admin) answer 403 `admin_only` to a viewer. New paths are for admins unless they are put among the viewer paths.
-- The first visitor of a new hub becomes the first admin. There is always at least one active admin.
+- The first account of a new hub is its first admin, and needs the setup code: 10 letters and digits made at the first start, printed to the log at every start while there is no user and kept in `setup-code` (mode 0600) in the data folder. `temuku-hub reset-password` needs no code. There is always at least one active admin.
 - Username: 2 to 32 of a-z, 0-9, dot, dash and underscore, stored in lower case, so it can never look like an email. Email: optional, at most 254 characters, unique, compared without case.
 - Links hold a random 256-bit token behind the `#`, so it reaches no log. Only its hash is stored. Accepting a reset link ends every session of the user and turns two-step login off.
 - When an admin is deleted, made a viewer or gets a new password by link or command, every open link of the hub ends: that admin could hold one. Make new ones.
@@ -115,8 +115,8 @@ type BackupSettings = { set: boolean; repository: string | null
 - Growth: the first scan of each day is kept for 30 days and compared with the newest scan. Unchanged items are left out, and so are folders found in only one of the two: agents send only their largest.
 - Backups go encrypted with age (X25519, `crates/age`) to releases of one private GitHub repository. At save the hub asks api.github.com (TLS, no redirects, 10 s) for the repository with the token: it must be found and private. Then it posts a release without a tag, which GitHub refuses with 422 only to a token that may write, so nothing is made. GitHub's answers are never shown or logged. The first save makes the key pair; both keys and the token are sealed like env values, and only the public key, the repository and the last key download are shown. A repository needs one commit (a README) before the first release can be made. What is backed up and when: [deployer.md](deployer.md#backups).
 - Messages go to Telegram and to the webhook, each with its own retries. The webhook body is `{"content", "allowed_mentions": {"parse": []}}` for Discord, `{"text"}` for Slack, else `{"event": "opened" | "resolved" | "test", "kind", "server", "subject", "message", "at"}`. Other events: `deploy` ([deployer.md](deployer.md)), `connection` ([mcp.md](mcp.md)) and `backup` (a repository saved, the private key downloaded). It must be http(s), gets no redirects and 10 s. Alerts go first and are never left out. Of the others one goes out every 5 seconds on each channel, and at most 50 of one person or program for one app wait there. What is more stands in the history only.
-- Failed logins: 10 in 15 minutes per address, 100 in total. A browser that logged in before (cookie `temuku_device`, one year, void after a password reset) is counted on its own when it logs in as the same user, so strangers cannot lock anyone out and a viewer cannot use it to guess the password of somebody else. During an attack a new browser may have to wait 15 minutes; invitations and reset links work all the time. A wrong username and a wrong password give the same answer in the same time. Restarting the hub clears the counts.
-- Hub environment: `TEMUKU_LISTEN` (0.0.0.0:8090), `TEMUKU_DATA_DIR` (./data), `TEMUKU_PUBLIC_URL` (required for the install command; `:443` of https and `:80` of http are dropped), `TEMUKU_AGENT_DIR`. Until v0.6 the hub also reads each one as `RONDA_*`, the name from before v0.5, when the new name is not set.
+- Failed logins: 10 in 15 minutes per address, 100 in total. A browser that logged in before (cookie `temuku_device`, `__Host-` in front over https, one year, void after a password reset) is counted on its own when it logs in as the same user, so strangers cannot lock anyone out and a viewer cannot use it to guess the password of somebody else. During an attack a new browser may have to wait 15 minutes; invitations and reset links work all the time. A wrong username and a wrong password give the same answer in the same time. Restarting the hub clears the counts.
+- Hub environment: `TEMUKU_LISTEN` (0.0.0.0:8090), `TEMUKU_DATA_DIR` (./data), `TEMUKU_PUBLIC_URL` (required for the install command; `:443` of https and `:80` of http are dropped), `TEMUKU_AGENT_DIR`. The hub also reads each one as `RONDA_*`, the name from before v0.5, when the new name is not set.
 - Data file: `temuku.db`, or `ronda.db` when the folder already has that one. With both, the hub does not start.
 - Agent environment (`/etc/temuku/agent.env`, mode 0600): `TEMUKU_HUB`, `TEMUKU_TOKEN`, `TEMUKU_INTERVAL` (10), `TEMUKU_DISK_SCAN_HOURS` (6).
 - https is required for `TEMUKU_HUB` unless the host is loopback or `TEMUKU_ALLOW_HTTP=1`.

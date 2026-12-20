@@ -37,7 +37,7 @@ fn assertion(key: &EcdsaKeyPair, challenge: &str, origin: &str, count: u32) -> V
 #[tokio::test]
 async fn a_passkey_logs_in_once_per_challenge_and_goes_with_a_reset() {
     let mut hub = Hub::fresh();
-    hub.keep_cookie(&hub.call("POST", "/api/setup", json!({ "username": "admin", "password": PASSWORD })).await);
+    hub.keep_cookie(&hub.call("POST", "/api/setup", json!({ "code": hub.setup_code(), "username": "admin", "password": PASSWORD })).await);
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
     let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();

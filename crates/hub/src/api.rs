@@ -143,8 +143,12 @@ async fn csrf(State(app): State<Shared>, req: Request, next: Next) -> Response {
     res
 }
 
-async fn security_headers(req: Request, next: Next) -> Response {
+async fn security_headers(State(app): State<Shared>, req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
+    // Over http the header would be ignored, and a hub on a LAN address must stay reachable that way.
+    if app.config.public_url.starts_with("https://") {
+        res.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
+    }
     for (name, value) in [
         (
             header::CONTENT_SECURITY_POLICY,
@@ -282,7 +286,7 @@ pub fn router(app: Shared) -> Router {
         .method_not_allowed_fallback(|| async {
             ApiError::new(StatusCode::METHOD_NOT_ALLOWED, "method_not_allowed", "This path does not take that method.")
         })
-        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(app.clone(), security_headers))
         .with_state(app)
 }
 
