@@ -39,6 +39,8 @@ const MAX_KEEP: i64 = 90;
 const MAX_TAGS: usize = 1000;
 /// The first deployer that takes a token of the GitHub App (`ghs_`).
 const APP_TOKENS_SINCE: &str = "0.7.4";
+/// The first deployer that also dumps the databases Temuku did not make (`others`). An older one names them only.
+const OTHERS_SINCE: &str = "1.0.3";
 
 /// The newest 03:00 UTC at or before `now`.
 fn due_since(now: i64) -> i64 {
@@ -86,6 +88,8 @@ pub struct Plan {
     databases: Vec<(String, Option<String>, Option<String>)>,
     keep: i64,
     started: i64,
+    /// The deployer also dumps the other databases.
+    others: bool,
 }
 
 /// Notes a run as started and returns what it needs.
@@ -104,9 +108,10 @@ pub fn begin(app: &App, id: i64, by: Option<&str>) -> Result<Plan, ApiError> {
     }
     let keep: i64 = tx.query_row("SELECT backup_keep FROM deploy_apps WHERE id = ?", [id], |r| r.get(0))?;
     let tag = tag(&row, &target);
+    let others = !deploy::older_than(&tx, row.server_id, OTHERS_SINCE)?;
     tx.commit()?;
     deploy::publish(app, &conn, id)?;
-    Ok(Plan { id: run, row, target, tag, databases, keep, started })
+    Ok(Plan { id: run, row, target, tag, databases, keep, started, others })
 }
 
 /// What every run checks before it starts, then the run noted as started. One at a time per server, so no two dumps or
@@ -140,21 +145,21 @@ fn claim(app: &App, tx: &Connection, id: i64, kind: &str, tag: &dyn Fn(&Row, &Ta
 
 /// Release, upload and retention. Every way it ends is noted, and the alert follows.
 pub async fn run(app: Shared, plan: Plan) {
-    let Plan { id, row, mut target, tag, databases, keep, started } = plan;
+    let Plan { id, row, mut target, tag, databases, keep, started, others } = plan;
     let about = format!("{} on {}", row.title(), date(started));
     let marks: BTreeMap<String, String> = databases.iter().filter_map(|(d, _, mark)| Some((d.clone(), mark.clone()?))).collect();
     let made = match github_app::ready(&app, &mut target, true).await {
         Ok(()) => {
             let (repository, token) = (target.repository.clone(), target.token.clone());
-            app.blocking(move |app| Ok(release(app, &repository, &token, &tag, &about, &databases, started))).await.unwrap_or_else(|e| Err(e.message))
+            app.blocking(move |app| Ok(release(app, &repository, &token, &tag, &about, &databases, started, others))).await.unwrap_or_else(|e| Err(e.message))
         }
         Err(e) => Err(e),
     };
     let result = match made {
-        Ok((release, dumps)) => {
+        Ok((release, dumps, others)) => {
             // shortcut: one token for the whole job, and one of the App lasts an hour, so dumps that take longer fail to
             // upload; make one per database when a server's dumps take that long.
-            let backup = Backup { recipient: target.recipient.clone(), repository: target.repository.clone(), release, token: target.token.to_string(), dumps: dumps.clone() };
+            let backup = Backup { recipient: target.recipient.clone(), repository: target.repository.clone(), release, token: target.token.to_string(), dumps: dumps.clone(), others };
             deployer::backup(&app, row.server_id, row.slug.clone(), backup).await.map(|(done, others)| (dumps, done, others))
         }
         Err(e) => Err(e),
@@ -167,9 +172,11 @@ pub async fn run(app: Shared, plan: Plan) {
 }
 
 /// Finds or makes the release of the day, and picks a free name for each database in it: `DB.dump.age`, or with the time
-/// of this run for another backup of the same day, so an earlier one of that day is never replaced. An asset that an
-/// upload left unfinished is deleted, because GitHub keeps its name.
-fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, databases: &[(String, Option<String>, Option<String>)], started: i64) -> Result<(u64, Vec<Dump>), String> {
+/// of this run for another backup of the same day, so an earlier one of that day is never replaced. Every asset that an
+/// upload left unfinished is deleted, because GitHub keeps its name. With `others`, what goes between the name of each
+/// other database and `.dump.age`: the time once the release holds any file, since the hub does not know their names.
+#[allow(clippy::too_many_arguments)]
+fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, databases: &[(String, Option<String>, Option<String>)], started: i64, others: bool) -> Result<(u64, Vec<Dump>, Option<String>), String> {
     let github = |method: &str, path: &str, body: Option<&Value>| (app.github)(method, &format!("/repos/{repository}{path}"), token, body);
     let (status, mut found) = github("GET", &format!("/releases/tags/{tag}"), None)?;
     if status == 404 {
@@ -186,6 +193,12 @@ fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, dat
     let release = found["id"].as_u64().ok_or("GitHub's answer about the release cannot be read.")?;
     let assets = assets_of(&found);
     let time = format!("{:02}{:02}{:02}", started.rem_euclid(DAY) / 3600, started.rem_euclid(3600) / 60, started.rem_euclid(60));
+    for (asset, _, _) in assets.iter().filter(|(_, _, uploaded)| !uploaded) {
+        let (status, _) = github("DELETE", &format!("/releases/assets/{asset}"), None)?;
+        if !matches!(status, 204 | 404) {
+            return Err(github_said(status));
+        }
+    }
     let mut dumps = Vec::new();
     for (database, owner, _) in databases {
         let first = format!("{database}.dump.age");
@@ -193,15 +206,10 @@ fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, dat
             true => format!("{database}.{time}.dump.age"),
             false => first,
         };
-        for (asset, _, _) in assets.iter().filter(|(_, n, uploaded)| *n == name && !uploaded) {
-            let (status, _) = github("DELETE", &format!("/releases/assets/{asset}"), None)?;
-            if !matches!(status, 204 | 404) {
-                return Err(github_said(status));
-            }
-        }
         dumps.push(Dump { database: database.clone(), asset: name, owner: owner.clone() });
     }
-    Ok((release, dumps))
+    let others = others.then(|| if assets.iter().any(|(_, _, uploaded)| *uploaded) { format!(".{time}") } else { String::new() });
+    Ok((release, dumps, others))
 }
 
 /// Of a release: id, name and whether it is uploaded, for each file.
@@ -261,7 +269,7 @@ struct Database {
     bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     error: Option<String>,
-    /// The role it was dumped as, when that is not its name.
+    /// The role it was dumped as, when that is not its name, and always for a database that Temuku did not make.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     owner: Option<String>,
     /// Of a test or a restore that worked.
@@ -281,6 +289,9 @@ struct Database {
     /// Why a database was left out, which is no failure: one that Temuku does not know, or a test whose role is gone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
+    /// Temuku did not make it and keeps no role of it: dumped as its owner, restored only by hand.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    foreign: bool,
 }
 
 impl Database {
@@ -307,7 +318,14 @@ fn finish(app: &App, id: i64, row: &Row, (target, keep): (&Target, i64), result:
                     Database { bytes: got.map_or(0, |x| x.bytes), mark: marks.get(&d.database).cloned(), database: d.database, asset: d.asset, error, owner: d.owner, asset_id, sha256, ..Default::default() }
                 })
                 .collect();
-            // What Postgres has and Temuku did not make is not backed up: said with the run, which still worked.
+            // What Postgres has and Temuku did not make, dumped as its owner by a deployer that was asked to.
+            for x in done.into_iter().filter(|x| !databases.iter().any(|d| d.database == x.database)).collect::<Vec<_>>() {
+                let uploaded = x.error.is_none();
+                let (asset_id, sha256) = (x.asset_id.filter(|_| uploaded), x.sha256.filter(|_| uploaded));
+                let asset = x.asset.map(|a| deploy::plain(&a)).unwrap_or_default();
+                databases.push(Database { database: deploy::plain(&x.database), asset, bytes: x.bytes, error: x.error.map(|e| deploy::plain(&e)), owner: x.owner.map(|o| deploy::plain(&o)), asset_id, sha256, foreign: true, ..Default::default() });
+            }
+            // An older deployer only names them: said with the run, which still worked.
             let known = "SELECT 1 FROM tenants WHERE app_id = ? AND name = ?";
             for name in others.into_iter().take(100) {
                 if name != TEST_DATABASE && !app.conn().prepare_cached(known)?.exists(params![row.id, name])? {
@@ -568,6 +586,7 @@ pub fn begin_test(app: &App, id: i64) -> Result<Restoring, ApiError> {
         let (asset_id, sha256) = checked(&d)?;
         let owner = d.owner();
         let (mark, skip) = match owner.as_str() {
+            _ if d.foreign => (None, Some(format!("Not tested: Temuku did not make this database and keeps no role of {owner}, so it is restored by hand only."))),
             "postgres" => (Some(String::new()), None),
             role => match same_role(app, &tx, id, role, d.mark.as_deref())? {
                 Some(mark) => (Some(mark), None),
@@ -600,6 +619,10 @@ pub fn begin_restore(app: &App, user: User, id: &str, asked: &Asked) -> Result<R
     let run: i64 = asked.run.parse().map_err(|_| missing())?;
     let (tag, databases) = newest(&tx, row.id, Some(run))?.ok_or_else(missing)?;
     let d = databases.into_iter().find(|d| d.database == asked.database && d.error.is_none() && d.note.is_none()).ok_or_else(missing)?;
+    if d.foreign {
+        let how = format!("Temuku did not make {} and keeps no role of it, so it is restored by hand: download {} from the release {tag} on GitHub, decrypt it with the private key from the hub settings (age -d -i key.txt -o {0}.dump {1}), then make a new database owned by {} and run pg_restore -d NEW_DATABASE {0}.dump as that role.", d.database, d.asset, d.owner());
+        return Err(ApiError::conflict("restore_by_hand", &how));
+    }
     let (asset_id, sha256) = checked(&d)?;
     let owner = d.owner();
     let mark = match owner.as_str() {

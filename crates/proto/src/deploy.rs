@@ -45,6 +45,11 @@ pub struct Backup {
     pub release: u64,
     pub token: String,
     pub dumps: Vec<Dump>,
+    /// Also every other database but the templates and `check::TEST_DATABASE`, each as its owner role, into
+    /// `DATABASE{others}.dump.age`: empty, or `.HHMMSS` when the release of the day already holds a file. Left out when
+    /// off, because a deployer before 1.0.3 refuses fields it does not know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub others: Option<String>,
 }
 
 impl Drop for Backup {
@@ -123,6 +128,11 @@ pub struct Dumped {
     pub asset_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
+    /// Of a database that was not asked for by name (`others`): the role it was dumped as and its file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset: Option<String>,
 }
 
 /// A database with an owner role of the same name, and `NAME_read` with SELECT only while `read_password` is there.
@@ -563,14 +573,13 @@ pub mod check {
     /// `postgres` or the database of a project, each once, each with an asset of its own name that is safe in a URL. A
     /// restored database names its owner role.
     pub fn backup(b: &super::Backup) -> bool {
-        let asset = |d: &super::Dump| {
-            let middle = d.asset.strip_prefix(&d.database).and_then(|a| a.strip_suffix(".dump.age"));
-            middle.is_some_and(|m| m.is_empty() || (m.len() == 7 && m.starts_with('.') && m[1..].bytes().all(|b| b.is_ascii_digit())))
-        };
+        let time = |m: &str| m.is_empty() || (m.len() == 7 && m.starts_with('.') && m[1..].bytes().all(|b| b.is_ascii_digit()));
+        let asset = |d: &super::Dump| d.asset.strip_prefix(&d.database).and_then(|a| a.strip_suffix(".dump.age")).is_some_and(time);
         let mut seen = std::collections::HashSet::new();
         repository(&b.repository)
             && job_token(&b.token)
             && b.recipient.starts_with("age1")
+            && b.others.as_deref().is_none_or(time)
             && (1..=100).contains(&b.dumps.len())
             && b.dumps.iter().all(|d| {
                 let named = match &d.owner {
@@ -579,6 +588,12 @@ pub mod check {
                 };
                 named && asset(d) && seen.insert(&d.database)
             })
+    }
+
+    /// The name of a database or a role that Temuku did not make, as `others` dumps it: safe as a pg_dump argument (no
+    /// option, no `=` of a connection string) and in a file name and a URL. Postgres allows more; those are not backed up.
+    pub fn foreign(s: &str) -> bool {
+        (1..=63).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') && !s.starts_with('-')
     }
 
     /// `ghcr.io/acme/shop`: a registry host and one to five path parts, no tag. The short Docker Hub form is not taken.
@@ -756,7 +771,7 @@ mod tests {
     #[test]
     fn a_backup_names_only_safe_databases_assets_and_tokens() {
         let dump = |database: &str, asset: &str| Dump { database: database.into(), asset: asset.into(), owner: None };
-        let b = |dumps: Vec<Dump>| Backup { recipient: "age1abc".into(), repository: "acme/backups".into(), release: 7, token: "github_pat_11A_b".into(), dumps };
+        let b = |dumps: Vec<Dump>| Backup { recipient: "age1abc".into(), repository: "acme/backups".into(), release: 7, token: "github_pat_11A_b".into(), dumps, others: None };
         assert!(check::backup(&b(vec![dump("postgres", "postgres.dump.age"), dump("shop-2", "shop-2.031500.dump.age")])));
         for bad in [
             vec![],
@@ -772,7 +787,9 @@ mod tests {
             assert!(!check::backup(&b(bad.clone())), "{bad:?}");
         }
         let ok = b(vec![dump("postgres", "postgres.dump.age")]);
-        let changes: [fn(&mut Backup); 6] = [
+        let changes: [fn(&mut Backup); 8] = [
+            |b| b.others = Some("031500".into()),
+            |b| b.others = Some(".03150a".into()),
             |b| b.token = "ghp_classic".into(),
             |b| b.token = "github_pat_a\r\nX: y".into(),
             |b| b.token = "ghs_".into(),
@@ -805,6 +822,17 @@ mod tests {
         for (database, owner) in [("shop_restored_20261219", None), ("shop", Some("blog")), ("postgres_restored_20261219", Some("shop")), ("shop_restored_20261219", Some("postgres"))] {
             assert!(!check::backup(&owned(database, owner)), "{database} {owner:?}");
         }
+        // The other databases too, named like the rest; off is left out for an older deployer.
+        for others in ["", ".031500"] {
+            let mut all = ok.clone();
+            all.others = Some(others.into());
+            assert!(check::backup(&all), "{others}");
+        }
+        assert!(!serde_json::to_string(&ok).unwrap().contains("others"));
+        for (good, bad) in [("legacy_App-2", "-x"), ("A", "a=b"), ("_x", "a b"), ("x9", "a.b")] {
+            assert!(check::foreign(good) && !check::foreign(bad), "{good} {bad}");
+        }
+        assert!(!check::foreign(&"a".repeat(64)) && !check::foreign(""));
         // An older hub's answer reader: an answer without dumps still reads.
         assert_eq!(serde_json::from_str::<FromDeployer>(r#"{"type":"backup","ask":3,"error":"x"}"#).unwrap(), FromDeployer::Backup { ask: 3, dumps: vec![], others: vec![], error: Some("x".into()) });
     }

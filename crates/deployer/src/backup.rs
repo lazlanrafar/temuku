@@ -50,6 +50,7 @@ const SILENCE: Duration = Duration::from_secs(600);
 /// Of each read and write to GitHub.
 const NET: Duration = Duration::from_secs(120);
 const SPOOL: &str = "dump.age";
+const UNSAFE: &str = "Not backed up: its name or the name of its owner holds more than letters, digits, _ and -, which Temuku does not pass to pg_dump. Rename it, or back it up by hand.";
 
 impl Deployer {
     pub fn backup(self: &Arc<Self>, ask: u32, app: String, backup: Backup) {
@@ -59,31 +60,40 @@ impl Deployer {
         });
     }
 
-    /// Each database dumped, then the other databases that Postgres has, which the hub may not know.
+    /// Each database dumped, then the other databases that Postgres has, which the hub may not know. With `others` those are
+    /// dumped too, each as its owner, and none is left to name.
     pub fn run_backup(&self, app: &str, b: &Backup) -> Result<(Vec<Dumped>, Vec<String>), String> {
         let recipient = (check::name(app) && check::backup(b)).then(|| b.recipient.parse::<Recipient>().ok()).flatten();
         let to = recipient.ok_or("The hub asked for a backup with a name, a key or a token that is not allowed.")?;
         let Ok(_one) = self.backing.try_lock() else { return Err("Another backup runs on this server. Try again when it ends.".into()) };
         let container = serving(&self.cfg.state, app)?;
-        let dumps = b
-            .dumps
-            .iter()
-            .map(|d| {
-                let done = self.dump(&container, &d.database, d.owner.as_deref(), &to).and_then(|(mut file, bytes, sha256)| upload(b, &d.asset, &mut file, bytes).map(|id| (bytes, id, sha256)));
-                match done {
-                    Ok((bytes, id, sha256)) => Dumped { database: d.database.clone(), bytes, error: None, asset_id: Some(id), sha256: Some(sha256) },
-                    Err(e) => Dumped { database: d.database.clone(), bytes: 0, error: Some(e), asset_id: None, sha256: None },
-                }
-            })
-            .collect();
-        let others = databases(&container).into_iter().filter(|n| !b.dumps.iter().any(|d| d.database == *n)).collect();
-        Ok((dumps, others))
+        let mut dumps: Vec<Dumped> = b.dumps.iter().map(|d| self.dumped(&container, b, &d.database, d.owner.as_deref(), &d.asset, &to)).collect();
+        let others = databases(&container).into_iter().filter(|(n, _)| !b.dumps.iter().any(|d| d.database == *n));
+        let Some(time) = &b.others else { return Ok((dumps, others.map(|(n, _)| n).collect())) };
+        for (name, owner) in others.filter(|(n, _)| n != check::TEST_DATABASE) {
+            // As the role that owns it, from `datdba`: the superuser only for a database that the superuser owns.
+            let asset = format!("{name}{time}.dump.age");
+            dumps.push(match check::foreign(&name) && check::foreign(&owner) {
+                true => Dumped { owner: Some(owner.clone()), asset: Some(asset.clone()), ..self.dumped(&container, b, &name, Some(&owner), &asset, &to) },
+                false => Dumped { database: name, bytes: 0, error: Some(UNSAFE.into()), asset_id: None, sha256: None, owner: None, asset: None },
+            });
+        }
+        Ok((dumps, vec![]))
+    }
+
+    /// One database dumped as `owner`, or as the role of its name, and uploaded as `asset`.
+    fn dumped(&self, container: &str, b: &Backup, database: &str, owner: Option<&str>, asset: &str, to: &Recipient) -> Dumped {
+        let done = self.dump(container, database, owner, to).and_then(|(mut file, bytes, sha256)| upload(b, asset, &mut file, bytes).map(|id| (bytes, id, sha256)));
+        match done {
+            Ok((bytes, id, sha256)) => Dumped { database: database.into(), bytes, error: None, asset_id: Some(id), sha256: Some(sha256), owner: None, asset: None },
+            Err(e) => Dumped { database: database.into(), bytes: 0, error: Some(e), asset_id: None, sha256: None, owner: None, asset: None },
+        }
     }
 
     /// pg_dump of one database, encrypted into a file that has no name on disk. `postgres` as the superuser; the database
-    /// of a project as its owner, never as the superuser, because its owner can put functions and settings there that run
-    /// in every session. The image trusts every role on its socket. Names passed `check::backup`, so neither is an option
-    /// or a connection string.
+    /// of a project, or one that Temuku did not make, as its owner, never as the superuser, because its owner can put
+    /// functions and settings there that run in every session. The image trusts every role on its socket. Names passed
+    /// `check::backup` or `check::foreign`, so neither is an option or a connection string.
     fn dump(&self, container: &str, database: &str, owner: Option<&str>, to: &Recipient) -> Result<(File, u64, String), String> {
         let file = spool(&self.cfg.state).map_err(|e| format!("No file for the backup can be made in {} ({e}).", self.cfg.state.display()))?;
         let user = owner.unwrap_or(database);
@@ -200,11 +210,12 @@ fn tables(container: &str, owner: &str, database: &str) -> Result<u64, String> {
     counted.map_err(|e| format!("The tables of {database} could not be counted: {e}"))
 }
 
-/// The databases of this Postgres besides the templates, as the superuser in `postgres`. None when psql fails: the dump of
-/// `postgres` then says why.
-fn databases(container: &str) -> Vec<String> {
-    const LIST: &str = "SET search_path = pg_catalog, pg_temp; SELECT datname FROM pg_catalog.pg_database WHERE NOT datistemplate ORDER BY datname";
-    query(container, "postgres", "postgres", LIST, 64 << 10).map(|text| text.lines().map(String::from).collect()).unwrap_or_default()
+/// The databases of this Postgres besides the templates, each with its owner role, as the superuser in `postgres`. JSON,
+/// because a name in Postgres may hold any character but NUL. None when psql fails: the dump of `postgres` then says why.
+fn databases(container: &str) -> Vec<(String, String)> {
+    const LIST: &str = "SET search_path = pg_catalog, pg_temp; SELECT json_agg(json_build_array(datname, pg_get_userbyid(datdba)) ORDER BY datname) \
+                        FROM pg_catalog.pg_database WHERE NOT datistemplate";
+    query(container, "postgres", "postgres", LIST, 256 << 10).ok().and_then(|text| serde_json::from_str(text.trim()).ok()).unwrap_or_default()
 }
 
 /// One statement by psql as `user` in `database`, never with SQL from a dump: what it printed, at most `most` bytes.
@@ -656,7 +667,7 @@ mod tests {
 
     fn backup(identity: &temuku_age::Identity, dumps: &[(&str, &str)]) -> Backup {
         let dumps = dumps.iter().map(|(database, asset)| Dump { database: database.to_string(), asset: asset.to_string(), owner: None }).collect();
-        Backup { recipient: identity.recipient().to_string(), repository: "acme/backups".into(), release: 42, token: "github_pat_11A_secret".into(), dumps }
+        Backup { recipient: identity.recipient().to_string(), repository: "acme/backups".into(), release: 42, token: "github_pat_11A_secret".into(), dumps, others: None }
     }
 
     /// No file of a backup is left in the state folder.
@@ -673,8 +684,8 @@ mod tests {
         let identity = temuku_age::Identity::generate().unwrap();
         let b = backup(&identity, &[("postgres", "postgres.dump.age"), ("my-shop", "my-shop.031500.dump.age"), ("broken", "broken.dump.age"), ("refused", "refused.dump.age")]);
         let (dumps, others) = fake.deployer.run_backup("shop", &b).unwrap();
-        // The fake Postgres also has `left-alone`, which nobody asked for.
-        assert_eq!(others, ["left-alone"]);
+        // The fake Postgres also has others, which nobody asked for: named only, as for an older hub.
+        assert_eq!(others, ["bad name", "left-alone", "legacy", "temuku_restore_test"]);
         let errors: Vec<_> = dumps.iter().map(|d| d.error.as_deref()).collect();
         assert_eq!(errors[..2], [None, None]);
         assert_eq!(errors[2], Some("pg_dump of broken ended with exit code 1. pg_dump: error: database \"broken\" does not exist"));
@@ -703,6 +714,41 @@ mod tests {
         let mut plain = vec![];
         temuku_age::decrypt(&identity, &body[..], &mut plain).unwrap();
         assert_eq!(plain, "PGDMP my-shop ".repeat(1000).as_bytes());
+    }
+
+    #[test]
+    fn dumps_the_databases_temuku_did_not_make_as_their_owners() {
+        let taken = github();
+        let fake = Fake::start(vec![container(1, "temuku-shop-live", "running", "Up")], |_| None);
+        serving(&fake);
+        let identity = temuku_age::Identity::generate().unwrap();
+        let mut b = backup(&identity, &[("postgres", "postgres.031501.dump.age")]);
+        b.others = Some(".031501".into());
+        let (dumps, others) = fake.deployer.run_backup("shop", &b).unwrap();
+        assert!(others.is_empty());
+        // Each besides the templates and the database of the weekly test, with its owner and its file.
+        let shown: Vec<_> = dumps.iter().map(|d| (d.database.as_str(), d.owner.as_deref(), d.asset.as_deref(), d.error.as_deref())).collect();
+        assert_eq!(shown, [
+            ("postgres", None, None, None),
+            ("bad name", None, None, Some(UNSAFE)),
+            ("broken", Some("keeper"), Some("broken.031501.dump.age"), Some("pg_dump of broken ended with exit code 1. pg_dump: error: database \"broken\" does not exist")),
+            ("left-alone", Some("keeper"), Some("left-alone.031501.dump.age"), None),
+            ("legacy", Some("postgres"), Some("legacy.031501.dump.age"), None),
+            ("my-shop", Some("my-shop"), Some("my-shop.031501.dump.age"), None),
+        ]);
+        nothing_left(&fake);
+        // pg_dump as the owner from `datdba`: the superuser only where it owns the database, nothing for an unsafe name.
+        let execs = fake.execs.lock().unwrap();
+        let users: Vec<String> = execs.iter().map(|(e, _)| e["Cmd"].as_array().unwrap().iter().filter_map(|a| a.as_str()).collect::<Vec<_>>()).filter(|c| c[0] == "pg_dump").map(|c| c[4..].join(" ")).collect();
+        assert_eq!(users, ["--username=postgres --dbname=postgres", "--username=keeper --dbname=broken", "--username=keeper --dbname=left-alone", "--username=postgres --dbname=legacy", "--username=my-shop --dbname=my-shop"]);
+        drop(execs);
+        // Uploaded like the others, and it opens with the key.
+        let taken = taken.lock().unwrap();
+        let (_, _, body) = taken.iter().find(|(p, ..)| p.ends_with("/releases/42/assets?name=left-alone.031501.dump.age")).unwrap();
+        assert_eq!((dumps[3].bytes, dumps[3].sha256.as_deref()), (body.len() as u64, Some(sha256(body).as_str())));
+        let mut plain = vec![];
+        temuku_age::decrypt(&identity, &body[..], &mut plain).unwrap();
+        assert_eq!(plain, "PGDMP left-alone ".repeat(1000).as_bytes());
     }
 
     #[test]

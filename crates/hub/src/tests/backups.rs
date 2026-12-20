@@ -196,24 +196,31 @@ async fn back_up(ws: &mut Option<Agent>, errors: &[Option<&str>]) -> Value {
 }
 
 /// As the deployer answers: an upload that worked with the id that GitHub gave it and its SHA-256, and the other
-/// databases that Postgres has.
+/// databases that Postgres has. Asked for `others`, it dumps those as the role `keeper`, with the errors that follow those
+/// of the databases asked for by name, and leaves out the database of the weekly test.
 async fn back_up_with(ws: &mut Option<Agent>, errors: &[Option<&str>], others: &[&str]) -> Value {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(500);
     let asked = super::deploy::hear_aside(ws).await;
     assert_eq!(asked["type"], "backup", "{asked}");
-    let dumps: Vec<Value> = asked["backup"]["dumps"]
-        .as_array()
-        .unwrap()
-        .iter()
+    let named = asked["backup"]["dumps"].as_array().unwrap().iter().map(|d| (d["database"].as_str().unwrap().to_owned(), None));
+    let time = asked["backup"]["others"].as_str();
+    let foreign = others.iter().filter(|_| time.is_some()).filter(|n| **n != "temuku_restore_test").map(|n| (n.to_string(), Some(format!("{n}{}.dump.age", time.unwrap_or_default()))));
+    let dumps: Vec<Value> = named
+        .chain(foreign)
         .zip(errors)
-        .map(|(d, e)| {
+        .map(|((database, asset), e)| {
             let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            match e {
-                None => json!({ "database": d["database"], "bytes": 1000, "asset_id": id, "sha256": format!("{id:064}") }),
-                Some(e) => json!({ "database": d["database"], "bytes": 1000, "error": e }),
+            let mut d = match e {
+                None => json!({ "database": database, "bytes": 1000, "asset_id": id, "sha256": format!("{id:064}") }),
+                Some(e) => json!({ "database": database, "bytes": 1000, "error": e }),
+            };
+            if let Some(asset) = asset {
+                (d["owner"], d["asset"]) = (json!("keeper"), json!(asset));
             }
+            d
         })
         .collect();
+    let others = if time.is_some() { &[][..] } else { others };
     super::deploy::say(ws.as_mut().unwrap(), json!({ "type": "backup", "ask": asked["ask"], "dumps": dumps, "others": others }));
     asked
 }
@@ -299,21 +306,21 @@ async fn backs_up_daily_alerts_and_deletes_only_its_own_old_days() {
     assert_eq!(today(&view(&hub, &db).await), 0, "nothing before 03:00 UTC");
 
     // Day one: every database that Temuku made, each with its name, to the release of the day. Postgres also has one
-    // that Temuku did not make, which the run names without failing, and the temporary one of a test, which it does not.
+    // that Temuku did not make, which the deployer dumps as its owner, and the temporary one of a test, which it does not.
     hub.clock(DAY_ONE + 30);
     crate::backup_runs::tick(&hub.app).await.unwrap();
-    let asked = back_up_with(&mut ws, &[None, None], &["later", "stray", "temuku_restore_test"]).await;
+    let asked = back_up_with(&mut ws, &[None, None, None], &["stray", "temuku_restore_test"]).await;
     let tag = format!("{prefix}2026-12-19");
     let release = gh.lock().unwrap().releases.iter().find(|r| r.1 == tag).unwrap().0;
     assert_eq!(asked["app"], "p-db");
     assert_eq!(asked["backup"], json!({ "recipient": hub.json("GET", "/api/settings/backups", Value::Null).await["public_key"], "repository": "acme/backups", "release": release, "token": TOKEN,
-        "dumps": [{ "database": "postgres", "asset": "postgres.dump.age" }, { "database": "shop", "asset": "shop.dump.age" }] }));
+        "dumps": [{ "database": "postgres", "asset": "postgres.dump.age" }, { "database": "shop", "asset": "shop.dump.age" }], "others": "" }));
     let run = ended(&hub, &db).await;
     assert_eq!((&run["outcome"], &run["tag"], &run["message"], &run["by"]), (&json!("ok"), &json!(tag), &json!(""), &Value::Null));
     assert_eq!(plain(&run["databases"]), json!([
         { "database": "postgres", "asset": "postgres.dump.age", "bytes": 1000 },
         { "database": "shop", "asset": "shop.dump.age", "bytes": 1000 },
-        { "database": "stray", "bytes": 0, "note": "Not backed up: Temuku did not make this database." },
+        { "database": "stray", "asset": "stray.dump.age", "bytes": 1000, "owner": "keeper", "foreign": true },
     ]));
     {
         // Fourteen days that worked stay: today and the newest thirteen. The two oldest went with their releases, nothing
@@ -412,6 +419,28 @@ async fn an_old_deployer_gets_no_backup_and_bad_changes_are_refused() {
     assert!(gh.lock().unwrap().calls.is_empty());
     crate::backup_runs::tick(&hub.app).await.unwrap();
     assert_eq!(view(&hub, &db).await["runs"].as_array().unwrap().len(), 1, "once a day, also when it fails");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deployer_before_1_0_3_only_names_what_temuku_did_not_make() {
+    let mut hub = hub().await;
+    let gh = Arc::new(std::sync::Mutex::new(Gh::default()));
+    Arc::get_mut(&mut hub.app).unwrap().github = fake_github(gh.clone());
+    let (db, _, mut ws) = with_postgres(&hub, "1.0.0").await;
+    hub.app.conn().execute("INSERT INTO tenants (app_id, project_id, name, done) VALUES (?, NULL, 'later', 0)", [&db]).unwrap();
+    hub.clock(DAY_ONE - 60);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    hub.clock(DAY_ONE + 30);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    // It would refuse the field, so it never gets it; the run names the database without failing, as before.
+    let asked = back_up_with(&mut ws, &[None], &["later", "stray", "temuku_restore_test"]).await;
+    assert_eq!(asked["backup"].get("others"), None, "{asked}");
+    let run = ended(&hub, &db).await;
+    assert_eq!((&run["outcome"], &run["message"]), (&json!("ok"), &json!("")));
+    assert_eq!(plain(&run["databases"]), json!([
+        { "database": "postgres", "asset": "postgres.dump.age", "bytes": 1000 },
+        { "database": "stray", "bytes": 0, "note": "Not backed up: Temuku did not make this database." },
+    ]));
 }
 
 // ---- restores and the weekly test
@@ -674,6 +703,60 @@ async fn failing_days_never_push_out_the_good_ones() {
     let g = gh.lock().unwrap();
     let dates: Vec<&str> = g.tags.iter().filter_map(|t| t.strip_prefix(&prefix)).collect();
     assert_eq!((dates.len(), dates.contains(&"2026-11-01"), dates.contains(&"2026-11-02"), dates.contains(&"2026-11-27")), (27, false, true, true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_database_temuku_did_not_make_is_backed_up_alerts_and_restores_by_hand() {
+    let mut hub = hub().await;
+    let gh = Arc::new(std::sync::Mutex::new(Gh::default()));
+    Arc::get_mut(&mut hub.app).unwrap().github = fake_github(gh.clone());
+    let Shop { db, mut ws, .. } = shop(&hub).await;
+    let path = format!("/api/deploy/apps/{db}/backups");
+
+    // Saturday: it goes into the release of the day as its owner, with its size and no note.
+    hub.clock(DAY_ONE + 30);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    assert_eq!(back_up_with(&mut ws, &[None; 3], &["legacy"]).await["backup"]["others"], "");
+    let run = ended(&hub, &db).await;
+    assert_eq!(run["outcome"], "ok");
+    assert_eq!(plain(&run["databases"])[2], json!({ "database": "legacy", "asset": "legacy.dump.age", "bytes": 1000, "owner": "keeper", "foreign": true }));
+    // Temuku keeps no role of it, so the page cannot restore it and says how to by hand.
+    let refused = read(hub.call("POST", &format!("{path}/restore"), json!({ "run": run["id"], "database": "legacy" })).await).await;
+    let message = refused["error"]["message"].as_str().unwrap_or_default();
+    assert_eq!(refused["error"]["code"], "restore_by_hand", "{refused}");
+    assert!(message.contains("download legacy.dump.age from the release backup/") && message.contains("age -d -i key.txt -o legacy.dump legacy.dump.age") && message.contains("owned by keeper"), "{message}");
+
+    // Back up now the same day: every other database gets the time, an unfinished upload of one goes first. One that
+    // fails, as when row-level security keeps rows from its owner, fails the run and opens the alert like any other.
+    {
+        let mut g = gh.lock().unwrap();
+        let today = g.releases.iter_mut().find(|r| r.1.ends_with("2026-12-19")).unwrap();
+        today.2 = vec![(900, "postgres.dump.age".into(), "uploaded"), (901, "legacy.040203.dump.age".into(), "starter")];
+    }
+    hub.clock(DAY_ONE + 3723);
+    let why = "pg_dump of legacy ended with exit code 1. pg_dump: error: query would be affected by row-level security policy for table \"t\"";
+    let errors = [None, None, Some(why)];
+    let (res, asked) = tokio::join!(hub.call("POST", &path, Value::Null), back_up_with(&mut ws, &errors, &["legacy"]));
+    assert_eq!((res.status().as_u16(), &asked["backup"]["others"]), (202, &json!(".040203")));
+    assert!(gh.lock().unwrap().calls.iter().any(|(c, _)| c == "DELETE /repos/acme/backups/releases/assets/901"));
+    let run = ended(&hub, &db).await;
+    assert_eq!((&run["outcome"], &run["message"]), (&json!("failed"), &json!(format!("legacy: {why}"))));
+    assert_eq!(run["databases"][2], json!({ "database": "legacy", "asset": "legacy.040203.dump.age", "bytes": 1000, "error": why, "owner": "keeper", "foreign": true }));
+    assert_eq!(open_backup_alerts(&hub), [format!("web-1; rm -rf /: infra/db: the backup failed. legacy: {why}")]);
+
+    // Sunday: it is backed up again, and the weekly test leaves it out with a note, without failing.
+    hub.clock(DAY_ONE + 86_400 + 30);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    back_up_with(&mut ws, &[None; 3], &["legacy"]).await;
+    assert_eq!(ended(&hub, &db).await["outcome"], "ok");
+    assert!(open_backup_alerts(&hub).is_empty());
+    hub.clock(DAY_ONE + 86_400 + 90);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    restored(&mut ws, Ok(3)).await;
+    restored(&mut ws, Ok(2)).await;
+    let test = ended(&hub, &db).await;
+    assert_eq!((&test["kind"], &test["outcome"]), (&json!("test"), &json!("ok")));
+    assert_eq!(test["databases"][2], json!({ "database": "legacy", "asset": "legacy.dump.age", "bytes": 0, "note": "Not tested: Temuku did not make this database and keeps no role of keeper, so it is restored by hand only." }));
 }
 
 /// Sets `key` of `database` in the newest backup run, or removes it with Null.
