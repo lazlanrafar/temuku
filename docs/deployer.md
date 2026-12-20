@@ -177,6 +177,8 @@ type DeployOverview = { deployer: { connected: boolean; version: string | null; 
 type DeployApp = { id: string; server_id: string; name: string; image: string; domains: string[]
   status: 'new' | 'running' | 'failing' | 'stopped' | 'unknown'
   exit_code: number | null // how its container ended, while it is stopped
+  runtime: string | null   // bun, deno, node, python, go, rust, java, php, ruby or dotnet: read from the config of the serving image
+                           // (its command first, then variables such as NODE_VERSION), for the logo; null for a lone binary or an older deployer
   current: Deploy | null   // the good deploy that serves now
   latest: Deploy | null    // may be waiting, running or failed
   config: AppConfig | null }

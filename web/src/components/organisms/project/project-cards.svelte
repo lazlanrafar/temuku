@@ -24,7 +24,7 @@
 
 {#snippet services(p: ProjectSummary)}
   {#each p.services.slice(0, FEW) as s (s.id)}
-    <li class="bg-tile text-muted-ink grid place-items-center border {view === 'list' ? 'size-7' : 'size-9'}" title={s.name}><ServiceLogo image={s.image} kind={s.icon} icon={EXTERNALS[s.icon as ExternalIcon]?.icon ?? 'coolify'} /><span class="sr-only">{s.name}</span></li>
+    <li class="bg-tile text-muted-ink grid place-items-center border {view === 'list' ? 'size-7' : 'size-9'}" title={s.name}><ServiceLogo image={s.image} runtime={s.runtime} kind={s.icon} icon={EXTERNALS[s.icon as ExternalIcon]?.icon ?? 'coolify'} /><span class="sr-only">{s.name}</span></li>
   {:else}
     <li class="text-muted-ink text-xs">No services yet</li>
   {/each}

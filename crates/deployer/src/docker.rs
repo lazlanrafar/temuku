@@ -185,6 +185,16 @@ pub struct Image {
 #[serde(rename_all = "PascalCase", default)]
 pub struct ImageConfig {
     pub volumes: Option<BTreeMap<String, serde::de::IgnoredAny>>,
+    pub env: Option<Vec<String>>,
+    pub entrypoint: Option<Vec<String>>,
+    pub cmd: Option<Vec<String>>,
+}
+
+/// What a stored image runs, for its logo on the page. None when Docker cannot say or the image does not tell.
+pub fn runtime(image: &str, digest: &str) -> Option<String> {
+    let config = self::image(image, digest).ok()?.config?;
+    let command: Vec<String> = config.entrypoint.unwrap_or_default().into_iter().chain(config.cmd.unwrap_or_default()).collect();
+    temuku_proto::deploy::runtime(&config.env.unwrap_or_default(), &command).map(str::to_string)
 }
 
 pub fn image(image: &str, digest: &str) -> Result<Image> {

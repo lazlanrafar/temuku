@@ -106,6 +106,7 @@ export type DeployApp = {
   id: string; server_id: string; name: string; image: string; domains: string[]
   status: 'new' | 'running' | 'failing' | 'stopped' | 'unknown'
   exit_code: number | null // how its container ended, while it is stopped
+  runtime?: string | null // what the serving image runs (bun, node, python...), as the deployer read it; older deployers do not say
   current: Deploy | null // the good deploy that serves now
   latest: Deploy | null // may be waiting, running or failed
   config: AppConfig | null // null for a viewer and in events
@@ -165,7 +166,7 @@ export type Ref = { key: string; service: string; service_id: string | null; tar
 export type Change = { what: string; how: 'added' | 'changed' | 'removed'; before: string | null; after: string | null }
 export type ProjectSummary = {
   id: string; server_id: string; name: string; is_shared: boolean
-  services: { id: string; name: string; icon: string; image?: string | null; status: string }[]
+  services: { id: string; name: string; icon: string; image?: string | null; runtime?: string | null; status: string }[]
   pending: number; last_deploy: number | null
 }
 export type Project = {

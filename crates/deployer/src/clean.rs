@@ -180,7 +180,7 @@ mod tests {
         }
         let folder = Folder::lock(&fake.deployer.cfg.state, "shop").unwrap();
         let images = (1..=8).rev().map(|n| ("ghcr.io/acme/shop".to_string(), digest(n))).collect();
-        let last = JobResult { job: 9, ok: false, message: String::new(), digest: None, warnings: vec![] };
+        let last = JobResult { runtime: None, job: 9, ok: false, message: String::new(), digest: None, warnings: vec![] };
         folder.save(&State { current: Some(version(8, 8)), images, last: Some(last), ..State::default() }).unwrap();
         (fake, asked)
     }

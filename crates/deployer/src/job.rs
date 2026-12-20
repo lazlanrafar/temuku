@@ -195,8 +195,9 @@ impl Deployer {
             Ok(warnings) if state.next.is_some() => self.commit(folder, state, app, warnings, ""),
             Ok(warnings) => {
                 let digest = state.current.as_ref().map(|c| c.digest.clone());
+                let runtime = state.current.as_ref().and_then(|c| docker::runtime(&c.image, &c.digest));
                 let message = format!("{app} {} already runs like this. Nothing was replaced.", spec.tag);
-                self.finish(folder, state, JobResult { job, ok: true, message, digest, warnings });
+                self.finish(folder, state, JobResult { runtime, job, ok: true, message, digest, warnings });
             }
             Err(why) => {
                 let (serves, warnings) = self.undo(folder, state, app);
@@ -363,8 +364,9 @@ impl Deployer {
             state.reached.retain(|d| version.domains.contains(d));
             let message = format!("{app} {} serves now.{note}", version.tag);
             let digest = Some(version.digest.clone());
+            let runtime = docker::runtime(&version.image, &version.digest);
             state.old = state.current.replace(version).map(|old| (old, if stopped_current { 0 } else { drain_secs }));
-            self.finish(folder, state, JobResult { job, ok: true, message, digest, warnings });
+            self.finish(folder, state, JobResult { runtime, job, ok: true, message, digest, warnings });
         }
     }
 
@@ -721,7 +723,7 @@ impl Deployer {
             _ => docker::restart(&c.id, current.stop_secs).map(|()| "restarted"),
         };
         let done = done.map_err(text)?;
-        Ok(JobResult { job, ok: true, message: format!("{app} {done}."), digest: None, warnings: vec![] })
+        Ok(JobResult { runtime: None, job, ok: true, message: format!("{app} {done}."), digest: None, warnings: vec![] })
     }
 
     /// Without its domains first, so that nobody is sent to a container that stops. Volumes stay.
@@ -755,7 +757,7 @@ impl Deployer {
             true => docker::remove_volumes(app).map(|n| format!("{app} was removed with its data ({n} volumes).")).map_err(|e| format!("{app} was removed, but its data was not deleted. {e}. Delete it again."))?,
             false => format!("{app} was removed. Its volumes are still on the server."),
         };
-        Ok(JobResult { job, ok: true, message, digest: None, warnings: vec![] })
+        Ok(JobResult { runtime: None, job, ok: true, message, digest: None, warnings: vec![] })
     }
 
     pub fn hello(&self) -> FromDeployer {
@@ -820,7 +822,7 @@ pub fn useless(state: &State, app: &str, c: &docker::Listed) -> bool {
 }
 
 fn failed(job: i64, message: &str) -> JobResult {
-    JobResult { job, ok: false, message: message.into(), digest: None, warnings: vec![] }
+    JobResult { runtime: None, job, ok: false, message: message.into(), digest: None, warnings: vec![] }
 }
 
 fn same_name(e: docker::Error) -> docker::Result<()> {

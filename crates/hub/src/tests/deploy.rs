@@ -158,9 +158,14 @@ async fn a_deploy_runs_from_the_button_to_the_result() {
     say(&mut ws, json!({ "type": "step", "job": run["job"], "step": "checking" }));
     let seen = until(&hub, &id, "/latest/step", "checking").await;
     assert_eq!((&seen["latest"]["status"], &seen["current"]), (&json!("running"), &Value::Null));
-    say(&mut ws, done(&job, true));
+    let mut first = done(&job, true);
+    first["runtime"] = json!("bun");
+    say(&mut ws, first);
     let seen = until(&hub, &id, "/latest/status", "succeeded").await;
     assert_eq!((&seen["status"], &seen["current"]["id"], &seen["current"]["digest"]), (&json!("running"), &json!(job), &json!(DIGEST)));
+    // What the image runs is kept for its logo.
+    assert_eq!(seen["runtime"], "bun");
+    assert_eq!(count(&hub, "SELECT count(*) FROM deploy_apps WHERE runtime = 'bun'"), 1);
     assert_eq!(seen["latest"]["step"], Value::Null);
     let overview = hub.json("GET", &format!("/api/servers/{server}/deploy"), Value::Null).await;
     assert_eq!((&overview["deployer"]["connected"], &overview["deployer"]["images"]), (&json!(true), &json!(["ghcr.io/acme/*"])));

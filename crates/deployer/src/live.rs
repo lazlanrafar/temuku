@@ -146,7 +146,7 @@ fn take(d: &Arc<Deployer>, streams: &mut Streams, text: &str) {
             let job = serde_json::from_str::<serde_json::Value>(text).ok().and_then(|v| v["job"].as_i64());
             if let Some(job) = job {
                 let message = "The deployer on the server does not understand this job. Update it with its install command.".into();
-                d.hub.send(&FromDeployer::Done(JobResult { job, ok: false, message, digest: None, warnings: vec![] }));
+                d.hub.send(&FromDeployer::Done(JobResult { runtime: None, job, ok: false, message, digest: None, warnings: vec![] }));
             }
         }
     }

@@ -504,6 +504,9 @@ ALTER TABLE settings ADD COLUMN backup_app_slug TEXT NOT NULL DEFAULT '';
 ALTER TABLE settings ADD COLUMN backup_app_org TEXT NOT NULL DEFAULT '';
 ALTER TABLE settings ADD COLUMN backup_app_key BLOB;
 ALTER TABLE settings ADD COLUMN backup_installation INTEGER;
+","
+-- What the serving image of an app runs (bun, node, python...), as its deployer read the image, for the logo on the page.
+ALTER TABLE deploy_apps ADD COLUMN runtime TEXT;
 "];
 
 /// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,

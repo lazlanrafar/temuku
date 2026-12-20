@@ -180,6 +180,8 @@ pub struct Row {
     /// `postgres` or `redis` for a database that Temuku runs.
     pub managed: Option<String>,
     address: Option<String>,
+    /// What the serving image runs, as its deployer read it: one of `RUNTIMES`.
+    pub runtime: Option<String>,
 }
 
 impl Row {
@@ -194,7 +196,7 @@ impl Row {
 }
 
 const APPS: &str = "SELECT a.id, s.project_id, a.server_id, p.name, s.name, a.slug, a.image, a.tag, a.config, s.env_keys, s.refs, a.file_paths, a.changes,
-    a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision, a.exit_code, a.managed, a.address
+    a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision, a.exit_code, a.managed, a.address, a.runtime
     FROM deploy_apps a JOIN services s ON s.id = a.id JOIN projects p ON p.id = s.project_id";
 
 pub fn parsed<T: DeserializeOwned>(r: &rusqlite::Row, column: usize) -> rusqlite::Result<T> {
@@ -228,6 +230,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         exit_code: r.get(21)?,
         managed: r.get(22)?,
         address: r.get(23)?,
+        runtime: r.get(24)?,
     })
 }
 
@@ -292,6 +295,7 @@ pub struct DeployApp {
     /// How its container ended, while it is stopped.
     exit_code: Option<i64>,
     managed: Option<String>,
+    runtime: Option<String>,
     current: Option<Deploy>,
     latest: Option<Deploy>,
     config: Option<AppConfig>,
@@ -337,6 +341,7 @@ pub fn view(conn: &Connection, app: Row, admin: bool, names: &Names) -> Result<D
         status: app.status,
         exit_code: app.exit_code,
         managed: app.managed,
+        runtime: app.runtime,
         current,
         latest,
         config: admin.then(|| AppConfig {
@@ -911,7 +916,7 @@ pub fn next_jobs(app: &App, server: i64, again: bool) -> Result<Vec<String>, Api
     }
     drop(conn);
     for (id, message) in broken {
-        end(app, server, id, "running", &JobResult { job: id, ok: false, message, digest: None, warnings: Vec::new() }, false)?;
+        end(app, server, id, "running", &JobResult { runtime: None, job: id, ok: false, message, digest: None, warnings: Vec::new() }, false)?;
     }
     Ok(messages)
 }
@@ -939,6 +944,7 @@ pub fn done(app: &App, server: i64, mut result: JobResult) -> Result<(), ApiErro
     result.message = plain(&result.message);
     result.warnings = result.warnings.iter().map(|w| plain(w)).collect();
     result.digest = result.digest.filter(|d| check::digest(d));
+    result.runtime = result.runtime.filter(|r| temuku_proto::deploy::RUNTIMES.contains(&r.as_str()));
     if end(app, server, result.job, "running", &result, false)? || !result.ok {
         return Ok(());
     }
@@ -998,6 +1004,10 @@ fn end(app: &App, server: i64, id: i64, from: &str, result: &JobResult, late: bo
             _ => (None, "running"),
         };
         tx.execute("UPDATE deploy_apps SET status = ?, exit_code = NULL, current_id = coalesce(?, current_id) WHERE id = ?", params![now, current, app_id])?;
+        // An older deployer does not say what the image runs: the last answer stays.
+        if current.is_some() && result.runtime.is_some() {
+            tx.execute("UPDATE deploy_apps SET runtime = ? WHERE id = ?", params![result.runtime, app_id])?;
+        }
     }
     let mut restored = false;
     if result.ok && kind == "rollback" {
@@ -1147,7 +1157,7 @@ pub fn tick(app: &App, now: i64) -> Result<(), ApiError> {
             "queued" => "The deployer of this server was not connected for 15 minutes. Nothing changed on the server.",
             _ => "The deployer sent no result within 30 minutes. Look at the server: the app page shows what serves once the deployer is connected.",
         };
-        end(app, server, id, &status, &JobResult { job: id, ok: false, message: message.into(), digest: None, warnings: Vec::new() }, status == "running")?;
+        end(app, server, id, &status, &JobResult { runtime: None, job: id, ok: false, message: message.into(), digest: None, warnings: Vec::new() }, status == "running")?;
         deployer::wake(app, server);
     }
     Ok(())

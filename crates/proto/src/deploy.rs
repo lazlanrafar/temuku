@@ -408,6 +408,33 @@ pub struct JobResult {
     pub digest: Option<String>,
     /// Worth knowing although the job worked, like a cleanup that failed.
     pub warnings: Vec<String>,
+    /// What the image that serves now runs, one of `RUNTIMES`, so the page shows its logo. Older deployers do not say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
+}
+
+/// What an image can be told to run by its config.
+pub const RUNTIMES: &[&str] = &["bun", "deno", "node", "python", "go", "rust", "java", "php", "ruby", "dotnet"];
+
+/// Guesses the runtime of an image from its environment (`NODE_VERSION=22`) and its command, as official images set them.
+/// None for a lone binary, which says nothing about its language.
+pub fn runtime(env: &[String], command: &[String]) -> Option<&'static str> {
+    const ENV: &[(&str, &str)] = &[
+        ("BUN_INSTALL_BIN", "bun"), ("DENO_VERSION", "deno"), ("DENO_DIR", "deno"), ("NODE_VERSION", "node"), ("PYTHON_VERSION", "python"),
+        ("GOLANG_VERSION", "go"), ("RUST_VERSION", "rust"), ("JAVA_VERSION", "java"), ("JAVA_HOME", "java"), ("PHP_VERSION", "php"),
+        ("RUBY_VERSION", "ruby"), ("DOTNET_VERSION", "dotnet"), ("ASPNET_VERSION", "dotnet"),
+    ];
+    const COMMAND: &[(&str, &str)] = &[
+        ("bun", "bun"), ("deno", "deno"), ("node", "node"), ("npm", "node"), ("pnpm", "node"), ("yarn", "node"), ("python", "python"),
+        ("python3", "python"), ("uvicorn", "python"), ("gunicorn", "python"), ("java", "java"), ("php", "php"), ("php-fpm", "php"),
+        ("ruby", "ruby"), ("rails", "ruby"), ("bundle", "ruby"), ("dotnet", "dotnet"),
+    ];
+    // The command first: a Node app on an image that also has Python is a Node app.
+    let first = command.iter().find(|c| !matches!(c.as_str(), "sh" | "-c" | "/bin/sh" | "exec" | "tini" | "--" | "dumb-init"));
+    let word = first.and_then(|c| c.split_whitespace().next()).map(|c| c.rsplit('/').next().unwrap_or(c));
+    word.and_then(|w| COMMAND.iter().find(|(k, _)| *k == w))
+        .or_else(|| ENV.iter().find(|(k, _)| env.iter().any(|e| e.split('=').next() == Some(*k))))
+        .map(|(_, r)| *r)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -704,6 +731,13 @@ mod tests {
         }
         assert!(registry("ghcr.io") && registry("localhost:5000") && !registry("ghcr.io/acme") && !registry("nginx") && !registry(""));
         assert!(digest(&format!("sha256:{}", "0a".repeat(32))));
+        let v = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(runtime(&v(&["PATH=/x", "BUN_INSTALL_BIN=/usr/local/bin"]), &v(&["bun", "server.ts"])), Some("bun"));
+        assert_eq!(runtime(&v(&["PYTHON_VERSION=3.13", "NODE_VERSION=22"]), &v(&["sh", "-c", "node dist/main.js"])), Some("node"));
+        assert_eq!(runtime(&v(&["RUST_VERSION=1.90"]), &v(&["/app/server"])), Some("rust"));
+        assert_eq!(runtime(&v(&["PATH=/x"]), &v(&["/usr/local/bin/python3", "-m", "app"])), Some("python"));
+        assert_eq!(runtime(&v(&["PATH=/x"]), &v(&["/app/server"])), None);
+        assert!(RUNTIMES.contains(&"dotnet"));
         assert!(!digest("sha256:0a") && !digest(&format!("sha256:{}", "0A".repeat(32))));
     }
 

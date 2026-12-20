@@ -2,10 +2,11 @@
   import { LOGOS, logoOf } from '../../logos'
   import Icon, { type IconName } from '../atoms/icon.svelte'
 
-  /** The logo of what a service runs: from its image, or from the kind of a database it only links to. Else the icon. */
-  let { image = null, kind = null, icon }: { image?: string | null; kind?: string | null; icon: IconName } = $props()
+  /** The logo of what a service runs: from its image name, else what the deployer read in the image, else Docker. A database it only links to shows its kind. */
+  let { image = null, runtime = null, kind = null, icon }: { image?: string | null; runtime?: string | null; kind?: string | null; icon: IconName } = $props()
   const KINDS: Record<string, string> = { postgres: 'postgresql', redis: 'redis', mysql: 'mysql', mongodb: 'mongodb' }
-  const logo = $derived(logoOf(image) ?? (kind && KINDS[kind] ? LOGOS[KINDS[kind]] : null))
+  const named = $derived(logoOf(image))
+  const logo = $derived((named === LOGOS.docker && runtime && LOGOS[runtime]) || named || (kind && KINDS[kind] ? LOGOS[KINDS[kind]] : null))
 </script>
 
 {#if logo}
