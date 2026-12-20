@@ -360,6 +360,15 @@ pub struct Unused {
     pub containers: u32,
     /// Of those images as Docker lists them. Layers that other images share stay.
     pub bytes: u64,
+    /// Images of anybody without a name (`<none>`) that no container uses and no app of ours recorded, as `docker image
+    /// prune` finds them. Only a cleanup asked from the page removes them. Older deployers send 0.
+    #[serde(default)]
+    pub untagged: u32,
+    #[serde(default)]
+    pub untagged_bytes: u64,
+    /// Build cache not used for 7 days, as `docker builder prune --filter until=168h` removes it, also from the page only.
+    #[serde(default)]
+    pub build_cache_bytes: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

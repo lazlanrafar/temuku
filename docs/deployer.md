@@ -96,6 +96,9 @@ What the deployer made and no longer needs: images in its own record past the on
 - Removed per app under its lock, after a job of the app that runs, exactly as step 6 and the sweep after a job do: images by `repo@digest`, so Docker refuses one that a container uses, also a stopped one of somebody else; an image that any app keeps or deploys is left; containers only when label and name fit. An app in the middle of a deploy is skipped.
 - The count leaves out images that any container uses and digests that any app keeps; the size is that of the images as Docker lists them, so layers shared with other images stay ("up to"). Two lists of Docker, asked only when the page asks.
 - Started from the page, which waits up to 60 s for the answer and then says that it goes on, or weekly with `TEMUKU_CLEANUP=weekly` by the thread of the scheduled jobs. One cleanup at a time.
+- A cleanup from the page, after the page listed what goes and the admin confirmed, also takes what others left, never weekly:
+  - images without a name (no tag, or only `<none>:<none>`) that no container uses and whose digest no app of ours ever recorded, one by one by id and without force, as `docker image prune` finds them; a named image of another tool, for example a rollback image of Coolify, is never part of it;
+  - build cache that is not in use and unused for 7 days, as `docker builder prune --filter until=168h`. The count comes from `GET /system/df?type=build-cache`; a Docker without it counts 0.
 
 The same answer carries what the page shows of the server, read only: the allowed images (from `hello`), `TEMUKU_ENTRYPOINTS`, `TEMUKU_CERT_RESOLVER`, `TEMUKU_WILDCARD_RESOLVER`, the weekly cleanup, and for each registry that the apps of the server use whether `/root/.docker/config.json` has a login for it: `present`, `missing`, `helper` (kept by a credential helper, which is not supported) or `invalid`. Never a user name or a secret: the message type has no field for them. The page warns on an app whose image the list refuses or whose registry has no login ("fine for public images"), and shows the commands to run over SSH: `sudo docker login REGISTRY`, a line that sets `TEMUKU_IMAGES` or `TEMUKU_CLEANUP` in `/etc/temuku/deployer.env` and restarts the deployer. Values with other characters than letters, digits and `.:/_*,-` get no command. Nothing here lets the hub change the list of images or read a login.
 
@@ -198,7 +201,7 @@ type Deploy = { id: string; kind: 'deploy' | 'rollback' | 'restart' | 'stop' | '
 type Activity = { id: string; at: number; by: string; app: string | null; what: string }
 type CiDeploy = { id: string; status: Deploy['status']; finished: boolean; message: string }
 type DeployerDocker = { logins: { registry: string; login: 'present' | 'missing' | 'helper' | 'invalid' }[]
-  unused: { images: number; containers: number; bytes: number } | null // null: Docker or the state of an app could not be read
+  unused: { images: number; containers: number; bytes: number; untagged: number; untagged_bytes: number; build_cache_bytes: number } | null // null: Docker or the state of an app could not be read
   entrypoints: string[]; cert_resolver: string; wildcard_resolver: string; weekly_cleanup: boolean }
 type CronRuns = { name: string; next: number[]   // the next 3 runs, unix seconds
   runs: { started: number; secs: number; outcome: 'running' | 'ok' | 'failed' | 'time_limit' | 'skipped'; exit_code: number | null; log: string }[] } // newest first

@@ -1282,7 +1282,8 @@ async fn docker_answers_hold_no_login_and_wait_for_a_new_deployer() {
     assert!(!shown.to_string().contains(SECRET), "{shown}");
     assert_eq!(shown["logins"], json!([{ "registry": "ghcr.io", "login": "present" }]), "only what was asked");
     assert_eq!((&shown["entrypoints"], &shown["cert_resolver"], &shown["wildcard_resolver"]), (&json!(["web"]), &json!("letsencrypt"), &json!("")));
-    assert_eq!(shown["unused"], json!({ "images": 2, "containers": 1, "bytes": 4000 }));
+    // A deployer that does not count what others left says 0 for it.
+    assert_eq!(shown["unused"], json!({ "images": 2, "containers": 1, "bytes": 4000, "untagged": 0, "untagged_bytes": 0, "build_cache_bytes": 0 }));
 
     let (res, asked) = tokio::join!(hub.call("POST", &clean, Value::Null), async {
         let asked = hear_aside(&mut ws).await;

@@ -31,12 +31,29 @@
     )
   })
 
+  // Seen first, then removed: what goes is listed with its size, and a second button removes it.
+  let asking = $state(false)
+  const rows = $derived(
+    unused
+      ? ([
+          [unused.images, 'image of older versions', 'images of older versions', unused.bytes],
+          [unused.containers, 'container of a failed version', 'containers of failed versions', 0],
+          [unused.untagged, 'image without a name, of any tool, that no container uses', 'images without a name, of any tool, that no container uses', unused.untagged_bytes],
+          [unused.build_cache_bytes ? 1 : 0, 'Build cache unused for 7 days', 'Build cache unused for 7 days', unused.build_cache_bytes],
+        ] as const).filter(([n]) => n > 0)
+      : [],
+  )
+  const total = $derived(rows.reduce((sum, r) => sum + r[3], 0))
+
   async function clean() {
-    const before = unused?.bytes ?? 0
+    const before = total
+    asking = false
     try {
       docker = await api<DeployerDocker>('POST', `${path}/deploy/cleanup`)
-      const left = docker.unused?.images || docker.unused?.containers
-      note = left ? 'Done. What is left is in use or Docker refused it; the deployer tries again after the next job.' : `Done. Up to ${bytes(Math.max(0, before - (docker.unused?.bytes ?? 0)))} freed.`
+      const u = docker.unused
+      const after = u ? u.bytes + u.untagged_bytes + u.build_cache_bytes : 0
+      const left = u && (u.images || u.containers || u.untagged)
+      note = `Done. Up to ${bytes(Math.max(0, before - after))} freed.${left ? ' What is left is in use or Docker refused it; the deployer tries again after the next job.' : ''}`
     } catch (e) {
       note = message(e)
     }
@@ -100,20 +117,39 @@
 </Card>
 
 {#if docker}
-  <Card icon="container" title="Docker cleanup" note="Only images and containers that the deployer made. Never a volume, never the images of the current version and the 4 before it of any app, never something of another tool.">
+  <Card
+    icon="container"
+    title="Docker cleanup"
+    note="What the deployer made and no longer needs, images without a name that no container uses, and build cache unused for 7 days. Never a volume, never the images of the current version and the 4 before it of any app, never a named image or a container of another tool."
+  >
     <div class="grid gap-3">
       {#if !unused}
         <p class="text-muted-ink">Docker or the state of an app could not be read. Nothing is removed while that is so.</p>
-      {:else if unused.images || unused.containers}
-        <p>{unused.images} {unused.images === 1 ? 'image' : 'images'} (up to {bytes(unused.bytes)}) and {unused.containers} {unused.containers === 1 ? 'container' : 'containers'} of failed versions are no longer needed.</p>
+      {:else if rows.length}
+        <ul class="divide-y rounded-lg border" aria-label="What a cleanup removes">
+          {#each rows as [n, one, many, size] (one)}
+            <li class="flex items-center gap-3 px-3 py-2">
+              <span class="min-w-0 flex-1">{one.startsWith('Build') ? one : `${n} ${n === 1 ? one : many}`}</span>
+              {#if size}<span class="text-muted-ink text-xs tabular-nums">up to {bytes(size)}</span>{/if}
+            </li>
+          {/each}
+        </ul>
       {:else}
         <p>Nothing to remove.</p>
       {/if}
+      {#if asking}
+        <p class="caution">Removes what is listed above, for good. An image can be pulled again; the next build makes its cache again, more slowly.</p>
+      {/if}
       <div class="flex flex-wrap items-center gap-3">
-        <Button disabled={!unused || !(unused.images || unused.containers)} onclick={clean}>Clean up now</Button>
+        {#if asking}
+          <Button variant="danger" onclick={clean}>Remove{total ? ` up to ${bytes(total)}` : ''}</Button>
+          <Button variant="ghost" onclick={() => (asking = false)}>Cancel</Button>
+        {:else}
+          <Button disabled={!rows.length} onclick={() => ((asking = true), (note = ''))}>Clean up</Button>
+        {/if}
         {#if note}<p role="status" class="text-muted-ink text-xs">{note}</p>{/if}
       </div>
-      <p class="border-t pt-3 text-xs">Weekly cleanup, Sundays at 03:00 UTC: <strong>{docker.weekly_cleanup ? 'on' : 'off'}</strong>. To turn it {docker.weekly_cleanup ? 'off' : 'on'}, run on the server:</p>
+      <p class="border-t pt-3 text-xs">Weekly cleanup, Sundays at 03:00 UTC, only what the deployer made: <strong>{docker.weekly_cleanup ? 'on' : 'off'}</strong>. To turn it {docker.weekly_cleanup ? 'off' : 'on'}, run on the server:</p>
       {#if weekly}<CopyLine text={weekly} label="command for the weekly cleanup" />{/if}
     </div>
   </Card>

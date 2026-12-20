@@ -206,6 +206,8 @@ pub fn image(image: &str, digest: &str) -> Result<Image> {
 pub struct Stored {
     pub id: String,
     #[serde(default)]
+    pub repo_tags: Option<Vec<String>>,
+    #[serde(default)]
     pub repo_digests: Option<Vec<String>>,
     #[serde(default)]
     pub size: u64,
@@ -218,6 +220,71 @@ pub fn images() -> Result<Vec<Stored>> {
 
 pub fn remove_image(image: &str, digest: &str) -> Result<()> {
     send("DELETE", &format!("/images/{image}@{digest}"), None, Duration::from_secs(120)).map(drop)
+}
+
+impl Stored {
+    /// Shown as `<none>`: no name points at it any more.
+    pub fn untagged(&self) -> bool {
+        self.repo_tags.iter().flatten().all(|t| t == "<none>:<none>")
+    }
+}
+
+/// Without force, so Docker refuses an image that a container uses, also a stopped one.
+pub fn remove_image_id(id: &str) -> Result<()> {
+    send("DELETE", &format!("/images/{id}"), None, Duration::from_secs(120)).map(drop)
+}
+
+/// Build cache kept for this long without use stays.
+pub const CACHE_DAYS: i64 = 7;
+
+/// The bytes of build cache that `prune_cache` would remove: not in use, and last used (or made) before the cutoff.
+pub fn old_cache(now: i64) -> Result<u64> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Record {
+        #[serde(default)]
+        size: u64,
+        #[serde(default)]
+        in_use: bool,
+        last_used_at: Option<String>,
+        created_at: Option<String>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Usage {
+        build_cache: Option<Vec<Record>>,
+    }
+    let usage: Usage = get("/system/df?type=build-cache")?;
+    let cutoff = now - CACHE_DAYS * 86_400;
+    let old = |r: &Record| r.last_used_at.as_deref().or(r.created_at.as_deref()).and_then(unix).is_some_and(|t| t < cutoff);
+    Ok(usage.build_cache.unwrap_or_default().iter().filter(|r| !r.in_use && old(r)).map(|r| r.size).sum())
+}
+
+/// `docker builder prune --filter until=168h`: build cache that is not in use and older than CACHE_DAYS. Returns the bytes freed.
+pub fn prune_cache() -> Result<u64> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Pruned {
+        #[serde(default)]
+        space_reclaimed: u64,
+    }
+    let filters = format!("%7B%22until%22%3A%5B%22{}h%22%5D%7D", CACHE_DAYS * 24);
+    let pruned: Pruned = json(open("POST", &format!("/build/prune?filters={filters}"), "", None, Duration::from_secs(600))?)?;
+    Ok(pruned.space_reclaimed)
+}
+
+/// Seconds of a time as Docker writes it (2026-12-20T06:50:14.194Z), read as UTC. An offset is off by hours at most,
+/// which does not matter for days.
+pub fn unix(text: &str) -> Option<i64> {
+    let n = |range: std::ops::Range<usize>| text.get(range)?.parse::<i64>().ok();
+    let (y, m, d, hh, mm, ss) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    // Days from 1970-01-01, after Howard Hinnant's days_from_civil.
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * ((m + 9) % 12) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    (y > 0).then_some(days * 86_400 + hh * 3600 + mm * 60 + ss)
 }
 
 // ---- containers

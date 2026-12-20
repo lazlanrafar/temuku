@@ -99,7 +99,8 @@ export type DeployOverview = {
 /** What the deployer keeps and the settings and logins of its server. Of a login only whether it is there. */
 export type DeployerDocker = {
   logins: { registry: string; login: 'present' | 'missing' | 'helper' | 'invalid' }[]
-  unused: { images: number; containers: number; bytes: number } | null // null: Docker could not be asked
+  // null: Docker could not be asked. untagged and build_cache_bytes: what a cleanup from the page also removes; 0 from older deployers
+  unused: { images: number; containers: number; bytes: number; untagged: number; untagged_bytes: number; build_cache_bytes: number } | null
   entrypoints: string[]; cert_resolver: string; wildcard_resolver: string; weekly_cleanup: boolean
 }
 export type DeployApp = {

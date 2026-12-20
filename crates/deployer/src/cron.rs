@@ -74,7 +74,7 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
-fn now() -> i64 {
+pub fn now() -> i64 {
     now_ms() / 1000
 }
 

@@ -30,7 +30,9 @@ impl Deployer {
         registries.truncate(MAX_REGISTRIES);
         self.answer(move |d| {
             if clean {
+                // Asked by a person, who saw the counts of the report first: also what others left.
                 d.cleanup();
+                d.cleanup_wide();
             }
             FromDeployer::Docker(d.report(ask, &registries))
         });
@@ -73,6 +75,24 @@ impl Deployer {
         }
     }
 
+    /// What a page may also remove, never the weekly cleanup: untagged images of anybody that no container uses and no app of
+    /// ours recorded, one by one without force, then build cache unused for CACHE_DAYS. A failure leaves the rest as it is.
+    pub fn cleanup_wide(&self) {
+        let _one = lock(&self.cleaning);
+        let states = state::apps(&self.cfg.state).into_iter().map(|a| state::load(&self.cfg.state.join("apps").join(&a)).ok()).collect::<Option<Vec<_>>>();
+        // Without the record of every app nothing is known to be somebody else's.
+        if let (Some(states), Ok(containers), Ok(images)) = (states, docker::list(), docker::images()) {
+            for image in untagged(&states, &containers, &images) {
+                if let Err(e) = docker::remove_image_id(&image.id) {
+                    eprintln!("an untagged image stays: {e}");
+                }
+            }
+        }
+        if let Err(e) = docker::prune_cache() {
+            eprintln!("the build cache stays: {e}");
+        }
+    }
+
     /// Starts the weekly cleanup when this minute is its time, once. Returns the next minute it is due in.
     pub fn weekly(self: &Arc<Self>, minute: i64, last: &mut i64) -> Option<i64> {
         let schedule = Schedule::parse(WEEKLY)?;
@@ -109,7 +129,10 @@ impl Deployer {
     /// Two lists of Docker. Unknown when one of them or the state of an app cannot be read.
     fn unused(&self) -> Option<Unused> {
         let states = state::apps(&self.cfg.state).into_iter().map(|a| state::load(&self.cfg.state.join("apps").join(&a)).ok().map(|s| (a, s)));
-        Some(unused(&states.collect::<Option<Vec<_>>>()?, &docker::list().ok()?, &docker::images().ok()?))
+        let mut unused = unused(&states.collect::<Option<Vec<_>>>()?, &docker::list().ok()?, &docker::images().ok()?);
+        // An older Docker without the build cache in its usage counts none.
+        unused.build_cache_bytes = docker::old_cache(crate::cron::now()).unwrap_or(0);
+        Some(unused)
     }
 }
 
@@ -133,7 +156,27 @@ fn unused(states: &[(String, State)], containers: &[docker::Listed], images: &[d
     }
     let ours: Vec<_> = containers.iter().filter(|c| c.made_by_us()).collect();
     unused.containers = settled().map(|(app, s)| ours.iter().filter(|c| useless(s, app, c)).count() as u32).sum();
+    let states: Vec<State> = states.iter().map(|(_, s)| s.clone()).collect();
+    for image in untagged(&states, containers, images) {
+        unused.untagged += 1;
+        unused.untagged_bytes += image.size;
+    }
     unused
+}
+
+/// Images without a name that no container uses, also a stopped one, and whose digest no app of ours ever recorded:
+/// what our own cleanup keeps or removes is never part of it.
+fn untagged<'a>(states: &[State], containers: &[docker::Listed], images: &'a [docker::Stored]) -> Vec<&'a docker::Stored> {
+    let recorded: HashSet<&str> = states
+        .iter()
+        .flat_map(|s| {
+            let versions = s.current.iter().chain(s.next.as_ref().map(|n| &n.version)).chain(s.old.as_ref().map(|o| &o.0));
+            s.images.iter().map(|i| i.1.as_str()).chain(versions.map(|v| v.digest.as_str()))
+        })
+        .collect();
+    let used: HashSet<&str> = containers.iter().map(|c| c.image_id.as_str()).collect();
+    let ours = |i: &docker::Stored| i.repo_digests.iter().flatten().any(|r| r.rsplit_once('@').is_some_and(|(_, d)| recorded.contains(d)));
+    images.iter().filter(|i| i.untagged() && !used.contains(i.id.as_str()) && !ours(i)).collect()
 }
 
 #[cfg(test)]
@@ -189,7 +232,7 @@ mod tests {
     fn a_cleanup_removes_only_what_nobody_needs() {
         let (fake, asked) = server();
         let d = &fake.deployer;
-        assert_eq!(d.unused(), Some(Unused { images: 2, containers: 1, bytes: 1000 + 3000 }), "v3 and v1, not v2 that Coolify uses; the failed container");
+        assert_eq!(d.unused(), Some(Unused { images: 2, containers: 1, bytes: 1000 + 3000, ..Unused::default() }), "v3 and v1, not v2 that Coolify uses; the failed container");
         d.cleanup();
         let asked = asked.lock().unwrap().clone();
         let removed: Vec<_> = asked.iter().filter(|a| a.starts_with("DELETE")).cloned().collect();
@@ -207,6 +250,37 @@ mod tests {
         assert_eq!(fake.find(8).map(|c| c.1), Some("exited".into()), "the stopped current version stays");
         assert_eq!(fake.find(9), None);
         assert!(fake.containers.lock().unwrap().iter().any(|c| c["Id"] == "coolify-2"), "our labels on another name are not ours");
+    }
+
+    #[test]
+    fn a_wide_cleanup_takes_untagged_images_of_nobody_and_old_build_cache() {
+        let (fake, asked) = server();
+        let d = &fake.deployer;
+        {
+            let mut images = fake.images.lock().unwrap();
+            // Left by a build: no name, no container. Also one that names nothing but still has a digest of somebody's pull.
+            images.push(json!({ "Id": "img-left", "RepoTags": [], "Size": 500 }));
+            images.push(json!({ "Id": "img-old-pull", "RepoTags": ["<none>:<none>"], "RepoDigests": ["nginx@sha256:9"], "Size": 70 }));
+            // Without a name, but a container uses it.
+            images.push(json!({ "Id": "img-2b", "Size": 5 }));
+        }
+        fake.containers.lock().unwrap().push(json!({ "Id": "coolify-3", "Names": ["/coolify-job"], "State": "exited", "Status": "Exited (0)", "ImageID": "img-2b", "Labels": {} }));
+        let unused = d.unused().unwrap();
+        assert_eq!((unused.untagged, unused.untagged_bytes), (2, 570), "not our images without a tag, not the used one, not Coolify's");
+        d.cleanup_wide();
+        let asked = asked.lock().unwrap().clone();
+        let removed: HashSet<&str> = asked.iter().filter(|a| a.starts_with("DELETE /images")).map(|a| a.split('?').next().unwrap()).collect();
+        assert_eq!(removed, HashSet::from(["DELETE /images/img-left", "DELETE /images/img-old-pull"]), "{asked:?}");
+        assert!(asked.iter().all(|a| !a.contains("force")), "Docker decides what a container needs");
+        assert!(asked.iter().any(|a| a.starts_with("POST /build/prune?filters=%7B%22until%22%3A%5B%22168h%22%5D%7D")), "{asked:?}");
+    }
+
+    #[test]
+    fn docker_times_read_as_unix_seconds() {
+        assert_eq!(docker::unix("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(docker::unix("2026-12-20T06:50:14.194Z"), Some(1_797_749_414));
+        assert_eq!(docker::unix("2024-02-29T12:00:00+08:00"), Some(1_709_208_000));
+        assert_eq!(docker::unix("not a time"), None);
     }
 
     #[test]
