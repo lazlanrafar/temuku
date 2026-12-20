@@ -24,7 +24,7 @@
   const columns = $derived(series.map((s) => rows.map((p) => (p[s.key] as number | undefined) ?? null)))
   let hover = $state<number | null>(null)
   const at = $derived(hover !== null && hover < rows.length ? hover : rows.length - 1)
-  const lines = $derived(series.map((s) => (s.quiet ? { color: '--c-muted-ink', dash: [4, 3] } : { color: '--c-primary', fill: true })))
+  const lines = $derived(series.map((s) => ({ name: s.label ?? title, ...(s.quiet ? { color: '--c-muted-ink', dash: [4, 3] } : { color: '--c-primary', fill: true }) })))
   const stats = $derived(
     !big
       ? []
