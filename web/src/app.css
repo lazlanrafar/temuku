@@ -35,6 +35,7 @@
   --c-s3: #a8327e;
   --c-s4: #0b766d;
   --c-glow: rgb(23 23 23 / 0.12);
+  --c-scroll: #d4d4d4;
 }
 
 /* theme.js sets data-theme before the first paint, from the saved choice or the system. */
@@ -60,6 +61,7 @@
   --c-s3: #e58ac0;
   --c-s4: #56c7bb;
   --c-glow: rgb(229 229 229 / 0.16);
+  --c-scroll: #3f3f3f;
 }
 
 @theme inline {
@@ -102,6 +104,24 @@
   }
   * {
     border-color: var(--c-line);
+    /* One thin scroll bar everywhere, the page, side bars, lists and dialogs, in light and dark. */
+    scrollbar-width: thin;
+    scrollbar-color: var(--c-scroll) transparent;
+  }
+  /* Safari before scrollbar-color. */
+  @supports not (scrollbar-color: auto) {
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    ::-webkit-scrollbar-thumb {
+      border-radius: 4px;
+      background: var(--c-scroll);
+    }
+    ::-webkit-scrollbar-track,
+    ::-webkit-scrollbar-corner {
+      background: transparent;
+    }
   }
   :focus-visible {
     outline: 2px solid var(--c-ink);
