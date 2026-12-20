@@ -43,7 +43,7 @@ Modules: agent, alert, auth, hub, project, server, service, storage, user.
 
 A button whose `onclick` returns a promise shows a ring over its text until the promise ends, and takes no further click. A form does the same with its button. Pass `pending` only when the work starts elsewhere.
 
-The menu molecule has `icon` (default), `more` and `row`. In a `row` the content of the button brings its own padding.
+The menu molecule has `icon` (default), `more`, `row` and `crumb`. In a `row` the content of the button brings its own padding. A `crumb` is text in the breadcrumb of the top bar that shows a background on hover and keeps its place: on the canvas the server and the project switch that way.
 
 ## Tokens
 

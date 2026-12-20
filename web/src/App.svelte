@@ -8,6 +8,8 @@
   import Lazy from './components/molecules/lazy.svelte'
   import ThemeMenu from './components/molecules/theme-menu.svelte'
   import SettingsNav from './components/molecules/settings-nav.svelte'
+  import SelectProject from './components/molecules/select-project.svelte'
+  import SelectServer from './components/molecules/select-server.svelte'
   import { ACCOUNT_SETTINGS, agentsRoute, HUB_SETTINGS, inTrouble, projectRoute, PROJECT_SETTINGS, PROJECT_TITLES, serverRoute, SERVER_PAGES, SERVER_SETTINGS } from './nav'
   import { route } from './router.svelte'
   import { follow, isAdmin, loadMe, store, watchServer } from './store.svelte'
@@ -21,8 +23,9 @@
   const agents = $derived(agentsRoute(path))
   const known = $derived(store.projects?.find((p) => p.id === project?.id))
   const projectName = $derived(known?.name)
+  const projectServer = $derived(store.servers?.find((s) => s.id === known?.server_id))
   // The canvas names its server before it, a page of the project its project.
-  const projectParent = $derived(project?.page === 'canvas' ? store.servers?.find((s) => s.id === known?.server_id)?.name : projectName)
+  const projectParent = $derived(project?.page === 'canvas' ? projectServer?.name : projectName)
   const current = $derived(store.servers?.find((s) => s.id === at?.id))
   // Loaded when first opened. The last ones are for admins only.
   const pages: Record<string, [title: string, load: () => Promise<{ default: Component }>, admin?: boolean]> = {
@@ -96,6 +99,12 @@
   </div>
 {/snippet}
 
+<!-- On the canvas both names switch: to another server's projects, or another project of this server. -->
+{#snippet crumbs()}
+  <div class="flex min-w-0 gap-1.5 max-sm:hidden"><SelectServer current={projectServer} look="crumb" /><span class="text-muted-ink" aria-hidden="true">/</span></div>
+  <SelectProject current={known!} />
+{/snippet}
+
 {#snippet tools()}
   <span class="mx-1 flex shrink-0 items-center gap-1.5 rounded-lg text-xs sm:border sm:px-2 sm:py-0.5" title={store.live ? 'Live' : 'Reconnecting'}>
     <span class="size-2 rounded-full {store.live ? 'bg-ok' : 'border-warn border'}" aria-hidden="true"></span>
@@ -123,7 +132,7 @@
 {:else if path === '/oauth/authorize'}
   <Lazy load={() => import('./views/agent/agent-consent-view.svelte')} />
 {:else}
-  <AppShell {current} {title} parent={project ? projectParent : undefined} full={project?.page === 'canvas' && !denied} second={sections && !denied ? settingsBar : undefined} {search} {tools} {logout}>
+  <AppShell {current} {title} parent={project ? projectParent : undefined} crumbs={project?.page === 'canvas' && known && projectServer && !denied ? crumbs : undefined} full={project?.page === 'canvas' && !denied} second={sections && !denied ? settingsBar : undefined} {search} {tools} {logout}>
     <!-- The projects have their number and a button beside the title. A project names itself. -->
     {#if project}
       <!-- Nothing here: the canvas fills the shell. -->

@@ -6,8 +6,8 @@
     /** Name of the button and of the menu. */
     label: string
     button: Snippet
-    /** row: as wide as its place, and the button snippet lays itself out. */
-    variant?: 'icon' | 'more' | 'row'
+    /** row: as wide as its place, and the button snippet lays itself out. crumb: plain text in a breadcrumb, a background on hover. */
+    variant?: 'icon' | 'more' | 'row' | 'crumb'
     /** Place and width of the panel. */
     panelClass: string
     onopen?: () => void
@@ -26,6 +26,8 @@
     icon: 'icon-btn',
     more: 'text-muted-ink hover:text-ink hover:bg-muted grid size-10 place-items-center rounded-md',
     row: 'hover:bg-muted aria-expanded:bg-muted block w-full min-w-0 rounded-lg text-left text-sm',
+    // The negative margin keeps the text where it stood without the button.
+    crumb: 'hover:bg-muted aria-expanded:bg-muted -mx-1 flex max-w-[calc(100%+0.5rem)] min-w-0 rounded-md px-1 text-left',
   }
   const id = $props.id()
   let open = $state(false)
