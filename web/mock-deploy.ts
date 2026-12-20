@@ -41,7 +41,7 @@ type Ext = Omit<External, 'env_keys' | 'refs' | 'uses' | 'status'> & { env: Env 
 type Proj = { id: string; server_id: string; name: string; shared: Env }
 
 const deployers = new Map<string, NonNullable<DeployOverview['deployer']>>([
-  ['srv_a', { connected: true, version: process.env.DEPLOYER === 'outdated' ? '0.5.0' : '0.6.0', outdated: process.env.DEPLOYER === 'outdated', last_seen: now(), images: process.env.DEPLOYER === 'locked' ? [] : ['ghcr.io/acme/*', 'ghcr.io/example/tools'] }],
+  ['srv_a', { connected: true, version: process.env.DEPLOYER === 'outdated' ? '0.5.0' : '1.0.0', outdated: process.env.DEPLOYER === 'outdated', last_seen: now(), images: process.env.DEPLOYER === 'locked' ? [] : ['ghcr.io/acme/*', 'ghcr.io/example/tools'] }],
   ['srv_c', { connected: false, version: '0.6.0', outdated: false, last_seen: now() - 5400, images: ['ghcr.io/acme/*'] }],
 ])
 let projects: Proj[] = [

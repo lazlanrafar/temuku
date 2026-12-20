@@ -346,7 +346,8 @@ async fn reports_and_history() {
 
     let points = |range: &str| format!("/api/servers/{id}/history?range={range}");
     let day = hub.json("GET", &points("24h"), Value::Null).await;
-    assert!((395..=402).contains(&day.as_array().unwrap().len()));
+    // The samples at +30 s and +301 s can each open a bucket of 216 s of their own.
+    assert!((395..=403).contains(&day.as_array().unwrap().len()));
     assert_eq!(hub.json("GET", &format!("{}&group=postgres", points("1h")), Value::Null).await[0]["mem_bytes"], 3_328_599_655_i64);
     assert_eq!(hub.json("GET", &points("7d"), Value::Null).await, json!([]));
     for _ in 0..2 {

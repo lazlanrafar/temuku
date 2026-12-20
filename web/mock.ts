@@ -54,7 +54,7 @@ const items = [
   d('build_cache', 'build cache', 24.8, true), d('log', '/var/log/journal', 3.9), d('container', 'api-k8s0c4w', 0.3), d('folder', '/data/coolify/backups', 18.4), d('folder', '/home', 2.2),
 ]
 const summary = (id: string, name: string, over: Partial<ServerSummary>): ServerSummary => ({
-  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '0.5.0', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
+  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '1.0.0', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
   disk_used: 74 * GB, disk_total: 193 * GB, top: { name: 'Shop / api', cpu_pct: 12.4, mem_bytes: 1420 * MB }, alerts: [], apps_down: [], disk_full_days: null, muted_until: null, thresholds: { ...thresholds }, ...over,
 })
 const empty = { cpu_pct: null, mem_used: null, mem_total: null, disk_used: null, disk_total: null, top: null, agent_version: null, last_seen: null }
@@ -214,7 +214,7 @@ const enrolled = (server: ServerSummary) => ({ server, install_command: `(echo t
 async function apiRoute(req: Request, url: URL): Promise<Response> {
   const key = `${req.method} ${url.pathname.slice(4)}`
   const body = await req.json().catch(() => ({}))
-  if (key === 'GET /me') return Response.json({ setup_required: setup, authenticated: !!me(), totp_enabled: me()?.totp_enabled ?? false, version: '0.5.0', user: me() ? { id: me()!.id, username: me()!.username, email: me()!.email, role: me()!.role } : null })
+  if (key === 'GET /me') return Response.json({ setup_required: setup, authenticated: !!me(), totp_enabled: me()?.totp_enabled ?? false, version: '1.0.0', user: me() ? { id: me()!.id, username: me()!.username, email: me()!.email, role: me()!.role } : null })
   if (key === 'POST /setup') {
     if (!setup) return fail(409, 'already_set_up', 'This hub is set up already. Log in.')
     const username = String(body.username).toLowerCase()
