@@ -9,6 +9,8 @@
   import { go } from '../../../router.svelte'
   import type { AppConfig, AppSettings, Deploy, DeployApp } from '../../../types'
   import ServiceAppFields from './service-app-fields.svelte'
+  import Icon from '../../atoms/icon.svelte'
+  import SettingBlock from '../../molecules/setting-block.svelte'
   import ServiceCronRuns from './service-cron-runs.svelte'
   import ServiceToken from './service-token.svelte'
   import Form from '../../molecules/form.svelte'
@@ -68,7 +70,7 @@
 {#snippet part(keys: string[], done: string, fields: import('svelte').Snippet)}
   {@const dirty = Object.keys(of(keys)).length > 0}
   <Form run={() => save(keys)} action="Save" done={dirty ? '' : done} disabled={!dirty}>
-    <div class="grid gap-4">{@render fields()}</div>
+    <div class="grid gap-6">{@render fields()}</div>
   </Form>
 {/snippet}
 
@@ -109,8 +111,13 @@
 {/snippet}
 {#snippet network()}
   {#snippet fields()}
-    <p class="text-muted-ink text-[13px]">Other containers on this server reach it at <code class="text-ink break-all">{app.slug}{config.port ? `:${config.port}` : ''}</code>.</p>
-    <ServiceAppFields bind:draft part="basic" />
+    <ServiceAppFields bind:draft part="network" />
+    <SettingBlock title="Private address" note="Other containers on this server reach it here, without leaving the server.">
+      <div class="flex min-h-10 items-center gap-2.5 rounded-lg border px-3 py-2">
+        <span class="text-ok"><Icon name="check" /></span>
+        <code class="min-w-0 break-all">{app.slug}{config.port ? `:${config.port}` : ''}</code>
+      </div>
+    </SettingBlock>
     <ServiceAppFields bind:draft part="paths" />
   {/snippet}
   {@render part(SECTIONS.network, 'Saved. Used from the next deploy.', fields)}
@@ -154,7 +161,7 @@
     filterable={false}
     sections={[
       { id: 'source', title: 'Name', icon: 'image', body: managedName },
-      { id: 'scale', title: 'Scale', icon: 'cpu', note: 'The most it may use. Empty means no limit.', body: memory },
+      { id: 'scale', title: 'Scale', icon: 'cpu', note: 'The most it may use.', body: memory },
       { id: 'danger', title: 'Danger', icon: 'alert', note: 'The service stops, and its settings and history are gone. Its data stays on the server unless you delete it too.', body: danger },
     ]}
   />
@@ -163,7 +170,7 @@
     sections={[
       { id: 'source', title: 'Source', icon: 'image', note: 'What the next deploy runs.', find: 'name image tag version', body: source },
       { id: 'network', title: 'Networking', icon: 'network', note: 'How visitors and other services reach it.', find: 'domain port path certificate host', body: network },
-      { id: 'scale', title: 'Scale', icon: 'cpu', note: 'The most it may use. Empty means no limit.', find: 'memory ram cpu limit', body: scale },
+      { id: 'scale', title: 'Scale', icon: 'cpu', note: 'The most it may use.', find: 'memory ram cpu limit', body: scale },
       { id: 'deploy', title: 'Deploy', icon: 'deploy', note: 'How a new version takes over.', find: 'health check seconds drain stop single version pre-deploy migration start command restart', body: deploys },
       { id: 'schedule', title: 'Schedule', icon: 'process', note: 'Commands that run on a schedule, like cron. Times are in UTC.', find: 'cron job scheduled task timer backup', body: schedule },
       { id: 'volumes', title: 'Volumes', icon: 'volume', note: 'Folders that survive a deploy. Temuku never deletes one.', find: 'folder data storage', body: volumes },

@@ -5,9 +5,15 @@
   import Textarea from '../../atoms/textarea.svelte'
   import Icon from '../../atoms/icon.svelte'
   import NativeSelect from '../../atoms/native-select.svelte'
+  import Segmented from '../../atoms/segmented.svelte'
+  import ListField from '../../molecules/list-field.svelte'
+  import RevealField from '../../molecules/reveal-field.svelte'
+  import SettingBlock from '../../molecules/setting-block.svelte'
 
-  /** basic: what a new app needs. The rest belongs to one section of the settings each. */
-  let { draft = $bindable(), part }: { draft: Draft; part: 'basic' | 'paths' | 'deploy' | 'scale' | 'volumes' | 'schedule' } = $props()
+  /** basic: what a new app needs. The rest belongs to one section of the settings each, where a field opens only when asked for. */
+  let { draft = $bindable(), part }: { draft: Draft; part: 'basic' | 'network' | 'paths' | 'deploy' | 'scale' | 'volumes' | 'schedule' } = $props()
+  let timing = $state(false)
+  const RESTART = { always: 'Always', on_failure: 'On failure', never: 'Never' }
 </script>
 
 {#snippet note(text: string)}<span class="text-muted-ink text-xs">{text}</span>{/snippet}
@@ -23,81 +29,88 @@
     <Input type="number" min="1" max="65535" step="1" placeholder="3000" bind:value={draft.port} />
     {@render note('Empty for a worker that serves nothing.')}
   </label>
+{:else if part === 'network'}
+  <SettingBlock title="Public domains" note="Point each one at this server first, then the certificate comes by itself.">
+    <ListField bind:value={draft.domains} icon="network" add="Custom domain" label="New domain" placeholder="shop.example.com" />
+  </SettingBlock>
+  <SettingBlock title="Port" note="The port the app listens on inside the container. None for a worker that serves nothing.">
+    <RevealField add="Port" filled={!!draft.port}>
+      <Input type="number" class="w-32" min="1" max="65535" step="1" placeholder="3000" aria-label="Port inside the container" bind:value={draft.port} />
+    </RevealField>
+  </SettingBlock>
 {:else if part === 'paths'}
-  <label class="grid gap-1">
-    <span>Paths closed to the outside</span>
-    <Textarea rows={2} bind:value={draft.blocked_paths} placeholder="/internal" autocapitalize="off" spellcheck="false"></Textarea>
-    {@render note('One per line, with everything below it. Other containers on the server still reach them.')}
-  </label>
+  <SettingBlock title="Closed paths" note="With everything below it. Other containers on the server still reach them.">
+    <ListField bind:value={draft.blocked_paths} icon="lock" add="Close a path" label="New closed path" placeholder="/internal" pattern="/.*" title="Starts with /" />
+  </SettingBlock>
 {:else if part === 'deploy'}
-  <label class="grid content-start gap-1">
-    <span>Health check path</span>
-    <Input bind:value={draft.health_path} pattern="/.*" title="Starts with /" maxlength={200} placeholder="/health" autocomplete="off" autocapitalize="off" spellcheck="false" />
-    {@render note('Visitors move to a new version only after this page answered well twice in a row. Empty: it only has to accept connections.')}
-  </label>
-  <div class="grid gap-4 sm:grid-cols-3">
-    <label class="grid content-start gap-1">
-      <span>Give up after (seconds)</span>
-      <Input type="number" min="1" step="1" required bind:value={draft.health_secs} />
-      {@render note('How long a new version may take until its health check passes.')}
-    </label>
-    <label class="grid content-start gap-1">
-      <span>Finish requests (seconds)</span>
-      <Input type="number" min="0" step="1" required bind:value={draft.drain_secs} />
-      {@render note('The old version stays this long after the switch, for requests that still run.')}
-    </label>
-    <label class="grid content-start gap-1">
-      <span>Time to stop (seconds)</span>
-      <Input type="number" min="1" step="1" required bind:value={draft.stop_secs} />
-      {@render note('How long it gets to shut down by itself. Then it is ended.')}
-    </label>
-  </div>
-  <div class="grid gap-1">
-    <label class="flex items-start gap-2.5">
-      <input type="checkbox" class="accent-primary mt-0.5 size-4 shrink-0" bind:checked={draft.single} disabled={draft.volumes.length > 0} />
+  <SettingBlock title="Health check" note="Visitors move to a new version only after this page answered well twice in a row. Without one, it only has to accept connections.">
+    <RevealField add="Health check path" filled={!!draft.health_path.trim()}>
+      <Input bind:value={draft.health_path} pattern="/.*" title="Starts with /" maxlength={200} placeholder="/health" aria-label="Health check path" autocomplete="off" autocapitalize="off" spellcheck="false" />
+    </RevealField>
+  </SettingBlock>
+  <SettingBlock title="Timing" note="How long a new version may take to pass its health check, how long the old one finishes requests after the switch, and how long it gets to stop by itself.">
+    {#if timing}
+      <div class="grid gap-4 sm:grid-cols-3">
+        <label class="grid content-start gap-1">
+          <span>Give up after (seconds)</span>
+          <Input type="number" min="1" step="1" required bind:value={draft.health_secs} />
+        </label>
+        <label class="grid content-start gap-1">
+          <span>Finish requests (seconds)</span>
+          <Input type="number" min="0" step="1" required bind:value={draft.drain_secs} />
+        </label>
+        <label class="grid content-start gap-1">
+          <span>Time to stop (seconds)</span>
+          <Input type="number" min="1" step="1" required bind:value={draft.stop_secs} />
+        </label>
+      </div>
+    {:else}
+      <div class="flex min-h-10 items-center gap-3 rounded-lg border py-1 pr-1 pl-3">
+        <span class="min-w-0 flex-1">Gives up after {draft.health_secs} s, finishes requests for {draft.drain_secs} s, stops within {draft.stop_secs} s</span>
+        <Button size="sm" variant="ghost" type="button" onclick={() => (timing = true)}>Change</Button>
+      </div>
+    {/if}
+  </SettingBlock>
+  <SettingBlock title="One version at a time" note="The old version stops before the new one starts, so visitors see errors for some seconds. For apps that write to their own files or must run only once. Always so with a volume.">
+    <label class="flex min-h-10 items-center gap-2.5 rounded-lg border px-3">
+      <input type="checkbox" class="accent-primary size-4 shrink-0" bind:checked={draft.single} disabled={draft.volumes.length > 0} />
       <span>Never run two versions at once</span>
     </label>
-    {@render note('The old version stops before the new one starts, so visitors see errors for some seconds. For apps that write to their own files or must run only once. Always so with a volume.')}
-  </div>
-  <label class="grid gap-1">
-    <span>Pre-deploy command</span>
-    <Textarea rows={3} bind:value={draft.pre_deploy} placeholder={'npm\nrun\nmigrate'} autocapitalize="off" spellcheck="false"></Textarea>
-    {@render note('Runs once in the new version before it starts, with its variables, files and volumes, for example migrations. If it fails, the deploy fails and the old version keeps serving. It has as long as the health check. One argument per line.')}
-  </label>
-  <label class="grid gap-1">
-    <span>Start command</span>
-    <Textarea rows={2} bind:value={draft.command} placeholder="Empty: the command of the image" autocapitalize="off" spellcheck="false"></Textarea>
-    {@render note('In place of the command of the image. Both commands run without a shell, so $NAME stays as written: for a shell, write sh, -c and the command on three lines.')}
-  </label>
-  <div class="grid gap-4 sm:grid-cols-2">
-    <label class="grid content-start gap-1">
-      <span>Restart</span>
-      <NativeSelect bind:value={draft.restart}>
-        <option value="always">Always</option>
-        <option value="on_failure">On failure</option>
-        <option value="never">Never</option>
-      </NativeSelect>
-      {@render note('When the app ends by itself. After its last retry it stays stopped and shows its exit code.')}
-    </label>
-    {#if draft.restart === 'on_failure'}
-      <label class="grid content-start gap-1">
-        <span>Retries</span>
-        <Input type="number" min="1" max="100" step="1" required bind:value={draft.retries} />
-        {@render note('At most this many restarts in a row.')}
-      </label>
-    {/if}
-  </div>
+  </SettingBlock>
+  <SettingBlock title="Pre-deploy command" note="Runs once in the new version before it starts, for example migrations. If it fails, the deploy fails and the old version keeps serving.">
+    <RevealField add="Pre-deploy command" filled={!!draft.pre_deploy.trim()}>
+      <Textarea rows={3} bind:value={draft.pre_deploy} placeholder={'npm\nrun\nmigrate'} aria-label="Pre-deploy command" autocapitalize="off" spellcheck="false"></Textarea>
+      {@render note('One argument per line, without a shell. It has its variables, files and volumes, and as long as the health check.')}
+    </RevealField>
+  </SettingBlock>
+  <SettingBlock title="Start command" note="In place of the command of the image.">
+    <RevealField add="Start command" filled={!!draft.command.trim()}>
+      <Textarea rows={2} bind:value={draft.command} placeholder={'node\nserver.js'} aria-label="Start command" autocapitalize="off" spellcheck="false"></Textarea>
+      {@render note('One argument per line, without a shell, so $NAME stays as written: for a shell, write sh, -c and the command on three lines.')}
+    </RevealField>
+  </SettingBlock>
+  <SettingBlock title="Restart" note="When the app ends by itself. After its last retry it stays stopped and shows its exit code.">
+    <div class="flex flex-wrap items-center gap-3">
+      <Segmented label="Restart" options={RESTART} value={draft.restart} onpick={(r) => (draft.restart = r)} />
+      {#if draft.restart === 'on_failure'}
+        <label class="flex items-center gap-2">
+          <Input type="number" class="w-20" min="1" max="100" step="1" required bind:value={draft.retries} />
+          <span>retries at most</span>
+        </label>
+      {/if}
+    </div>
+  </SettingBlock>
 {:else if part === 'scale'}
-  <div class="grid gap-4 sm:grid-cols-2">
-    <label class="grid content-start gap-1">
-      <span>Memory limit (MB)</span>
-      <Input type="number" min="1" step="1" placeholder="No limit" bind:value={draft.memory_mb} />
-    </label>
-    <label class="grid content-start gap-1">
-      <span>CPU limit (cores)</span>
-      <Input type="number" min="0.05" step="0.05" placeholder="No limit" bind:value={draft.cpus} />
-    </label>
-  </div>
+  <SettingBlock title="Memory" note="Without a limit it may take all the memory of the server.">
+    <RevealField add="Memory limit" filled={!!draft.memory_mb}>
+      <label class="flex items-center gap-2"><Input type="number" class="w-32" min="1" step="1" placeholder="512" aria-label="Memory limit in MB" bind:value={draft.memory_mb} /><span>MB</span></label>
+    </RevealField>
+  </SettingBlock>
+  <SettingBlock title="CPU" note="Cores it may use at most, for example 0.5 for half of one.">
+    <RevealField add="CPU limit" filled={!!draft.cpus}>
+      <label class="flex items-center gap-2"><Input type="number" class="w-32" min="0.05" step="0.05" placeholder="1" aria-label="CPU limit in cores" bind:value={draft.cpus} /><span>cores</span></label>
+    </RevealField>
+  </SettingBlock>
 {:else if part === 'schedule'}
   <fieldset class="grid min-w-0 gap-3">
     <legend class="sr-only">Scheduled jobs</legend>
