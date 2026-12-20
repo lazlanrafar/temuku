@@ -1,22 +1,38 @@
 # Temuku
 
-A light monitor for your Linux servers. It shows how much CPU, RAM and SSD is left on each VPS, and what is using the rest.
+A light monitor and deployer for your Linux servers. It shows how much CPU, RAM and SSD is left on each VPS and what uses the rest, and it runs your container apps there with domains, databases and backups. Think of it as a small replacement for Coolify: three Rust programs of 2 to 7 MB and a web app.
 
 The name comes from Bali: a *temuku* divides the water of an irrigation channel over the rice fields. Until v0.4 this app was called Ronda; see [Coming from Ronda](#coming-from-ronda).
 
 ![All servers with their use over 24 hours](docs/images/servers.jpg)
 
+**Watch**
+
 - One hub, one small agent per server. Adding a server is one command.
-- Usage per Coolify project and app, container, systemd service and process.
-- What fills the SSD: images, volumes, build cache, logs and folders.
-- Which of those grew this week, and when the SSD will be full at that pace.
-- Live numbers every second while you look, every 10 seconds otherwise.
+- Usage per project and app, container, systemd service and process, also for apps that Coolify runs.
+- What fills the SSD: images, volumes, build cache, logs and folders. Which of those grew this week, and when the SSD will be full at that pace.
+- Live numbers every second while you look, every 10 seconds otherwise. 30 days of history.
+- Alerts to Telegram, Discord, Slack or any webhook, also when an app stops.
+
+**Deploy** (optional, with the deployer on a server)
+
+- Projects on a canvas: apps from container images, Postgres and Redis that Temuku runs for you, and the references between them.
+- Domains with https through Traefik, also the one Coolify already runs. A new version gets traffic only after its health check, and the last versions stay on the server for a rollback without the registry.
+- Deploys from GitHub Actions with a token per image, scheduled jobs, env values and files encrypted at rest.
+- Daily database backups, encrypted with age, to a private GitHub repository you connect with one button.
+- Docker cleanup from the page: it lists what goes and how much space that frees before anything is removed.
+
+**People and agents**
+
 - Invite people to look at chosen servers or groups of servers, read only.
-- 30 days of history. Alerts to Telegram, Discord, Slack or any webhook, also when a Coolify app stops.
+- Log in with a passkey, or a password with two-step login.
+- AI agents such as Claude connect through MCP to watch, read logs, deploy or propose changes that an admin approves.
 
-In our test (arm64, 10 containers) the agent took about 2 MB of RAM and 0.1% of one core, or 0.6% while somebody looked. A hub with 50 servers took 13 MB and 4% of one core with five pages open.
+![Projects with the services they run](docs/images/projects.jpg)
 
-![Use per Coolify project and app](docs/images/apps.jpg)
+**Measured.** The agent took about 2 MB of RAM and 0.1% of one core on arm64 with 10 containers, or 0.6% while somebody looked. A hub with 50 servers took 13 MB and 4% of one core with five pages open. The deployer idles at about 1.7 MB of RAM and no CPU. In our end-to-end test (Docker in Docker on a Mac, registry on the same machine), 10 deploys in a row under 50 requests a second took 0.9 s each from pull to switch, and not one request failed.
+
+![A project on its canvas: an app and the shared Postgres and Redis it uses](docs/images/canvas.jpg)
 
 ## Install the hub
 
@@ -48,6 +64,7 @@ The last two listen on `127.0.0.1:8090` and need an https proxy in front. Never 
 
 ```
 temuku.example.com {
+	encode zstd gzip
 	reverse_proxy 127.0.0.1:8090
 }
 ```
@@ -57,6 +74,15 @@ Then open the address and create your account with the setup code. While the hub
 ## Add a server
 
 Open the server menu, choose **Add server** and run the command it shows on that server. The agent connects out to the hub, so the server opens no port. It supports Ubuntu and Debian on amd64 and arm64. Docker and Coolify are optional.
+
+## Deploy apps
+
+1. On the server page, open **Deploy** and run the install command of the deployer on that server, with `--images` for the images that may run there, for example `--images 'ghcr.io/acme/*'`. That list stays on the server (`TEMUKU_IMAGES`): the hub can read it but never change it.
+2. Under **Projects**, make a project on that server and add services: an app from one of those images, or Postgres and Redis that Temuku runs. A project can share its databases with other projects on the same server.
+3. Give an app its domain, port and health check, and reference a database from its variables. Changes wait until you apply them, and each deploy keeps the values of its time for a rollback.
+4. To deploy from CI, make a deploy token for the image and call the hub from GitHub Actions after the push. The token can deploy tags of that one image and nothing else.
+
+The deployer talks to the Docker API only (no shell, no docker command), and changes only what it made itself. Details: [docs/deployer.md](docs/deployer.md) and [docs/projects.md](docs/projects.md).
 
 ## Users
 
@@ -146,6 +172,7 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 - Each server has its own token, which you can rotate. Processes are reported by name, never with arguments.
 - Passwords are stored as argon2id hashes, and session, invitation and agent tokens as SHA-256 hashes.
 - Over https the login cookies carry the `__Host-` prefix, so an app on a sibling subdomain cannot plant its own, and the hub sends HSTS.
+- Every release file is built by GitHub Actions with a signed provenance. The installers check a SHA-256 sum from the same place, which catches a broken download only; to prove where a file comes from, run `gh attestation verify FILE --repo lazlanrafar/temuku`.
 - Failed logins are limited. A browser you logged in with before keeps its own limit, so an attack does not lock you out of it. From a new browser, restart the hub to clear the limit.
 
 ## Develop
