@@ -17,6 +17,7 @@ use std::{
 use tower::ServiceExt;
 
 mod backups;
+mod cuid;
 mod deploy;
 mod mcp;
 mod oauth;
@@ -121,6 +122,11 @@ impl Hub {
         self.app.clock.store(t, Ordering::Relaxed);
     }
 
+    /// The id of the oldest row of a table.
+    fn first(&self, table: &str) -> String {
+        self.app.conn().query_row(&format!("SELECT id FROM {table} ORDER BY rowid LIMIT 1"), [], |r| r.get(0)).unwrap()
+    }
+
     fn tick(&self, t: i64) {
         self.clock(t);
         alerts::tick(&self.app, t).unwrap();
@@ -139,7 +145,7 @@ impl Hub {
 
     fn messages(&self) -> Vec<String> {
         let conn = self.app.conn();
-        let mut q = conn.prepare("SELECT event ->> 'message' FROM outbox WHERE channel = 'telegram' ORDER BY id").unwrap();
+        let mut q = conn.prepare("SELECT event ->> 'message' FROM outbox WHERE channel = 'telegram' ORDER BY rowid").unwrap();
         let rows = q.query_map([], |r| r.get(0)).unwrap();
         rows.collect::<Result<_, _>>().unwrap()
     }
@@ -335,9 +341,9 @@ async fn reports_and_history() {
     let hash = auth::sha256(&token);
     let end = now();
     for i in 1..=8640 {
-        hub.app.conn().execute("INSERT OR IGNORE INTO samples VALUES (1, ?, 20, 30, 40, 1, 2)", [end - i * 10]).unwrap();
+        hub.app.conn().execute("INSERT OR IGNORE INTO samples VALUES (?, ?, 20, 30, 40, 1, 2)", rusqlite::params![id, end - i * 10]).unwrap();
     }
-    hub.app.conn().execute("INSERT INTO samples VALUES (1, ?, 80, 30, 40, 1, 2)", [end - 2 * db::DAY]).unwrap();
+    hub.app.conn().execute("INSERT INTO samples VALUES (?, ?, 80, 30, 40, 1, 2)", rusqlite::params![id, end - 2 * db::DAY]).unwrap();
     monitor::ingest(&hub.app, &hash, sample(1.0, 1, 1), end + 30).unwrap();
     let groups = |hub: &Hub| hub.app.conn().query_row("SELECT count(*) FROM group_samples", [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(groups(&hub), 2, "groups at most once per 5 minutes");
@@ -372,7 +378,7 @@ async fn reports_and_history() {
 #[tokio::test]
 async fn report_limits() {
     let hub = Hub::ready().await;
-    let (_, token) = hub.enroll().await;
+    let (id, token) = hub.enroll().await;
     let bomb = gzip(&vec![b' '; 9 * 1024 * 1024]);
     assert!(bomb.len() < 1024 * 1024);
     assert_eq!(hub.report(&token, bomb).await.status(), 413);
@@ -383,7 +389,7 @@ async fn report_limits() {
     let mut long = sample(1.0, 1, 1);
     long.groups = (0..900).map(|i| Group { name: format!("{i}{}", "x".repeat(900)), ..long.groups[0].clone() }).collect();
     assert_eq!(hub.report(&token, pack(&long)).await.status(), 204);
-    let stored = monitor::latest_report(&hub.app.conn(), 1).unwrap().unwrap();
+    let stored = monitor::latest_report(&hub.app.conn(), &id).unwrap().unwrap();
     assert_eq!((stored.groups.len(), stored.groups[0].name.len()), (500, 256));
 }
 
@@ -579,9 +585,10 @@ async fn upgrades_a_v0_1_0_database() {
     let servers = hub.json("GET", "/api/servers", Value::Null).await;
     assert_eq!((&servers[0]["alerts"], &servers[0]["status"]), (&json!(["disk"]), &json!("online")));
     assert_eq!((&servers[1]["alerts"], &servers[1]["status"]), (&json!(["offline"]), &json!("offline")));
-    assert_eq!(hub.json("GET", "/api/servers/1/history?range=1h", Value::Null).await[0]["disk"], 3.0);
-    assert_eq!(hub.json("GET", "/api/servers/1/history?range=1h&group=web", Value::Null).await[0]["mem_bytes"], 2);
-    assert_eq!(hub.json("GET", "/api/servers/1/history?range=7d", Value::Null).await[0]["disk"], 3.0);
+    let web = hub.first("servers");
+    assert_eq!(hub.json("GET", &format!("/api/servers/{web}/history?range=1h"), Value::Null).await[0]["disk"], 3.0);
+    assert_eq!(hub.json("GET", &format!("/api/servers/{web}/history?range=1h&group=web"), Value::Null).await[0]["mem_bytes"], 2);
+    assert_eq!(hub.json("GET", &format!("/api/servers/{web}/history?range=7d"), Value::Null).await[0]["disk"], 3.0);
     assert_eq!(hub.json("GET", "/api/settings", Value::Null).await["ping_url"], "https://hc.test/x");
     assert_eq!(hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await.status(), 204);
 
@@ -664,7 +671,7 @@ async fn mute_holds_messages_back() {
 #[tokio::test]
 async fn alert_log_pages() {
     let hub = Hub::ready().await;
-    let (_, token) = hub.enroll().await;
+    let (id, token) = hub.enroll().await;
     let (other, _) = hub.enroll().await;
     let t0 = now();
     for i in 0..5 {
@@ -674,14 +681,14 @@ async fn alert_log_pages() {
     let first = hub.json("GET", "/api/alerts?limit=3", Value::Null).await;
     assert_eq!(first["items"].as_array().unwrap().len(), 3);
     assert_eq!(first["items"][0]["opened_at"], t0 + 80, "newest first");
-    let path = format!("/api/alerts?limit=2&before={}&server=1", first["next"]);
+    let path = format!("/api/alerts?limit=2&before={}&server={id}", first["next"].as_str().unwrap());
     let rest = hub.json("GET", &path, Value::Null).await;
     assert_eq!((rest["items"].as_array().unwrap().len(), &rest["next"]), (2, &Value::Null));
     assert_eq!(hub.json("GET", &format!("/api/alerts?server={other}"), Value::Null).await, json!({ "items": [], "next": null }));
-    assert_eq!(hub.call("GET", "/api/alerts?before=x", Value::Null).await.status(), 400);
+    assert_eq!(hub.call("GET", "/api/alerts?before=X", Value::Null).await.status(), 400);
     let event = &first["items"][0];
-    assert_eq!((&event["kind"], &event["subject"], &event["muted"], &event["server_id"]), (&json!("disk"), &Value::Null, &json!(false), &json!("1")));
-    hub.app.conn().execute("UPDATE alerts SET opened_at = opened_at - 91 * 86400 WHERE id < 3", []).unwrap();
+    assert_eq!((&event["kind"], &event["subject"], &event["muted"], &event["server_id"]), (&json!("disk"), &Value::Null, &json!(false), &json!(id)));
+    hub.app.conn().execute("UPDATE alerts SET opened_at = opened_at - 91 * 86400 WHERE rowid < 3", []).unwrap();
     db::maintain(&hub.app.db, t0).unwrap();
     assert_eq!(hub.log().await.len(), 3, "kept 90 days");
 }
@@ -812,7 +819,7 @@ async fn disk_forecast() {
         conn.execute("DELETE FROM samples_hourly", []).unwrap();
         for h in 1..=120 {
             let used = from - per_day * h as f64 / 24.0;
-            conn.execute("INSERT INTO samples_hourly VALUES (1, ?, 1, 1, ?, 1, 1)", rusqlite::params![t0 - h * 3600, used]).unwrap();
+            conn.execute("INSERT INTO samples_hourly VALUES (?, ?, 1, 1, ?, 1, 1)", rusqlite::params![id, t0 - h * 3600, used]).unwrap();
         }
         drop(conn);
         db::maintain(&hub.app.db, t0).unwrap();
@@ -1289,6 +1296,8 @@ async fn a_viewer_sees_the_servers_of_their_groups_and_their_own() {
     let (id, viewer) = hub.join("viewer", "viewer", &[&group], &[&b]).await;
 
     let sees = async |expected: &[&str]| {
+        let mut expected = expected.to_vec();
+        expected.sort();
         let mut list: Vec<String> = ids(&viewer.json("GET", "/api/servers", Value::Null).await).iter().map(|s| s.to_string()).collect();
         list.sort();
         assert_eq!(list, expected);
@@ -1323,7 +1332,7 @@ async fn events_of_a_viewer_stay_inside_their_servers() {
     let report = pack(&sample(1.0, 1, 1));
     let live = |id: &str| {
         let json: Arc<str> = format!(r#"{{"id":"{id}"}}"#).into();
-        let _ = hub.app.events.send(live::Event::Live { id: id.parse().unwrap(), brief: json.clone(), full: json });
+        let _ = hub.app.events.send(live::Event::Live { id: id.to_string(), brief: json.clone(), full: json });
     };
     hub.report(&other_token, report.clone()).await;
     live(&other);
@@ -1385,7 +1394,7 @@ async fn invitations_and_resets() {
     }
 
     dana.json("POST", "/api/totp/start", Value::Null).await;
-    hub.app.conn().execute("UPDATE users SET totp_secret = totp_pending WHERE id = ?", [id]).unwrap();
+    hub.app.conn().execute("UPDATE users SET totp_secret = totp_pending WHERE id = ?", [&id]).unwrap();
     let reset = link_token(&hub.json("POST", &format!("/api/users/{id}/link"), Value::Null).await);
     assert_eq!(read(check(&reset).await).await["kind"], "reset");
     assert_eq!(dana.call("GET", "/api/servers", Value::Null).await.status(), 200, "an unused reset changes nothing");
@@ -1423,15 +1432,16 @@ async fn one_admin_always_stays() {
     let hub = Hub::ready().await;
     let body = json!({ "username": "second", "role": "admin", "group_ids": [], "server_ids": [] });
     hub.json("POST", "/api/users", body).await;
+    let admin = hub.first("users");
     for (method, body) in [("DELETE", Value::Null), ("PATCH", json!({ "role": "viewer" }))] {
-        assert_eq!(code(hub.call(method, "/api/users/1", body).await).await, "last_admin", "an invited admin does not count");
+        assert_eq!(code(hub.call(method, &format!("/api/users/{admin}"), body).await).await, "last_admin", "an invited admin does not count");
     }
     assert_eq!(hub.json("GET", "/api/me", Value::Null).await["user"]["role"], "admin", "rolled back");
-    let (_, third) = hub.join("third", "admin", &[], &[]).await;
+    let (id, third) = hub.join("third", "admin", &[], &[]).await;
     assert!(auth::reset_password(&mut hub.app.conn(), None, PASSWORD).is_err(), "which admin?");
-    assert_eq!(third.call("DELETE", "/api/users/1", Value::Null).await.status(), 204);
+    assert_eq!(third.call("DELETE", &format!("/api/users/{admin}"), Value::Null).await.status(), 204);
     assert_eq!(hub.call("GET", "/api/servers", Value::Null).await.status(), 401);
-    assert_eq!(code(third.call("DELETE", "/api/users/3", Value::Null).await).await, "last_admin");
+    assert_eq!(code(third.call("DELETE", &format!("/api/users/{id}"), Value::Null).await).await, "last_admin");
 }
 
 /// Every login makes a new device cookie. If it counted for other users too, a viewer could guess without a limit.
@@ -1539,7 +1549,7 @@ async fn links_end_with_the_admin_who_could_hold_them() {
     let hub = Hub::ready().await;
     for way in ["delete", "demote", "reset"] {
         let (id, second) = hub.join(&format!("{way}d"), "admin", &[], &[]).await;
-        let link = link_token(&second.json("POST", "/api/users/1/link", Value::Null).await);
+        let link = link_token(&second.json("POST", &format!("/api/users/{}/link", hub.first("users")), Value::Null).await);
         let alive = async || hub.call("POST", "/api/link/check", json!({ "token": link })).await.status() == 200;
         assert!(alive().await);
         match way {
@@ -1624,15 +1634,15 @@ async fn slow_downloads_hold_little() {
 #[tokio::test]
 async fn the_last_hour_of_something_that_stopped_stays_right() {
     let hub = Hub::ready().await;
-    hub.enroll().await;
+    let (id, _) = hub.enroll().await;
     let hour = now() / 3600 * 3600;
     {
         let conn = hub.app.conn();
-        conn.execute("INSERT INTO groups (server_id, name) VALUES (1, 'web')", []).unwrap();
+        conn.execute("INSERT INTO groups (id, server_id, name) VALUES ('g1', ?, 'web')", [&id]).unwrap();
         for n in 0..60 {
             let cpu = if n < 55 { 10 } else { 100 };
-            conn.execute("INSERT INTO samples VALUES (1, ?, ?, 30, 40, 1, 2)", [hour + n * 60, cpu]).unwrap();
-            conn.execute("INSERT INTO group_samples VALUES (1, ?, ?, 5)", [hour + n * 60, cpu]).unwrap();
+            conn.execute("INSERT INTO samples VALUES (?, ?, ?, 30, 40, 1, 2)", rusqlite::params![id, hour + n * 60, cpu]).unwrap();
+            conn.execute("INSERT INTO group_samples VALUES ('g1', ?, ?, 5)", [hour + n * 60, cpu]).unwrap();
         }
     }
     let cpu = || hub.app.conn().query_row("SELECT (SELECT cpu FROM samples_hourly), (SELECT cpu FROM group_samples_hourly)", [], |r| Ok((r.get::<_, f64>(0)?, r.get::<_, f64>(1)?))).unwrap();
@@ -1646,13 +1656,13 @@ async fn the_last_hour_of_something_that_stopped_stays_right() {
 #[tokio::test]
 async fn a_clock_that_was_ahead_does_not_stop_the_history() {
     let hub = Hub::ready().await;
-    hub.enroll().await;
+    let (id, _) = hub.enroll().await;
     let hour = now() / 3600 * 3600;
     let sample = |t: i64| {
         let conn = hub.app.conn();
-        conn.execute("INSERT OR IGNORE INTO groups (id, server_id, name) VALUES (1, 1, 'web')", []).unwrap();
-        conn.execute("INSERT INTO samples VALUES (1, ?, 5, 30, 40, 1, 2)", [t]).unwrap();
-        conn.execute("INSERT INTO group_samples VALUES (1, ?, 5, 5)", [t]).unwrap();
+        conn.execute("INSERT OR IGNORE INTO groups (id, server_id, name) VALUES ('g1', ?, 'web')", [&id]).unwrap();
+        conn.execute("INSERT INTO samples VALUES (?, ?, 5, 30, 40, 1, 2)", rusqlite::params![id, t]).unwrap();
+        conn.execute("INSERT INTO group_samples VALUES ('g1', ?, 5, 5)", [t]).unwrap();
     };
     let ahead = hour + 365 * db::DAY;
     sample(ahead);

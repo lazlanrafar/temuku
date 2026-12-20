@@ -67,7 +67,7 @@ main() {
   mkdir -p /etc/temuku
   { echo "TEMUKU_HUB=$hub"; echo "TEMUKU_TOKEN=$token"
     [ -z "$allow_http" ] || echo "TEMUKU_ALLOW_HTTP=1"
-    [ ! -f "$CONF" ] || sed -nE 's/^TEMUKU_(INTERVAL|DISK_SCAN_HOURS)=/&/p' "$CONF"
+    [ ! -f "$CONF" ] || sed -nE '/^TEMUKU_(INTERVAL|DISK_SCAN_HOURS)=/p' "$CONF"
   } > "$tmp/env"
   install -m 600 "$tmp/env" "$CONF"
   install -m 755 "$tmp/agent" "$BIN"

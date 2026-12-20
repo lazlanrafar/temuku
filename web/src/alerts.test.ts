@@ -13,11 +13,11 @@ test('days', () => {
   expect(dayLabel(at(10, 0), now)).toBe('Today')
   expect(dayLabel(at(9, 23), now)).toBe('Yesterday')
   expect(dayLabel(at(8, 23), now)).toBe('8 Mar')
-  const event = (id: number, opened_at: number) => ({ id, opened_at }) as AlertEvent
-  expect(byDay([event(4, at(10, 9)), event(3, at(10, 1)), event(2, at(9, 5)), event(1, at(2, 5))], now).map(([day, e]) => [day, e.map((x) => x.id)])).toEqual([
-    ['Today', [4, 3]],
-    ['Yesterday', [2]],
-    ['2 Mar', [1]],
+  const event = (id: string, opened_at: number) => ({ id, opened_at }) as AlertEvent
+  expect(byDay([event('d', at(10, 9)), event('c', at(10, 1)), event('b', at(9, 5)), event('a', at(2, 5))], now).map(([day, e]) => [day, e.map((x) => x.id)])).toEqual([
+    ['Today', ['d', 'c']],
+    ['Yesterday', ['b']],
+    ['2 Mar', ['a']],
   ])
 })
 

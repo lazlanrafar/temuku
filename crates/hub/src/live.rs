@@ -36,15 +36,15 @@ const MAX_MESSAGES: u32 = 100;
 
 #[derive(Clone)]
 pub enum Event {
-    Server { id: i64, json: Arc<str> },
+    Server { id: String, json: Arc<str> },
     /// For admins: the streams of everybody else end when a server of theirs goes.
-    Deleted { id: i64 },
+    Deleted { id: String },
     /// `full` also holds the report, for the page of that one server.
-    Live { id: i64, brief: Arc<str>, full: Arc<str> },
+    Live { id: String, brief: Arc<str>, full: Arc<str> },
     /// An app of the server `id` that Temuku deploys, as a viewer may see it.
-    Deploy { id: i64, json: Arc<str> },
+    Deploy { id: String, json: Arc<str> },
     /// Says which project of the server `id` has to be read again.
-    Project { id: i64, json: Arc<str> },
+    Project { id: String, json: Arc<str> },
     /// How many proposals of agents wait. For admins only.
     Proposal { json: Arc<str> },
 }
@@ -79,8 +79,8 @@ impl Drop for Viewer {
 }
 
 /// Ends the server's connection, because its token is no longer good. Call it after the database changed.
-pub fn disconnect(app: &App, id: i64) {
-    lock(&app.agents).remove(&id);
+pub fn disconnect(app: &App, id: &str) {
+    lock(&app.agents).remove(id);
 }
 
 pub async fn connect(
@@ -98,13 +98,13 @@ pub async fn connect(
     Ok(ws.read_buffer_size(READ_BUFFER).max_message_size(MAX_MESSAGE).max_frame_size(MAX_MESSAGE).on_upgrade(move |ws| serve(app, hash, id, ws)))
 }
 
-async fn serve(app: Shared, hash: [u8; 32], id: i64, mut ws: WebSocket) {
+async fn serve(app: Shared, hash: [u8; 32], id: String, mut ws: WebSocket) {
     let (keep, mut ended) = oneshot::channel();
     // Dropping the sender that was there ends the server's previous connection.
-    lock(&app.agents).insert(id, keep);
+    lock(&app.agents).insert(id.clone(), keep);
     // Checked again now that disconnect() can find this connection: the token may have just been revoked.
     if app.blocking(move |app| monitor::server_by_token(&app.conn(), &hash).map(drop)).await.is_ok() {
-        follow(&app, id, &mut ws, &mut ended).await;
+        follow(&app, &id, &mut ws, &mut ended).await;
     }
     drop(ended);
     lock(&app.agents).retain(|_, keep| !keep.is_closed());
@@ -112,7 +112,7 @@ async fn serve(app: Shared, hash: [u8; 32], id: i64, mut ws: WebSocket) {
 }
 
 /// Returns when the connection should end.
-async fn follow(app: &Shared, id: i64, ws: &mut WebSocket, ended: &mut oneshot::Receiver<()>) {
+async fn follow(app: &Shared, id: &str, ws: &mut WebSocket, ended: &mut oneshot::Receiver<()>) {
     let mut viewers = app.viewers.subscribe();
     let mut stopping = app.stopping.subscribe();
     let mut ping = interval(PING);
@@ -158,7 +158,8 @@ async fn follow(app: &Shared, id: i64, ws: &mut WebSocket, ended: &mut oneshot::
                     continue;
                 }
                 taken = Some(heard);
-                if app.blocking(move |app| publish(app, id, monitor::inflate(&gz)?)).await.is_err() {
+                let id = id.to_string();
+                if app.blocking(move |app| publish(app, &id, monitor::inflate(&gz)?)).await.is_err() {
                     return;
                 }
             }
@@ -173,7 +174,7 @@ async fn send(ws: &mut WebSocket, message: Message) -> bool {
     matches!(timeout(SEND, ws.send(message)).await, Ok(Ok(())))
 }
 
-fn publish(app: &App, id: i64, mut report: Report) -> Result<(), ApiError> {
+fn publish(app: &App, id: &str, mut report: Report) -> Result<(), ApiError> {
     report.disk_usage = None;
     let disk = monitor::fullest_disk(&report);
     let mut live = Live {
@@ -192,6 +193,6 @@ fn publish(app: &App, id: i64, mut report: Report) -> Result<(), ApiError> {
     // Without a live report the page shows the stored one.
     let full = if full.len() > MAX_LIVE { brief.clone() } else { full.into() };
     // An error only means that no browser is listening.
-    let _ = app.events.send(Event::Live { id, brief, full });
+    let _ = app.events.send(Event::Live { id: id.into(), brief, full });
     Ok(())
 }

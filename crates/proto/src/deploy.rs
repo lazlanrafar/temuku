@@ -12,7 +12,7 @@ pub const MAX_DEPLOY_MESSAGE: usize = 1024 * 1024;
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ToDeployer {
     /// One job per app at a time. The same `job` again returns the stored result and changes nothing.
-    Run { job: i64, app: String, action: Action },
+    Run { job: Job, app: String, action: Action },
     Logs { stream: u32, app: String, tail: u32 },
     StopLogs { stream: u32 },
     /// A scheduled job of the version that serves, now. Skipped while it runs.
@@ -30,6 +30,50 @@ pub enum ToDeployer {
     /// stays, or for the weekly test into a temporary one that is dropped at the end. Answered with `restore`. Only a hub
     /// that knows the answer asks.
     Restore { ask: u32, app: String, restore: Restore },
+}
+
+/// The id of a job, part of container names, labels and routes: a CUID2 from a hub since 1.1.0, a number from an older
+/// one. Sent as a string; a number is still read, so containers and state from before keep their job.
+#[derive(Serialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[serde(transparent)]
+pub struct Job(pub String);
+
+impl<'de> Deserialize<'de> for Job {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Number(i64),
+            Text(String),
+        }
+        let job = match Raw::deserialize(d)? {
+            Raw::Number(n) => n.to_string(),
+            Raw::Text(t) => t,
+        };
+        match check::job(&job) {
+            true => Ok(Job(job)),
+            false => Err(serde::de::Error::custom("a job is 1 to 32 of a-z and 0-9")),
+        }
+    }
+}
+
+impl fmt::Display for Job {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::ops::Deref for Job {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<&str> for Job {
+    fn from(s: &str) -> Self {
+        Job(s.into())
+    }
 }
 
 /// The hub made the release; the deployer only uploads to it. The token is for this one job: the deployer keeps it in
@@ -297,12 +341,12 @@ pub enum FromDeployer {
         images: Vec<String>,
         apps: Vec<AppState>,
         results: Vec<JobResult>,
-        running: Vec<i64>,
+        running: Vec<Job>,
         /// The last run of every scheduled job that ended, in case the hub missed it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cron: Vec<CronRun>,
     },
-    Step { job: i64, step: Step },
+    Step { job: Job, step: Step },
     Done(JobResult),
     Apps { apps: Vec<AppState> },
     Log { stream: u32, lines: Vec<String> },
@@ -422,7 +466,7 @@ pub enum Step {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct JobResult {
-    pub job: i64,
+    pub job: Job,
     pub ok: bool,
     /// Plain English, says what to do, never holds a secret.
     pub message: String,
@@ -464,7 +508,7 @@ pub struct AppState {
     pub app: String,
     pub status: AppStatus,
     /// The deploy job whose container serves the app.
-    pub job: Option<i64>,
+    pub job: Option<Job>,
     /// How its container ended, when it is stopped. Older deployers do not say.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i64>,
@@ -486,6 +530,11 @@ pub enum AppStatus {
 
 /// The rules for names that end up in container names, labels, file names and routes. Hub and deployer both use them.
 pub mod check {
+    /// A job: a CUID2 (`k3x...`, 24 of a-z and 0-9) or the number of an older hub.
+    pub fn job(s: &str) -> bool {
+        (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    }
+
     /// `shop-api`: 1 to 40 of a-z, 0-9 and inner dashes.
     pub fn name(s: &str) -> bool {
         (1..=40).contains(&s.len())
@@ -910,7 +959,7 @@ mod tests {
             "files":[{"path":"/k","content":"s3cret"}],"volumes":[],"health_path":null,"health_secs":60,"single":false,"drain_secs":10,
             "stop_secs":30,"memory_mb":null,"milli_cpus":null"#;
         let spec: Spec = serde_json::from_str(&format!("{spec}}}")).unwrap();
-        assert!(!format!("{:?}", ToDeployer::Run { job: 1, app: "a".into(), action: Action::Deploy(Box::new(spec.clone())) }).contains("s3cret"));
+        assert!(!format!("{:?}", ToDeployer::Run { job: "1".into(), app: "a".into(), action: Action::Deploy(Box::new(spec.clone())) }).contains("s3cret"));
         let mut json = serde_json::to_value(&spec).unwrap();
         json["privileged"] = true.into();
         assert!(serde_json::from_value::<Spec>(json).is_err());
@@ -976,5 +1025,16 @@ mod tests {
         assert!(!cron(&[good.clone(), good.clone()]), "names are unique");
         assert!(!cron(&(0..11).map(|i| job(&format!("j{i}"), "* * * * *", &["x"], 60)).collect::<Vec<_>>()));
         assert!(serde_json::from_value::<CronJob>(json!({ "name": "a", "schedule": "* * * * *", "command": ["x"], "limit_secs": 60, "user": "root" })).is_err());
+    }
+
+    #[test]
+    fn a_job_is_read_as_a_number_or_a_string_and_sent_as_a_string() {
+        let read = |v: serde_json::Value| serde_json::from_value::<Job>(v).ok().map(|j| j.0);
+        assert_eq!(read(json!(17)), Some("17".into()), "a job of an older hub");
+        assert_eq!(read(json!("k3xq9z0p1mmd2c8v7w6r5t4a")), Some("k3xq9z0p1mmd2c8v7w6r5t4a".into()));
+        assert!([json!(""), json!("A1"), json!("a-1"), json!("../x"), json!("a".repeat(33)), json!(1.5), json!(null)].into_iter().all(|v| read(v).is_none()));
+        assert_eq!(serde_json::to_value(Job::from("17")).unwrap(), json!("17"));
+        let old: AppState = serde_json::from_str(r#"{"app":"shop","status":"running","job":42}"#).unwrap();
+        assert_eq!(old.job.as_deref(), Some("42"));
     }
 }

@@ -192,7 +192,7 @@ impl Deployer {
         let (mut secrets, mut made) = (vec![], false);
         let ran = (|| {
             let gone = || docker::Error::Refused { status: 404, message: "the container of the app is gone, deploy it again".into() };
-            let serving = docker::find(app, version.job)?.ok_or_else(gone)?;
+            let serving = docker::find(app, &version.job)?.ok_or_else(gone)?;
             let setup = docker::setup(&serving.id)?;
             secrets = setup.env.iter().filter_map(|e| Some(e.split_once('=')?.1.to_string())).collect();
             secrets.extend(setup.mounts.iter().filter(|m| m.r#type == "bind").filter_map(|m| fs::read_to_string(&m.source).ok()));
@@ -309,7 +309,7 @@ mod tests {
 
     /// The app serves with job 1, an env value and a file.
     fn serving(jobs: Vec<CronJob>) -> Fake {
-        let mut app = container(1, "temuku-shop-1", "running", "Up");
+        let mut app = container("1", "temuku-shop-1", "running", "Up");
         let fake = Fake::start(vec![], |_| None);
         let file = fake.deployer.cfg.state.join("apps/shop/files/1/0");
         fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -321,7 +321,7 @@ mod tests {
         ]);
         app["Body"] = json!({ "Env": ["A=s3cret-value", "PATH=/bin"], "HostConfig": { "Memory": 64 << 20, "NanoCpus": 500_000_000, "Mounts": mounts } });
         fake.containers.lock().unwrap().push(app);
-        let version = Version { job: 1, image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 5, single: false, domains: vec![], restart: Restart::Always, cron: jobs };
+        let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 5, single: false, domains: vec![], restart: Restart::Always, cron: jobs };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
         fake
     }

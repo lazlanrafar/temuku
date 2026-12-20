@@ -53,7 +53,7 @@ async fn services_use_each_other() {
     assert_eq!(refs, ["API api.HOST false", "API api.PORT false", "DSN postgres.URL true", "SITE web.DOMAIN false"]);
     assert!(seen["config"]["refs"].as_array().unwrap().iter().all(|r| r["broken"] == false));
     let mut uses = [db.clone(), api.clone()];
-    uses.sort_by_key(|id| id.parse::<i64>().unwrap());
+    uses.sort_by_key(|id| count(&hub, &format!("SELECT rowid FROM services WHERE id = '{id}'")));
     assert_eq!(seen["uses"], json!(uses), "not itself, and not the shared variables");
     assert_eq!((&seen["slug"], &seen["project_id"]), (&json!("p-web"), &json!(p)));
 
@@ -238,7 +238,7 @@ async fn apply_takes_all_or_nothing() {
     // Pressing it twice starts nothing twice.
     assert_eq!(ids(&read(apply(json!({})).await).await), ids(&jobs));
     for run in &runs {
-        say(&mut ws, done(&run["job"].to_string(), true));
+        say(&mut ws, done(run["job"].as_str().unwrap(), true));
     }
     for id in [&web, &api] {
         until(&hub, id, "/latest/status", "succeeded").await;
@@ -249,10 +249,10 @@ async fn apply_takes_all_or_nothing() {
     let res = ci(&hub, "POST", "/api/ci/deploy", &ci_token, json!({ "tag": "v2" })).await;
     assert_eq!(res.status(), 202);
     let run = hear(&mut ws);
-    say(&mut ws, done(&run["job"].to_string(), true));
+    say(&mut ws, done(run["job"].as_str().unwrap(), true));
     let seen = until(&hub, &web, "/current/tag", "v2").await;
     assert_eq!((&seen["config"]["tag"], waits(&seen).len()), (&json!("v2"), 0));
-    let first = runs[1]["job"].to_string();
+    let first = runs[1]["job"].as_str().unwrap().to_string();
     let back = ask(&hub, &web, json!({ "rollback_to": first })).await;
     hear(&mut ws);
     say(&mut ws, done(&back, true));
@@ -499,7 +499,7 @@ async fn a_late_deploy_keeps_its_config() {
     let job = ask(&hub, &web, json!({ "tag": "v1" })).await;
     hear(&mut ws);
     crate::deploy::tick(&hub.app, now() + 31 * 60).unwrap();
-    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-web", "status": "running", "job": job.parse::<i64>().unwrap() }] }));
+    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-web", "status": "running", "job": job }] }));
     let seen = until(&hub, &web, "/current/id", job).await;
     assert!(waits(&seen).is_empty(), "{seen}");
     assert_eq!(waits(&set_env(&hub, &web, json!({ "A": "2" })).await), ["env:A changed"]);
@@ -561,7 +561,7 @@ async fn shared_projects_lend_their_services() {
     let seen = app(&hub, &web).await;
     assert_eq!(refs(&seen), ["CACHE infra.cache.HOST false", "DSN infra.postgres.URL false"]);
     let mut uses = [db.clone(), cache.clone()];
-    uses.sort_by_key(|id| id.parse::<i64>().unwrap());
+    uses.sort_by_key(|id| count(&hub, &format!("SELECT rowid FROM services WHERE id = '{id}'")));
     assert_eq!(seen["uses"], json!(uses));
     let view = read_project(&hub, &p).await;
     let linked: Vec<String> = view["linked"].as_array().unwrap().iter().map(|l| format!("{} {} {}", l["project"], l["name"], l["icon"]).replace('"', "")).collect();
@@ -781,20 +781,20 @@ async fn a_database_that_temuku_runs_keeps_its_password_to_itself() {
     assert!(!res.to_string().contains(&password));
     let run = hear(&mut ws);
     let new = env_of(&run, "POSTGRES_PASSWORD");
-    assert!(new != password && new.len() == 48 && res["deploy"]["id"].as_str().unwrap().parse::<i64>().ok() == run["job"].as_i64());
-    say(&mut ws, done(&run["job"].to_string(), true));
+    assert!(new != password && new.len() == 48 && res["deploy"]["id"] == run["job"]);
+    say(&mut ws, done(run["job"].as_str().unwrap(), true));
     until(&hub, &pg, "/latest/status", "succeeded").await;
     assert_eq!(waits(&app(&hub, &web).await), ["env:DB changed", "env:PW changed"]);
     assert!(waits(&app(&hub, &pg).await).is_empty(), "its own new password serves");
     assert_eq!(hub.call("POST", &format!("/api/projects/{infra}/apply"), json!({ "apps": [web] })).await.status(), 202);
     let run = hear(&mut ws);
     assert_eq!(env_of(&run, "PW"), new);
-    say(&mut ws, done(&run["job"].to_string(), true));
+    say(&mut ws, done(run["job"].as_str().unwrap(), true));
     until(&hub, &web, "/latest/status", "succeeded").await;
     assert!(waits(&app(&hub, &web).await).is_empty());
 
     // The address of a running database, and nothing that is not an address.
-    let job: i64 = app(&hub, &pg).await["current"]["id"].as_str().unwrap().parse().unwrap();
+    let job = app(&hub, &pg).await["current"]["id"].clone();
     for (sent, kept) in [(json!("172.18.0.7"), json!("172.18.0.7")), (json!("1.2.3.4; rm -rf /"), Value::Null)] {
         say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "infra-postgres", "status": "running", "job": job, "address": sent }] }));
         until(&hub, &pg, "/config/address", kept).await;
@@ -809,7 +809,7 @@ async fn a_database_that_temuku_runs_keeps_its_password_to_itself() {
     let (res, ()) = tokio::join!(hub.call("DELETE", &gone, json!({ "name": "spare", "data": true })), async {
         let run = hear_aside(&mut ws).await;
         assert_eq!(run["action"], json!({ "do": "remove", "data": true }));
-        say(ws.as_mut().unwrap(), done(&run["job"].to_string(), true));
+        say(ws.as_mut().unwrap(), done(run["job"].as_str().unwrap(), true));
     });
     assert_eq!(res.status(), 204);
 }
@@ -847,7 +847,7 @@ pub async fn applied(hub: &Hub, ws: &mut Option<Agent>, project: &str, error: Op
 /// Lets the next run succeed and returns its env.
 pub async fn ran(hub: &Hub, ws: &mut Option<Agent>, app: &str) -> Value {
     let run = hear_aside(ws).await;
-    say(ws.as_mut().unwrap(), done(&run["job"].to_string(), true));
+    say(ws.as_mut().unwrap(), done(run["job"].as_str().unwrap(), true));
     until(hub, app, "/latest/status", "succeeded").await;
     run["action"]["env"].clone()
 }
@@ -937,13 +937,13 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     assert!(waits(&app(&hub, &blog_web).await).is_empty());
 
     // Two new passwords whose jobs run in the other order: Postgres gets the newer one, once, and so do the apps.
-    let admin = crate::auth::User { id: count(&hub, "SELECT min(id) FROM users"), admin: true, session: [0; 32], connection: None };
+    let admin = crate::auth::User { id: hub.app.conn().query_row("SELECT id FROM users ORDER BY rowid LIMIT 1", [], |r| r.get(0)).unwrap(), admin: true, session: [0; 32], connection: None };
     let (db_id, tenant_id) = (db.clone(), tenant.clone());
     let (older, newer) = hub
         .app
         .blocking(move |app| {
             let conn = app.conn();
-            let row = crate::deploy::find(&conn, admin, &db_id)?;
+            let row = crate::deploy::find(&conn, &admin, &db_id)?;
             Ok((crate::tenants::regenerate(app, &conn, &row, &tenant_id)?, crate::tenants::regenerate(app, &conn, &row, &tenant_id)?))
         })
         .await
@@ -974,10 +974,10 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     let (res, asked) = applied(&hub, &mut ws, &taken, Some(refusal)).await;
     assert_eq!(asked["tenant"]["name"], "taken");
     let message = read(res).await["error"]["message"].as_str().unwrap().to_owned();
-    assert_eq!(message, format!("infra/db: {refusal} The next apply makes it as taken-{taken}."));
+    assert_eq!(message, format!("infra/db: {refusal} The next apply makes it as taken-{}.", &taken[..8]));
     let (res, asked) = applied(&hub, &mut ws, &taken, None).await;
-    assert_eq!((res.status().as_u16(), &asked["tenant"]["name"]), (202, &json!(format!("taken-{taken}"))));
-    assert_eq!(ran(&hub, &mut ws, &taken_web).await["DB"].as_str().unwrap().split('/').next_back(), Some(format!("taken-{taken}").as_str()));
+    assert_eq!((res.status().as_u16(), &asked["tenant"]["name"]), (202, &json!(format!("taken-{}", &taken[..8]))));
+    assert_eq!(ran(&hub, &mut ws, &taken_web).await["DB"].as_str().unwrap().split('/').next_back(), Some(format!("taken-{}", &taken[..8]).as_str()));
 
     // Its data does not go while other projects keep theirs in it.
     let res = read(hub.call("DELETE", &format!("/api/deploy/apps/{db}"), json!({ "name": "db", "data": true })).await).await;
@@ -994,7 +994,7 @@ async fn each_project_gets_its_own_database_and_redis_number() {
 
     // Redis gives out the numbers 1 to 15.
     for n in 3..=15 {
-        hub.app.conn().execute("INSERT INTO tenants (app_id, redis, done) VALUES (?, ?, 1)", rusqlite::params![cache.parse::<i64>().unwrap(), n]).unwrap();
+        hub.app.conn().execute("INSERT INTO tenants (app_id, redis, done) VALUES (?, ?, 1)", rusqlite::params![cache, n]).unwrap();
     }
     let (full, _) = user("full", "web", json!({ "CACHE": "${infra.cache.REDIS_URL}" })).await;
     assert_eq!(super::code(hub.call("POST", &format!("/api/projects/{full}/apply"), json!({})).await).await, "redis_full");
@@ -1003,7 +1003,7 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     let blog_path = format!("/api/deploy/apps/{blog_web}");
     let (res, ()) = tokio::join!(hub.call("DELETE", &blog_path, json!({ "name": "web" })), async {
         let run = hear_aside(&mut ws).await;
-        say(ws.as_mut().unwrap(), done(&run["job"].to_string(), true));
+        say(ws.as_mut().unwrap(), done(run["job"].as_str().unwrap(), true));
     });
     assert_eq!(res.status(), 204);
     let blog_tenant = list[0]["id"].as_str().unwrap().to_owned();
@@ -1019,13 +1019,13 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     assert_eq!(res.status(), 204);
     assert_eq!(asked["tenant"], json!({ "name": "blog", "mark": blog_mark, "drop": true }));
     let names: Vec<Value> = hub.json("GET", &gone, Value::Null).await.as_array().unwrap().iter().map(|t| t["name"].clone()).collect();
-    assert_eq!(names, [json!("broken"), json!("shop"), json!(format!("taken-{taken}"))], "a refusal that is not one of Postgres keeps the name");
+    assert_eq!(names, [json!("broken"), json!("shop"), json!(format!("taken-{}", &taken[..8]))], "a refusal that is not one of Postgres keeps the name");
 
     // A new project with the old name of a renamed one gets another name.
     // Its app gets another name too: the slug shop-web stays with the renamed project.
     let (again, again_web) = user("shop", "api", json!({ "DB": "${infra.db.DATABASE_URL}" })).await;
     let (_, asked) = applied(&hub, &mut ws, &again, None).await;
-    assert_eq!(asked["tenant"]["name"], format!("shop-{again}"));
+    assert_eq!(asked["tenant"]["name"], format!("shop-{}", &again[..8]));
     ran(&hub, &mut ws, &again_web).await;
 
     // An older deployer cannot make one.
