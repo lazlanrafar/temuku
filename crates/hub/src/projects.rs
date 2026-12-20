@@ -915,6 +915,8 @@ struct Tile {
     id: String,
     name: String,
     icon: String,
+    /// What an app runs, so the list can show its logo.
+    image: Option<String>,
     status: String,
 }
 
@@ -924,8 +926,8 @@ pub fn summaries(app: &App, user: User) -> Result<Vec<Summary>, ApiError> {
     for project in list(&conn, user.viewer(), None)? {
         let apps = deploy::of_project(&conn, project.id)?;
         let pending = apps.iter().filter(|row| row.pending()).count();
-        let mut services: Vec<Tile> = apps.into_iter().map(|a| Tile { id: a.id.to_string(), name: a.name, icon: "app".into(), status: a.status }).collect();
-        services.extend(externals(&conn, app.now(), project.id)?.into_iter().map(|e| Tile { id: e.id.to_string(), name: e.name, icon: e.icon, status: e.status }));
+        let mut services: Vec<Tile> = apps.into_iter().map(|a| Tile { id: a.id.to_string(), name: a.name, icon: "app".into(), image: Some(a.image), status: a.status }).collect();
+        services.extend(externals(&conn, app.now(), project.id)?.into_iter().map(|e| Tile { id: e.id.to_string(), name: e.name, icon: e.icon, image: None, status: e.status }));
         let last_deploy = conn
             .prepare_cached("SELECT max(d.created_at) FROM deploys d JOIN services s ON s.id = d.app_id WHERE s.project_id = ?")?
             .query_row([project.id], |r| r.get(0))?;

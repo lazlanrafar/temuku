@@ -14,6 +14,7 @@
   import ServiceExternalSettings from './service-external-settings.svelte'
   import Form from '../../molecules/form.svelte'
   import Icon from '../../atoms/icon.svelte'
+  import ServiceLogo from '../../molecules/service-logo.svelte'
   import Lazy from '../../molecules/lazy.svelte'
   import Menu from '../../molecules/menu.svelte'
   import Modal from '../../molecules/modal.svelte'
@@ -80,7 +81,7 @@
 
 <header class="grid gap-3 px-4 pt-4 sm:px-8 lg:pt-7">
   <div class="flex items-start gap-3">
-    <span class="text-muted-ink mt-1.5 [&>svg]:size-6"><Icon name={service.icon} /></span>
+    <span class="text-muted-ink mt-1.5 [&>svg]:size-6"><ServiceLogo image={service.app?.image} kind={service.external?.icon} icon={service.icon} /></span>
     <!-- The focus starts here, so that Tab goes on inside the panel. -->
     <h2 class="min-w-0 flex-1 truncate text-2xl font-semibold outline-none" tabindex="-1" title={service.name} {@attach (el) => el.focus({ preventScroll: true })}>{service.name}</h2>
     {#if isAdmin() && app?.current}

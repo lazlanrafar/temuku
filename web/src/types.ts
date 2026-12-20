@@ -165,7 +165,7 @@ export type Ref = { key: string; service: string; service_id: string | null; tar
 export type Change = { what: string; how: 'added' | 'changed' | 'removed'; before: string | null; after: string | null }
 export type ProjectSummary = {
   id: string; server_id: string; name: string; is_shared: boolean
-  services: { id: string; name: string; icon: string; status: string }[]
+  services: { id: string; name: string; icon: string; image?: string | null; status: string }[]
   pending: number; last_deploy: number | null
 }
 export type Project = {

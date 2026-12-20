@@ -6,6 +6,7 @@
   import { isAdmin, store } from '../../../store.svelte'
   import type { ExternalIcon, ProjectSummary } from '../../../types'
   import Icon from '../../atoms/icon.svelte'
+  import ServiceLogo from '../../molecules/service-logo.svelte'
 
   type Props = { projects: ProjectSummary[]; onnew: () => void; showServer?: boolean; view?: 'grid' | 'list' }
   let { projects, onnew, showServer = false, view = 'grid' }: Props = $props()
@@ -23,7 +24,7 @@
 
 {#snippet services(p: ProjectSummary)}
   {#each p.services.slice(0, FEW) as s (s.id)}
-    <li class="bg-tile text-muted-ink grid place-items-center border {view === 'list' ? 'size-7' : 'size-9'}" title={s.name}><Icon name={EXTERNALS[s.icon as ExternalIcon]?.icon ?? 'coolify'} /><span class="sr-only">{s.name}</span></li>
+    <li class="bg-tile text-muted-ink grid place-items-center border {view === 'list' ? 'size-7' : 'size-9'}" title={s.name}><ServiceLogo image={s.image} kind={s.icon} icon={EXTERNALS[s.icon as ExternalIcon]?.icon ?? 'coolify'} /><span class="sr-only">{s.name}</span></li>
   {:else}
     <li class="text-muted-ink text-xs">No services yet</li>
   {/each}

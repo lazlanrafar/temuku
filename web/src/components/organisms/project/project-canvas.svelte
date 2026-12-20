@@ -6,6 +6,7 @@
   import type { Linked } from '../../../types'
   import { isAdmin } from '../../../store.svelte'
   import Icon from '../../atoms/icon.svelte'
+  import ServiceLogo from '../../molecules/service-logo.svelte'
   import AgentProposalMark from '../agent/agent-proposal-mark.svelte'
   import ServiceState from '../service/service-state.svelte'
 
@@ -241,7 +242,7 @@
           style:height="{CARD.h}px"
         >
           <span class="flex items-start gap-3">
-            <span class="text-muted-ink mt-0.5 [&>svg]:size-5"><Icon name={s.icon} /></span>
+            <span class="text-muted-ink mt-0.5 [&>svg]:size-5"><ServiceLogo image={s.app?.image} kind={s.external?.icon} icon={s.icon} /></span>
             <span class="min-w-0 flex-1">
               <span class="block truncate text-base font-semibold" title={s.name}>{s.name}</span>
               {#if s.app?.domains.length}<span class="text-primary block truncate text-sm" title={s.app.domains.join(', ')}>{s.app.domains[0]}</span>{/if}
