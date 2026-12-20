@@ -60,13 +60,13 @@ pub fn render(cfg: &Config, app: &str, job: i64, single: bool, port: u16, spec: 
     };
     let tls = plain.is_some() || cfg.proxy.iter().any(|p| p.tls);
     let mut routers = Map::new();
-    let mut add = |name: String, rule: &str, on: &str, service: &str, priority: u32, middleware: Option<&str>, tls: Option<Value>| {
+    let mut add = |name: String, rule: &str, on: &str, service: &str, priority: u32, middlewares: &[&str], tls: Option<Value>| {
         let mut r = json!({ "rule": rule, "entryPoints": [on], "service": service });
         if priority > 0 {
             r["priority"] = priority.into();
         }
-        if let Some(m) = middleware {
-            r["middlewares"] = json!([m]);
+        if !middlewares.is_empty() {
+            r["middlewares"] = json!(middlewares);
         }
         if let Some(t) = tls {
             r["tls"] = t;
@@ -74,7 +74,8 @@ pub fn render(cfg: &Config, app: &str, job: i64, single: bool, port: u16, spec: 
         routers.insert(format!("temuku-{app}-{name}"), r);
     };
     let service = format!("temuku-{app}");
-    let (retry, https) = (format!("{service}-retry"), format!("{service}-https"));
+    let (retry, https, compress, noindex) = (format!("{service}-retry"), format!("{service}-https"), format!("{service}-compress"), format!("{service}-noindex"));
+    let served: Vec<&str> = [spec.noindex.then_some(&noindex), Some(&compress), Some(&retry)].into_iter().flatten().map(String::as_str).collect();
     let (mut exact, mut wild) = (vec![], vec![]);
     for (i, domain) in spec.domains.iter().enumerate() {
         // A wildcard comes last: its longer rule would else win over the exact name of another app.
@@ -87,9 +88,9 @@ pub fn render(cfg: &Config, app: &str, job: i64, single: bool, port: u16, spec: 
             None if !cfg.cert_resolver.is_empty() && reached.contains(domain) => (format!("Host(`{domain}`)"), 0, json!({ "certResolver": cfg.cert_resolver })),
             None => (format!("Host(`{domain}`)"), 0, json!({})),
         };
-        add(format!("{i}"), &rule, main, &service, priority, Some(&retry), tls.then_some(cert));
+        add(format!("{i}"), &rule, main, &service, priority, &served, tls.then_some(cert));
         if let Some(plain) = plain {
-            add(format!("{i}-http"), &rule, plain, "noop@internal", priority, Some(&https), None);
+            add(format!("{i}-http"), &rule, plain, "noop@internal", priority, &[&https], None);
         }
         if priority == 0 { exact.push(rule) } else { wild.push(rule) }
     }
@@ -97,17 +98,21 @@ pub fn render(cfg: &Config, app: &str, job: i64, single: bool, port: u16, spec: 
     // Just above the route of the wildcard, so that it closes nothing on a name that another app has.
     for (name, hosts, priority) in [("blocked", exact, 100_000), ("blocked-wild", wild, 6)] {
         if !paths.is_empty() && !hosts.is_empty() {
-            add(name.into(), &format!("({}) && ({paths})", hosts.join(" || ")), main, "noop@internal", priority, None, tls.then(|| json!({})));
+            add(name.into(), &format!("({}) && ({paths})", hosts.join(" || ")), main, "noop@internal", priority, &[], tls.then(|| json!({})));
         }
     }
     let proof = format!("Host(`{}`) && Path(`{}`)", proof_host(&spec.domains[0]), proof_path(job));
-    add("proof".into(), &proof, main, "noop@internal", 1_000_000, None, tls.then(|| json!({})));
+    add("proof".into(), &proof, main, "noop@internal", 1_000_000, &[], tls.then(|| json!({})));
     if let Some(plain) = plain {
-        add("proof-http".into(), &proof, plain, "noop@internal", 1_000_000, None, None);
+        add("proof-http".into(), &proof, plain, "noop@internal", 1_000_000, &[], None);
     }
     // An app that stops before its next version starts: hold the requests in the meantime.
     let retry_for = if single { json!({ "attempts": 30, "initialInterval": "500ms" }) } else { json!({ "attempts": 3, "initialInterval": "100ms" }) };
-    let mut middlewares = json!({ &retry: { "retry": retry_for } });
+    // A stream of server-sent events must reach the browser at once, never wait in a compressed buffer.
+    let mut middlewares = json!({ &retry: { "retry": retry_for }, &compress: { "compress": { "excludedContentTypes": ["text/event-stream"] } } });
+    if spec.noindex {
+        middlewares[&noindex] = json!({ "headers": { "customResponseHeaders": { "X-Robots-Tag": "noindex, nofollow, noarchive" } } });
+    }
     if plain.is_some() {
         middlewares[&https] = json!({ "redirectScheme": { "scheme": "https", "permanent": true } });
     }
@@ -272,6 +277,29 @@ mod tests {
         let v: Value = serde_json::from_str(&render(&one, "shop", 1, true, 80, &spec(&["a.test"]), &[])).unwrap();
         assert_eq!(v["http"]["services"]["temuku-shop"]["loadBalancer"]["servers"][0]["url"], "http://temuku-shop-live:80");
         assert!(v["http"]["routers"]["temuku-shop-0"]["tls"].is_null() && v["http"]["routers"]["temuku-shop-0-http"].is_null());
+    }
+
+    #[test]
+    fn compressed_except_events_and_hidden_from_search_only_when_asked() {
+        let cfg = config(&[]).unwrap();
+        let mut spec = spec(&["a.test", "*.c.test"]);
+        let v: Value = serde_json::from_str(&render(&cfg, "shop", 1, false, 80, &spec, &[])).unwrap();
+        let (r, m) = (&v["http"]["routers"], &v["http"]["middlewares"]);
+        for app in ["temuku-shop-0", "temuku-shop-1"] {
+            assert_eq!(r[app]["middlewares"], json!(["temuku-shop-compress", "temuku-shop-retry"]), "{app}");
+        }
+        assert_eq!(m["temuku-shop-compress"], json!({ "compress": { "excludedContentTypes": ["text/event-stream"] } }));
+        assert_eq!(r["temuku-shop-0-http"]["middlewares"], json!(["temuku-shop-https"]));
+        assert!(m["temuku-shop-noindex"].is_null() && r["temuku-shop-proof"]["middlewares"].is_null() && r["temuku-shop-blocked"]["middlewares"].is_null());
+
+        spec.noindex = true;
+        let v: Value = serde_json::from_str(&render(&cfg, "shop", 1, false, 80, &spec, &[])).unwrap();
+        let (r, m) = (&v["http"]["routers"], &v["http"]["middlewares"]);
+        for app in ["temuku-shop-0", "temuku-shop-1"] {
+            assert_eq!(r[app]["middlewares"], json!(["temuku-shop-noindex", "temuku-shop-compress", "temuku-shop-retry"]), "{app}");
+        }
+        assert_eq!(m["temuku-shop-noindex"]["headers"]["customResponseHeaders"], json!({ "X-Robots-Tag": "noindex, nofollow, noarchive" }));
+        assert_eq!(r["temuku-shop-0-http"]["middlewares"], json!(["temuku-shop-https"]));
     }
 
     #[test]

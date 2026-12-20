@@ -56,7 +56,7 @@ export function merge(list: Deploy[], app: DeployApp): Deploy[] {
 export const withEvent = (known: DeployApp | null | undefined, app: DeployApp): DeployApp => ({ ...app, config: app.config ?? known?.config ?? null })
 
 /** The settings as form fields. Lists are one entry per line. An empty number field holds null. */
-export type Draft = Pick<AppSettings, 'port' | 'single' | 'memory_mb' | 'volumes'> & {
+export type Draft = Pick<AppSettings, 'port' | 'single' | 'noindex' | 'memory_mb' | 'volumes'> & {
   domains: string; blocked_paths: string; health_path: string; cpus: number | null
   health_secs: number | null; drain_secs: number | null; stop_secs: number | null
   pre_deploy: string; command: string; restart: Restart['policy']; retries: number | null
@@ -65,7 +65,7 @@ export type Draft = Pick<AppSettings, 'port' | 'single' | 'memory_mb' | 'volumes
 
 export const DEFAULTS: AppSettings = {
   port: null, domains: [], blocked_paths: [], health_path: null, health_secs: 60, single: false, drain_secs: 10, stop_secs: 30, memory_mb: null, milli_cpus: null, volumes: [],
-  pre_deploy: [], command: [], restart: { policy: 'always' }, cron: [],
+  pre_deploy: [], command: [], restart: { policy: 'always' }, cron: [], noindex: false,
 }
 
 export function settingsOf(c: AppConfig): AppSettings {

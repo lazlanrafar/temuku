@@ -45,7 +45,7 @@
 
   const SECTIONS = {
     source: ['name', 'image', 'tag'],
-    network: ['domains', 'port', 'blocked_paths'],
+    network: ['domains', 'port', 'blocked_paths', 'noindex'],
     scale: ['memory_mb', 'milli_cpus'],
     deploy: ['health_path', 'health_secs', 'drain_secs', 'stop_secs', 'single', 'pre_deploy', 'command', 'restart'],
     volumes: ['volumes'],

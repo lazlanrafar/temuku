@@ -41,6 +41,12 @@
       <Input type="number" class="w-32" min="1" max="65535" step="1" placeholder="3000" aria-label="Port inside the container" bind:value={draft.port} />
     </RevealField>
   </SettingBlock>
+  <SettingBlock title="Search engines" note="Asks search engines not to list, follow or keep any page of the app, for a staging copy or an internal tool.">
+    <label class="flex min-h-10 items-center gap-2.5 rounded-lg border px-3">
+      <input type="checkbox" class="accent-primary size-4 shrink-0" bind:checked={draft.noindex} />
+      <span>Hide from search engines</span>
+    </label>
+  </SettingBlock>
 {:else if part === 'paths'}
   <SettingBlock title="Closed paths" note="With everything below it. Other containers on the server still reach them.">
     <ListField bind:value={draft.blocked_paths} icon="lock" add="Close a path" label="New closed path" placeholder="/internal" pattern="/.*" title="Starts with /" />

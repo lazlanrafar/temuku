@@ -123,6 +123,7 @@ export type AppConfig = {
   tag: string | null // the version the next deploy brings
   refs: Ref[]; changes: Change[]
   port: number | null; domains: string[]; blocked_paths: string[]; health_path: string | null; health_secs: number
+  noindex: boolean // every answer says X-Robots-Tag: noindex, nofollow, noarchive
   single: boolean; drain_secs: number; stop_secs: number; memory_mb: number | null; milli_cpus: number | null
   volumes: { name: string; path: string }[]; env_keys: string[]; file_paths: string[]
   pre_deploy: string[]; command: string[]; restart: Restart // commands are arguments, no shell
