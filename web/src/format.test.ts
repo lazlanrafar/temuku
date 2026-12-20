@@ -25,7 +25,7 @@ test('time', () => {
   expect(duration(59)).toBe('59 s')
   expect(duration(3660)).toBe('1 h 1 min')
   expect(duration(90000)).toBe('1 d 1 h')
-  expect(ago(100, 90)).toBe('less than a minute ago')
+  expect(ago(100, 90)).toBe('just now')
 })
 
 test('usage goes project, app, container, then the rest', () => {

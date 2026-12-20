@@ -53,7 +53,7 @@
         <ul class="dots my-4 flex flex-1 flex-wrap content-center items-center justify-center gap-2 rounded-md" aria-label="Services">{@render services(p)}</ul>
         <p class="text-muted-ink flex flex-wrap items-center gap-x-2 text-xs">
           {@render health(p)}
-          {#if p.last_deploy}<span class="ml-auto">Deployed {ago(p.last_deploy, store.now)}</span>{/if}
+          {#if p.last_deploy}<span class="ml-auto whitespace-nowrap">Deployed {ago(p.last_deploy, store.now)}</span>{/if}
         </p>
       </li>
     {/if}

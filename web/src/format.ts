@@ -33,7 +33,7 @@ export function duration(secs: number): string {
 }
 
 export function ago(t: number, now: number): string {
-  return now - t < 60 ? 'less than a minute ago' : `${duration(now - t)} ago`
+  return now - t < 60 ? 'just now' : `${duration(now - t)} ago`
 }
 
 const full = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
