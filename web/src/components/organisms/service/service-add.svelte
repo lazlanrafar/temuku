@@ -16,6 +16,7 @@
   import Form from '../../molecules/form.svelte'
   import RevealField from '../../molecules/reveal-field.svelte'
   import SettingBlock from '../../molecules/setting-block.svelte'
+  import ServiceLogo from '../../molecules/service-logo.svelte'
   import Icon, { type IconName } from '../../atoms/icon.svelte'
   import Modal from '../../molecules/modal.svelte'
   import SearchInput from '../../molecules/search-input.svelte'
@@ -27,10 +28,11 @@
   const server = $derived(project.server_id)
   const base = $derived(`/projects/${encodeURIComponent(project.id)}`)
   type Kind = 'app' | 'database' | ExternalIcon
-  const choices: { key: Kind; label: string; note: string; icon: IconName }[] = [
-    { key: 'app', label: 'Container image', note: 'An app that Temuku deploys', icon: 'image' },
+  // logo: the kind whose logo stands for the choice, as for a linked database.
+  const choices: { key: Kind; label: string; note: string; icon: IconName; logo?: string }[] = [
+    { key: 'app', label: 'Container image', note: 'An app that Temuku deploys', icon: 'image', logo: 'docker' },
     { key: 'database', label: 'Database', note: 'PostgreSQL or Redis, run by Temuku', icon: 'volume' },
-    ...(Object.entries(EXTERNALS) as [ExternalIcon, (typeof EXTERNALS)[ExternalIcon]][]).map(([key, e]) => ({ key, label: e.label, note: 'Runs already, connect it', icon: e.icon })),
+    ...(Object.entries(EXTERNALS) as [ExternalIcon, (typeof EXTERNALS)[ExternalIcon]][]).map(([key, e]) => ({ key, label: e.label, note: 'Runs already, connect it', icon: e.icon, logo: key })),
   ]
   let kind = $state<Kind | null>(null)
   let find = $state('')
@@ -115,7 +117,7 @@
       {#each shown as c (c.key)}
         <li>
           <button class="hover:bg-muted flex min-h-12 w-full items-center gap-3 rounded-md px-3 text-left" onclick={(e) => choose(c.key, e)}>
-            <span class="text-muted-ink"><Icon name={c.icon} /></span>
+            <span class="text-muted-ink"><ServiceLogo kind={c.logo} icon={c.icon} /></span>
             <span class="min-w-0 flex-1">{c.label}<span class="text-muted-ink block text-xs">{c.note}</span></span>
             <span class="text-muted-ink"><Icon name="right" /></span>
           </button>
@@ -147,6 +149,7 @@
                 <li>
                   <label class="hover:bg-muted flex min-h-10 items-center gap-2.5 px-3 py-1">
                     <input type="radio" class="accent-primary size-4 shrink-0" name="{id}-image" value={o.value} bind:group={image} onchange={follow} />
+                    <span class="text-muted-ink"><ServiceLogo image={o.entry.endsWith('*') ? null : o.entry} icon="image" /></span>
                     <code class="min-w-0 flex-1 break-all">{o.entry}</code>
                     {#if o.value !== o.entry}<span class="text-muted-ink text-xs">type the rest</span>{/if}
                   </label>

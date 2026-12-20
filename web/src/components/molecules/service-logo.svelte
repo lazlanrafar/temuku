@@ -4,7 +4,7 @@
 
   /** The logo of what a service runs: from its image name, else what the deployer read in the image, else Docker. A database it only links to shows its kind. */
   let { image = null, runtime = null, kind = null, icon }: { image?: string | null; runtime?: string | null; kind?: string | null; icon: IconName } = $props()
-  const KINDS: Record<string, string> = { postgres: 'postgresql', redis: 'redis', mysql: 'mysql', mongodb: 'mongodb' }
+  const KINDS: Record<string, string> = { postgres: 'postgresql', redis: 'redis', mysql: 'mysql', mongodb: 'mongodb', docker: 'docker' }
   const named = $derived(logoOf(image))
   const logo = $derived((named === LOGOS.docker && runtime && LOGOS[runtime]) || named || (kind && KINDS[kind] ? LOGOS[KINDS[kind]] : null))
 </script>
