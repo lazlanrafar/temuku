@@ -750,6 +750,8 @@ pub fn open(dir: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    // The image has no /tmp: temporary tables and sorts (the migration to CUID2) stay in memory.
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.set_prepared_statement_cache_capacity(64);
     add_cuid(&conn)?;
     migrate(&mut conn)?;
