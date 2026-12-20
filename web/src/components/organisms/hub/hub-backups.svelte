@@ -5,6 +5,7 @@
   import { go } from '../../../router.svelte'
   import type { BackupSettings, GithubRepository } from '../../../types'
   import Button from '../../atoms/button.svelte'
+  import Icon from '../../atoms/icon.svelte'
   import Input from '../../atoms/input.svelte'
   import CopyLine from '../../molecules/copy-line.svelte'
   import Form from '../../molecules/form.svelte'
@@ -21,7 +22,9 @@
   let disconnecting = $state(false)
   /** The repositories of the installation, while the owner picks one. */
   let choices = $state.raw<GithubRepository[]>([])
-  let installation = 0
+  let filter = $state('')
+  const privates = $derived(choices.filter((c) => c.private))
+  const shown = $derived(privates.filter((c) => c.full_name.toLowerCase().includes(filter.trim().toLowerCase())))
   /** Where the owner deletes the App on GitHub, after a disconnect. */
   let appUrl = $state('')
   // GitHub sends the owner back only to an https address of the hub.
@@ -50,16 +53,17 @@
     }
   }
 
-  async function install(id: number, repository?: string) {
+  /** Without an id the hub uses the installation it kept: the list again, or the pick of another repository. */
+  async function install(id?: number, repository?: string) {
     const answer = await api<{ repositories: GithubRepository[]; settings: BackupSettings }>('POST', '/settings/backups/github/installed', { installation_id: id, repository })
-    installation = id
     show(answer.settings)
-    choices = answer.settings.via_app ? [] : answer.repositories
+    choices = repository || (id && answer.settings.via_app) ? [] : answer.repositories
+    filter = ''
   }
 
   async function pick(name: string) {
     error = ''
-    await install(installation, name).catch((e) => (error = message(e)))
+    await install(undefined, name).catch((e) => (error = message(e)))
   }
 
   async function connect() {
@@ -92,31 +96,44 @@
 {#if saved}
   <div class="grid gap-3">
     {#if saved.app}
-      {#if saved.via_app}
-        <p>Backups go to {saved.repository} through the GitHub App {saved.app}.</p>
-      {:else if choices.length}
-        <p>Pick the repository for the backups. Only a private one can hold them.</p>
-        <div class="flex flex-wrap gap-2">
-          {#each choices as choice (choice.full_name)}
-            <Button type="button" disabled={!choice.private} onclick={() => pick(choice.full_name)}>{choice.full_name}{choice.private ? '' : ' (public)'}</Button>
+      {#if choices.length}
+        <!-- Like picking a repository in a deploy service: GitHub says which ones the App reaches, the owner picks here. -->
+        <p>Pick the private repository for the backups.</p>
+        {#if privates.length > 6}<Input bind:value={filter} autocomplete="off" spellcheck="false" placeholder="Search repositories" aria-label="Search repositories" />{/if}
+        <ul class="max-h-72 overflow-y-auto rounded-lg border p-1">
+          {#each shown as choice (choice.full_name)}
+            <li><button type="button" class="menu-item hover:bg-muted" onclick={() => pick(choice.full_name)}>
+              <Icon name="lock" /><span class="truncate">{choice.full_name}</span>
+              {#if choice.full_name === saved.repository}<span class="text-muted-ink ml-auto text-xs">now</span>{/if}
+            </button></li>
+          {:else}
+            <li class="text-muted-ink p-2 text-xs">{privates.length ? 'No repository matches.' : 'The App reaches no private repository.'}</li>
           {/each}
-        </div>
+        </ul>
+        <p class="text-muted-ink text-xs">
+          {#if choices.length > privates.length}{choices.length - privates.length} public, not shown: backups go only to a private one.{/if}
+          Missing one? <a class="link" href={installUrl(saved.app)}>Give the App access to it on GitHub</a>.
+        </p>
+      {:else if saved.via_app}
+        <p>Backups go to {saved.repository} through the GitHub App {saved.app}.</p>
       {:else}
         <p>The GitHub App {saved.app} is made. Install it on the private repository for the backups.</p>
       {/if}
       <div class="flex flex-wrap gap-2">
-        {#if !saved.via_app}<Button variant="primary" href={installUrl(saved.app)}>Install on GitHub</Button>{/if}
+        {#if !saved.via_app && !choices.length}<Button variant="primary" href={installUrl(saved.app)}>Install on GitHub</Button>{/if}
+        {#if saved.via_app && !choices.length}<Form run={() => install()} action="Change repository" />{/if}
+        {#if saved.via_app && choices.length}<Button type="button" onclick={() => (choices = [])}>Cancel</Button>{/if}
         <Button type="button" onclick={() => (disconnecting = true)}>Disconnect GitHub</Button>
       </div>
     {:else}
       <p class="text-muted-ink text-xs">
         {#if https}
-          GitHub makes an App for this hub only, which you then install on one private repository. No token to copy, and no service of Temuku in between.
+          GitHub makes an App for this hub only and asks which repositories it may see. Back here, you pick the one for the backups. No token to copy, and no service of Temuku in between.
         {:else}
           Needs the hub on an https address, which GitHub sends you back to. Use a token instead.
         {/if}
       </p>
-      <Form run={connect} action="Connect GitHub" disabled={!https}>
+      <Form run={connect} action="Connect repository" disabled={!https}>
         <!-- Only for a repository of an organization: a private App can be installed only where it belongs. -->
         {#if https && inOrganization}
           <label class="grid gap-1">
@@ -135,7 +152,7 @@
     {/if}
   </div>
 
-  {#if !saved.via_app}
+  {#if !saved.via_app && !choices.length}
     {#if withToken || saved.set}
       <div class="border-t pt-4">
         <Form run={save} action={saved.set ? 'Save and check' : 'Connect'} done="Checked and saved." disabled={!repository.trim() || !token.trim()}>

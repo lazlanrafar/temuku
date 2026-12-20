@@ -298,7 +298,7 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
     return Response.json({ install_url: '/settings?section=backups&github=installed&installation_id=1&setup_action=install' })
   }
   if (key === 'POST /settings/backups/github/installed') {
-    const repositories = [{ full_name: 'mock/backups', private: true }, { full_name: 'mock/archive', private: true }, { full_name: 'mock/site', private: false }]
+    const repositories = [...['backups', 'archive', 'db-dumps', 'infra', 'notes', 'shop', 'billing', 'old-backups'].map((n) => ({ full_name: `mock/${n}`, private: true })), { full_name: 'mock/site', private: false }]
     if (body.repository) backups = { ...backups, set: true, via_app: true, repository: body.repository, public_key: backups.public_key ?? 'age1mockmockmockmockmockmockmockmockmockmockmockmockmockmockmo' }
     return Response.json({ repositories, settings: backups })
   }

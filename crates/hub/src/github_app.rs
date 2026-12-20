@@ -154,22 +154,25 @@ pub async fn created(State(app): State<Shared>, Extension(user): Extension<User>
 
 #[derive(Deserialize)]
 pub struct Installed {
-    installation_id: i64,
+    /// From GitHub's return; without it, the installation kept before, to pick another repository.
+    installation_id: Option<i64>,
     /// The one the owner picked; without it, the only private repository of the installation.
     repository: Option<String>,
 }
 
 /// GitHub installed the App: the installation is kept once it proves to be one of this hub's App, and its repositories
-/// are shown. One private repository is taken at once; with more the owner picks one.
+/// are shown. Right after an install one private repository is taken at once; with more the owner picks one.
 pub async fn installed(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<Installed>) -> Result<Json<Value>, ApiError> {
     let repository = body.repository.map(|r| r.trim().to_owned());
-    if body.installation_id <= 0 || repository.as_deref().is_some_and(|r| !repository_ok(r)) {
+    if body.installation_id.is_some_and(|id| id <= 0) || repository.as_deref().is_some_and(|r| !repository_ok(r)) {
         return Err(ApiError::bad("invalid_installation", "GitHub's answer cannot be read. Install the App again."));
     }
     app.blocking(move |app| {
         let made = app_key(app, &app.conn())?;
         let (id, key) = made.ok_or_else(|| ApiError::conflict("no_github_app", "Connect GitHub from these settings first."))?;
-        let installation = Installation { id, installation: body.installation_id, key };
+        let kept: Option<i64> = app.conn().query_row("SELECT backup_installation FROM settings", [], |r| r.get(0))?;
+        let installation = body.installation_id.or(kept).ok_or_else(|| ApiError::conflict("not_installed", "Install the GitHub App on GitHub first."))?;
+        let installation = Installation { id, installation, key };
         let jwt = jwt(&installation.key, id, app.now()).map_err(failed)?;
         // Only an installation of this hub's own App answers to its key: a link with somebody else's is refused here.
         match (app.github)("GET", &format!("/app/installations/{}", installation.installation), &jwt, None).map_err(failed)?.0 {
@@ -195,10 +198,12 @@ pub async fn installed(State(app): State<Shared>, Extension(user): Extension<Use
                 Some(_) => return Err(ApiError::bad("public_repository", format!("{name} is public. Backups go only to a private repository."))),
                 None => return Err(ApiError::bad("repository_not_found", format!("The GitHub App may not reach {name}. Give it access to that repository on GitHub."))),
             },
-            None => match repositories.iter().filter(|r| r["private"] == true).collect::<Vec<_>>()[..] {
+            None if body.installation_id.is_some() => match repositories.iter().filter(|r| r["private"] == true).collect::<Vec<_>>()[..] {
                 [one] => one["full_name"].as_str().map(str::to_owned),
                 _ => None,
             },
+            // Only the list, to pick another one.
+            None => None,
         };
         let mut conn = app.conn();
         let tx = conn.transaction()?;

@@ -848,6 +848,7 @@ async fn connects_through_a_github_app_without_a_token() {
     assert_eq!(code(hub.call("POST", "/api/settings/backups/github/start", json!({ "organization": "acme/x" })).await).await, "invalid_organization");
 
     let made = hub.json("POST", "/api/settings/backups/github/created", json!({ "code": "good-code", "state": state })).await;
+    assert_eq!(code(installed(json!({})).await).await, "not_installed", "nothing to list before GitHub installed it");
     assert_eq!(made, json!({ "install_url": "https://github.com/apps/temuku-backups-hub/installations/new" }));
     assert_eq!(code(hub.call("POST", "/api/settings/backups/github/start", json!({})).await).await, "github_app_exists");
     let sealed: Vec<u8> = hub.app.conn().query_row("SELECT backup_app_key FROM settings", [], |r| r.get(0)).unwrap();
@@ -871,6 +872,14 @@ async fn connects_through_a_github_app_without_a_token() {
         "Backups: the GitHub App temuku-backups-hub was made (by admin)",
         "Backups: they now go to the GitHub repository acme/backups through the GitHub App (by admin)",
     ]);
+
+    // Later the list comes again from the kept installation, and another pick is taken without GitHub's return.
+    let again = hub.json("POST", "/api/settings/backups/github/installed", json!({})).await;
+    assert_eq!((&again["repositories"], &again["settings"]["repository"]), (&done["repositories"], &json!("acme/backups")));
+    assert_eq!(hub.messages().len(), 2, "listing changes nothing");
+    assert_eq!(code(installed(json!({ "repository": "acme/open" })).await).await, "public_repository");
+    let picked = hub.json("POST", "/api/settings/backups/github/installed", json!({ "repository": "acme/backups" })).await;
+    assert_eq!(picked["settings"]["repository"], "acme/backups");
 
     // Neither the private key nor GitHub's secrets are in any answer.
     let (_, token) = connection(&hub, "bot", &["read"], Value::Null).await;
