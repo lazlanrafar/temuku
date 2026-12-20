@@ -1,10 +1,11 @@
 <script lang="ts">
   import { untrack, type Snippet } from 'svelte'
-  import { api } from '../../api'
+  import { api, message } from '../../api'
   import Button from '../../components/atoms/button.svelte'
   import Input from '../../components/atoms/input.svelte'
   import Form from '../../components/molecules/form.svelte'
   import Modal from '../../components/molecules/modal.svelte'
+  import SettingBlock from '../../components/molecules/setting-block.svelte'
   import CopyLine from '../../components/molecules/copy-line.svelte'
   import SettingsTabs from '../../components/molecules/settings-tabs.svelte'
   import Icon from '../../components/atoms/icon.svelte'
@@ -20,10 +21,32 @@
   const path = $derived(`/projects/${encodeURIComponent(project.id)}`)
   const server = $derived(store.servers?.find((s) => s.id === project.server_id))
   let name = $state(untrack(() => project.name))
-  let lends = $state(untrack(() => project.is_shared))
+  let renaming = $state(false)
+  let sharing = $state(false)
+  let failed = $state('')
   let deleting = $state(false)
   let typed = $state('')
 
+  // A field opened by its button takes the keyboard at once.
+  const focus = (el: HTMLElement) => el.focus()
+  async function rename() {
+    replace(await api<Project>('PATCH', path, { name: name.trim() }))
+    renaming = false
+    await loadProjects()
+  }
+  /** Saved as soon as it is switched; a refusal puts the switch back. */
+  async function share(box: HTMLInputElement) {
+    ;[sharing, failed] = [true, '']
+    try {
+      replace(await api<Project>('PATCH', path, { is_shared: box.checked }))
+      await loadProjects()
+    } catch (e) {
+      failed = message(e)
+      box.checked = project.is_shared
+    } finally {
+      sharing = false
+    }
+  }
   async function remove() {
     await api('DELETE', path, { name: typed })
     await loadProjects()
@@ -37,32 +60,41 @@
 </script>
 
 {#snippet general()}
-  <Form run={async () => (replace(await api<Project>('PATCH', path, { name: name.trim() })), loadProjects())} action="Rename" done={name.trim() === project.name ? 'Saved.' : ''} disabled={!name.trim() || name.trim() === project.name}>
-    <label class="grid gap-1">
-      <span>Name</span>
-      <Input bind:value={name} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="a-z, 0-9 and dashes inside" maxlength={20} autocomplete="off" autocapitalize="off" spellcheck="false" />
-      <span class="text-muted-ink text-xs">Apps that exist keep their host names.</span>
-    </label>
-    <div class="grid gap-1">
-      <span>Project ID</span>
-      <CopyLine text={project.id} label="Project ID" />
-    </div>
-  </Form>
+  <SettingBlock title="Name" note="Apps that exist keep their host names.">
+    {#if renaming}
+      <Form run={rename} action="Rename" disabled={!name.trim() || name.trim() === project.name}>
+        <Input bind:value={name} required pattern="[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="a-z, 0-9 and dashes inside" maxlength={20} aria-label="Name" {@attach focus} autocomplete="off" autocapitalize="off" spellcheck="false" />
+        {#snippet extra()}<Button type="button" onclick={() => ((renaming = false), (name = project.name))}>Cancel</Button>{/snippet}
+      </Form>
+    {:else}
+      <div class="flex min-h-10 items-center gap-2.5 rounded-lg border py-1 pr-1 pl-3">
+        <span class="min-w-0 flex-1 truncate">{project.name}</span>
+        <Button size="sm" variant="ghost" type="button" onclick={() => ((name = project.name), (renaming = true))}>Rename</Button>
+      </div>
+    {/if}
+  </SettingBlock>
+  <SettingBlock title="Project ID">
+    <CopyLine text={project.id} label="Project ID" />
+  </SettingBlock>
 {/snippet}
 {#snippet shared()}
   <ServiceVariables of="shared" name="shared" keys={project.shared?.keys ?? []} refs={project.shared?.refs ?? []} offers={offers(project, 'shared')} save={async (set, remove) => replace(await api<Project>('PUT', `${path}/shared`, { set, remove }))} load={() => api<{ env: Record<string, string> }>('GET', `${path}/shared/env`).then((r) => r.env)} />
 {/snippet}
 {#snippet place()}
-  <p>{server?.name ?? 'Unknown server'}. <a class="link" href={serverHref(project.server_id, 'deploy')}>Deployer of this server</a></p>
-  <Form run={async () => (replace(await api<Project>('PATCH', path, { is_shared: lends })), loadProjects())} action="Save" done={lends === project.is_shared ? 'Saved.' : ''} disabled={lends === project.is_shared}>
-    <div class="grid gap-1">
-      <label class="flex items-start gap-2.5">
-        <input type="checkbox" class="accent-primary mt-0.5 size-4 shrink-0" bind:checked={lends} />
-        <span>Share the services of this project</span>
-      </label>
-      <span class="text-muted-ink text-xs">Other projects on {server?.name ?? 'this server'} can then use them, as {'${'}{project.name}.SERVICE.KEY{'}'}. It stays shared while one of them does.</span>
+  <SettingBlock title="Server">
+    <div class="flex min-h-10 items-center gap-2.5 rounded-lg border py-1 pr-1 pl-3">
+      <span class="text-muted-ink"><Icon name="server" /></span>
+      <span class="min-w-0 flex-1 truncate">{server?.name ?? 'Unknown server'}</span>
+      <Button size="sm" variant="ghost" href={serverHref(project.server_id, 'deploy')}>Deployer</Button>
     </div>
-  </Form>
+  </SettingBlock>
+  <SettingBlock title="Share services" note="Other projects on {server?.name ?? 'this server'} can use them, as {'${'}{project.name}.SERVICE.KEY{'}'}. It stays shared while one of them does.">
+    <label class="flex min-h-10 items-center gap-2.5 rounded-lg border px-3 py-1">
+      <span class="min-w-0 flex-1">{project.is_shared ? 'Shared' : 'Not shared'}</span>
+      <input type="checkbox" class="accent-primary size-4 shrink-0" checked={project.is_shared} disabled={sharing} onchange={(e) => share(e.currentTarget)} aria-label="Share the services of this project" />
+    </label>
+    {#if failed}<p role="alert" class="alert">{failed}</p>{/if}
+  </SettingBlock>
 {/snippet}
 {#snippet danger()}
   {@const services = [...project.apps.map((a) => ({ id: a.id, name: a.name, icon: appIcon(a), note: a.managed ? `${EXTERNALS[a.managed].label}, run by Temuku` : 'App' })), ...project.externals.map((e) => ({ id: e.id, name: e.name, icon: EXTERNALS[e.icon].icon, note: `${EXTERNALS[e.icon].label}, outside of Temuku` }))]}
