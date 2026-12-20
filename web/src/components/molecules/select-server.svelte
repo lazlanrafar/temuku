@@ -39,7 +39,7 @@
       <span class="bg-bg grid size-8 shrink-0 place-items-center rounded-lg border"><Icon name={current ? 'server' : 'list'} /></span>
       {#if !small}
         <span class="grid min-w-0 flex-1 text-xs">
-          <span class="truncate font-medium" title={current?.name}>{current?.name ?? 'All servers'}</span>
+          <span class="truncate text-sm font-medium" title={current?.name}>{current?.name ?? 'All servers'}</span>
           <span class="text-muted-ink flex min-w-0 items-center gap-1.5">
             <StatusMark status={current?.status ?? (!servers.length ? 'pending' : online === servers.length ? 'online' : online ? 'pending' : 'offline')} />
             <span class="truncate" title={status}>{status}</span>

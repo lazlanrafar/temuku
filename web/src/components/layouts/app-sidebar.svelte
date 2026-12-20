@@ -24,7 +24,7 @@
   {#if folded}<div class="my-2"></div>{:else}<p class="text-muted-ink mt-4 flex h-8 items-center truncate px-2 text-xs font-medium" title={label}>{label}</p>{/if}
 {/snippet}
 
-<nav class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] content-start gap-1 overflow-y-auto p-2" aria-label="Main">
+<nav class="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)] content-start gap-px overflow-y-auto p-2" aria-label="Main">
   {@render link('/', 'Servers', 'server', path === '/' || path === '/servers')}
   {#if store.deploys}{@render link('/projects', 'Projects', 'canvas')}{/if}
   {#if store.agents}{@render link('/agents', 'AI agents', 'agent', !!agentsRoute(path), store.proposals.length)}{/if}
