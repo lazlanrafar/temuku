@@ -40,18 +40,19 @@
 /* theme.js sets data-theme before the first paint, from the saved choice or the system. */
 :root[data-theme='dark'] {
   color-scheme: dark;
-  --c-bg: #0a0a0a;
-  --c-card: #171717;
-  --c-tile: #1f1f1f;
-  --c-muted: #262626;
+  /* Black page and side bar, cards a step lighter, as in Vercel's dashboard. */
+  --c-bg: #000000;
+  --c-card: #0a0a0a;
+  --c-tile: #1a1a1a;
+  --c-muted: #1f1f1f;
   --c-muted-ink: #a1a1a1;
-  --c-line: rgb(255 255 255 / 0.1);
-  --c-field: rgb(255 255 255 / 0.15);
+  --c-line: rgb(255 255 255 / 0.12);
+  --c-field: rgb(255 255 255 / 0.14);
   --c-ring: #737373;
-  --c-ink: #fafafa;
+  --c-ink: #ededed;
   --c-primary: #e5e5e5;
   --c-on-primary: #171717;
-  --c-sidebar: #171717;
+  --c-sidebar: #000000;
   --c-ok: #5fc299;
   --c-warn: #e5ac5c;
   --c-bad: #ff6467;
