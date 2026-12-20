@@ -117,9 +117,16 @@ try {
     await p.goto(`/projects/${project}`)
     await p.getByRole('main').getByRole('button', { name: 'Add', exact: true }).click()
     await dialog().getByRole('button', { name: /Container image/ }).click()
-    await dialog().getByLabel(/^Image/).fill(`${SAMPLE}:v1`)
+    // The playground allows localhost:5000/acme/*: picking it opens the field for the rest of the name.
+    await dialog().getByRole('radio', { name: /acme\/\*/ }).check()
+    await dialog().getByLabel('Image', { exact: true }).fill(`${SAMPLE}:v1`)
     await dialog().getByLabel(/^Name/).fill(name!)
-    if (domain) await dialog().getByLabel(/^Domains/).fill(domain)
+    if (domain) {
+      await dialog().getByRole('button', { name: 'Domain', exact: true }).click()
+      await dialog().getByLabel('New domain').fill(domain)
+      await dialog().getByLabel('New domain').press('Enter')
+    }
+    await dialog().getByRole('button', { name: 'Port', exact: true }).click()
     await dialog().getByLabel(/^Port inside/).fill('8080')
     await dialog().getByRole('button', { name: 'Add app' }).click()
     await until(`app ${name}`, 10, () => app(name!))

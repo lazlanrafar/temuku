@@ -19,16 +19,19 @@
 {#snippet note(text: string)}<span class="text-muted-ink text-xs">{text}</span>{/snippet}
 
 {#if part === 'basic'}
-  <label class="grid gap-1">
-    <span>Domains</span>
-    <Textarea rows={2} bind:value={draft.domains} placeholder="shop.example.com" autocapitalize="off" spellcheck="false"></Textarea>
-    {@render note('One per line. Point each one at this server first, then the certificate comes by itself.')}
-  </label>
-  <label class="grid content-start gap-1">
-    <span>Port inside the container</span>
-    <Input type="number" min="1" max="65535" step="1" placeholder="3000" bind:value={draft.port} />
-    {@render note('Empty for a worker that serves nothing.')}
-  </label>
+  <SettingBlock title="Domains" note="Point each one at this server first, then the certificate comes by itself.">
+    <ListField bind:value={draft.domains} icon="network" add="Domain" label="New domain" placeholder="shop.example.com" pattern="(\*\.)?([a-z0-9]([a-z0-9\-]*[a-z0-9])?\.)+[a-z0-9]([a-z0-9\-]*[a-z0-9])?" title="Lower case, like shop.example.com" />
+  </SettingBlock>
+  <SettingBlock title="Port" note="The port the app listens on inside the container. None for a worker that serves nothing.">
+    <RevealField add="Port" filled={!!draft.port}>
+      <Input type="number" class="w-32" min="1" max="65535" step="1" placeholder="3000" aria-label="Port inside the container" bind:value={draft.port} />
+    </RevealField>
+  </SettingBlock>
+  <SettingBlock title="Health check" note="A page that answers well when the app is ready. Without one, it only has to accept connections.">
+    <RevealField add="Health check path" filled={!!draft.health_path.trim()}>
+      <Input bind:value={draft.health_path} pattern="/.*" title="Starts with /" maxlength={200} placeholder="/health" aria-label="Health check path" autocomplete="off" autocapitalize="off" spellcheck="false" />
+    </RevealField>
+  </SettingBlock>
 {:else if part === 'network'}
   <SettingBlock title="Public domains" note="Point each one at this server first, then the certificate comes by itself.">
     <ListField bind:value={draft.domains} icon="network" add="Custom domain" label="New domain" placeholder="shop.example.com" />
