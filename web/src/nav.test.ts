@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { byTrouble, highest, openAlerts, projectRoute, serverRoute, serviceHref, switchHref } from './nav'
 import type { DiskItem, ServerSummary } from './types'
-import { bucket, chartStart, spread, storage, topApps } from './usage'
+import { bucket, chartStart, spread, storage, tipAt, topApps } from './usage'
 
 const server = (id: string, over: Partial<ServerSummary> = {}): ServerSummary => ({
   id, name: id, status: 'online', last_seen: 1, created_at: 1, agent_version: '1', outdated: false,
@@ -80,4 +80,11 @@ test('buckets keep holes, labels keep apart', () => {
   expect(bucket([{ t: 0, v: 2 }, { t: 5, v: 4 }, { t: 25, v: 9 }, { t: 99, v: 1 }], 'v', 0, 10, 3)).toEqual([3, null, 9])
   expect(spread([50, 52, 10], 10, 0, 60)).toEqual([50, 60, 10])
   expect(spread([58, 59], 10, 0, 60)).toEqual([50, 60])
+})
+
+test('a chart tooltip sits beside the point, flips at the edge and stays in the plot', () => {
+  expect(tipAt(10, 50, 100, 40, 300, 130)).toEqual({ left: 22, top: 30 })
+  expect(tipAt(250, 5, 100, 40, 300, 130)).toEqual({ left: 138, top: 0 })
+  expect(tipAt(150, 120, 200, 40, 300, 130)).toEqual({ left: 50, top: 68 })
+  expect(tipAt(150, 20, 200, 40, 300, 130)).toEqual({ left: 50, top: 32 })
 })

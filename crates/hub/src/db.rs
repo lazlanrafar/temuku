@@ -1,6 +1,6 @@
 //! SQLite schema, rollups and retention. Times are unix seconds of the hub's clock.
 use rusqlite::{params, Connection};
-use std::{fs, os::unix::fs::PermissionsExt, path::{Path, PathBuf}};
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 pub const HOUR: i64 = 3600;
 pub const DAY: i64 = 24 * HOUR;
@@ -124,7 +124,7 @@ CREATE INDEX alerts_waiting ON alerts (id) WHERE (open_state = 0 OR (resolved_at
 INSERT INTO alerts (server_id, kind, message, opened_at, open_state)
 SELECT a.server_id, a.kind,
   s.name || ': ' || CASE a.kind WHEN 'offline' THEN 'offline' WHEN 'mem' THEN 'memory over the limit' ELSE a.kind || ' over the limit' END
-    || ' (opened before the update of Ronda).',
+    || ' (opened before the update).',
   a.since + CASE a.kind WHEN 'cpu' THEN 600 WHEN 'mem' THEN 120 WHEN 'offline' THEN s.offline_secs ELSE 0 END,
   (SELECT iif(telegram_token <> '' AND telegram_chat_id <> '', 1, 2) FROM settings)
 FROM alerts_v1 a JOIN servers s ON s.id = a.server_id WHERE a.open = 1;
@@ -523,24 +523,12 @@ CREATE TABLE passkeys (
 CREATE INDEX passkeys_user ON passkeys (user_id);
 "];
 
-/// A hub that ran as Ronda (before v0.5) keeps its file name: the old hub may still have it open during the update,
-/// and a hub that misses its data would make the next visitor the admin.
-fn file(dir: &Path) -> Result<PathBuf, String> {
-    let (old, new) = (dir.join("ronda.db"), dir.join("temuku.db"));
-    match (old.try_exists(), new.try_exists()) {
-        (Ok(true), Ok(true)) => Err(format!("{} holds both ronda.db and temuku.db. Move the one you do not need to another folder.", dir.display())),
-        (Ok(true), Ok(false)) => Ok(old),
-        (Ok(false), Ok(_)) => Ok(new),
-        (Err(e), _) | (_, Err(e)) => Err(format!("cannot read {}: {e}", dir.display())),
-    }
-}
-
 pub fn open(dir: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     if !dir.exists() {
         fs::create_dir_all(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
-    let path = file(dir)?;
+    let path = dir.join("temuku.db");
     let mut conn = Connection::open(&path)?;
     // The WAL files inherit this mode. The file holds the Telegram token and the TOTP secret.
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;

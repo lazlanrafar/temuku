@@ -10,26 +10,6 @@ BIN=/usr/local/bin/temuku-hub
 CONF=/etc/temuku/hub.env
 DATA=/var/lib/temuku
 UNIT=/etc/systemd/system/temuku-hub.service
-# The names from before v0.5, when the app was called Ronda.
-OLD_BIN=/usr/local/bin/ronda-hub
-OLD_CONF=/etc/ronda/hub.env
-OLD_DATA=/var/lib/ronda
-OLD_UNIT=/etc/systemd/system/ronda-hub.service
-
-remove_old() {
-  systemctl disable --now ronda-hub 2>/dev/null || true
-  rm -f "$OLD_UNIT" "$OLD_BIN" "$OLD_CONF"
-  rmdir /etc/ronda 2>/dev/null || true
-}
-
-# Puts the data back and starts the old hub again.
-back() {
-  [ -f "$OLD_UNIT" ] || return 0
-  systemctl disable -q --now temuku-hub 2>/dev/null || true
-  if [ ! -e "$OLD_DATA" ] && [ -d "$DATA" ]; then mv "$DATA" "$OLD_DATA"; chown -R ronda:ronda "$OLD_DATA"; fi
-  systemctl start ronda-hub && echo "temuku: the old ronda-hub runs again" >&2
-}
-
 die() { echo "temuku: $*" >&2; exit 1; }
 
 main() {
@@ -51,20 +31,15 @@ main() {
     systemctl disable --now temuku-hub 2>/dev/null || true
     rm -f "$UNIT" "$BIN" "$CONF"
     rmdir /etc/temuku 2>/dev/null || true
-    remove_old
     systemctl daemon-reload
-    [ -d "$DATA" ] || DATA=$OLD_DATA
     echo "temuku: hub removed. Its data is still in $DATA, delete it yourself if you no longer need it."
     return
   fi
 
-  saved=$CONF
-  if [ -f "$OLD_UNIT" ] && [ -f "$OLD_CONF" ]; then saved=$OLD_CONF; fi
-  if [ -f "$saved" ]; then
-    [ -n "$url" ] || url=$(sed -n 's/^[A-Z]*_PUBLIC_URL=//p' "$saved")
-    [ -n "$listen" ] || listen=$(sed -n 's/^[A-Z]*_LISTEN=//p' "$saved")
+  if [ -f "$CONF" ]; then
+    [ -n "$url" ] || url=$(sed -n 's/^TEMUKU_PUBLIC_URL=//p' "$CONF")
+    [ -n "$listen" ] || listen=$(sed -n 's/^TEMUKU_LISTEN=//p' "$CONF")
   fi
-  if [ -e "$OLD_DATA" ] && [ -e "$DATA" ]; then die "both $OLD_DATA and $DATA exist. Move the one you do not need somewhere else, then run this again"; fi
   listen=${listen:-127.0.0.1:8090}
   case "$url" in
     *[!A-Za-z0-9:/._-]*) die "the address has unexpected characters" ;;
@@ -92,13 +67,6 @@ main() {
   "$tmp/hub" --version >/dev/null || die "the hub does not run on this machine"
 
   id temuku >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir "$DATA" --shell /usr/sbin/nologin temuku
-  if [ -d "$OLD_DATA" ]; then
-    # From here on every failure puts the old hub back.
-    trap 'rm -rf "$tmp"; back' EXIT
-    [ ! -f "$OLD_UNIT" ] || systemctl stop ronda-hub
-    mv "$OLD_DATA" "$DATA"
-    chown -R temuku:temuku "$DATA"
-  fi
   install -d -m 700 -o temuku -g temuku "$DATA"
   mkdir -p /etc/temuku
   printf 'TEMUKU_PUBLIC_URL=%s\nTEMUKU_LISTEN=%s\nTEMUKU_DATA_DIR=%s\n' "$url" "$listen" "$DATA" > "$tmp/env"
@@ -148,9 +116,6 @@ U
     [ "$tries" -lt 15 ] || die "the hub did not start, see: journalctl -u temuku-hub"
     sleep 1
   done
-  trap 'rm -rf "$tmp"' EXIT
-  remove_old
-  systemctl daemon-reload
   echo "temuku: $("$BIN" --version) runs on $listen. Point your https proxy for $url at it."
   # The hub writes it at the start while it has no user; give a fresh hub a moment.
   for _ in 1 2 3; do [ -f "$DATA/setup-code" ] || sleep 1; done

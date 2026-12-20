@@ -27,6 +27,8 @@
     title: string
     /** Muted before the title. The server by default. */
     parent?: string
+    /** In place of the parent and the title: switchers that name them. */
+    crumbs?: Snippet
     /** The content fills what is below the top bar, without padding, for a canvas. */
     full?: boolean
     /** The right end of the top bar. */
@@ -38,7 +40,7 @@
     second?: Snippet
     children: Snippet
   }
-  let { current, title, parent = current?.name, full = false, search, tools, logout, second, children }: Props = $props()
+  let { current, title, parent = current?.name, crumbs, full = false, search, tools, logout, second, children }: Props = $props()
   let drawer = $state<HTMLDialogElement>()
   function fold() {
     folded = !folded
@@ -67,7 +69,7 @@
 </script>
 
 <aside class="bg-sidebar safe-top fixed inset-y-0 left-0 z-20 hidden flex-col border-r transition-[width] duration-200 lg:flex {folded ? 'w-12' : 'w-64'}">
-  <div class="grid h-14 shrink-0 items-center px-1.5 {folded ? 'justify-center' : ''}"><SelectServer {current} small={folded} /></div>
+  <div class="grid h-14 shrink-0 items-center px-1.5 {folded ? 'justify-center' : ''}"><SelectServer {current} look={folded ? 'icon' : 'row'} /></div>
   <AppSidebar {current} {folded} />
 </aside>
 <!-- Small screens get the same navigation in a drawer. A modal dialog traps the focus and closes on Escape. -->
@@ -92,10 +94,12 @@
         <Button variant="icon" class="-ml-2 lg:hidden" aria-label="Open menu" onclick={() => drawer?.showModal()}><Icon name="sidebar" /></Button>
         <Button variant="icon" class="max-lg:hidden" aria-label={folded ? 'Open the side bar' : 'Fold the side bar'} onclick={fold}><Icon name="sidebar" /></Button>
         <span class="bg-line mr-2 ml-1 h-4 w-px shrink-0" aria-hidden="true"></span>
-        <p class="flex min-w-0 gap-1.5 pr-2 font-medium">
+        <div class="flex min-w-0 gap-1.5 pr-2 font-medium">
+          {#if crumbs}{@render crumbs()}{:else}
           {#if parent}<span class="text-muted-ink truncate max-sm:hidden" title={parent}>{parent}</span><span class="text-muted-ink max-sm:hidden" aria-hidden="true">/</span>{/if}
           <span class="truncate">{title}</span>
-        </p>
+          {/if}
+        </div>
       </div>
       <div class="flex justify-center">{@render search()}</div>
       <div class="flex items-center justify-end gap-1">{@render tools()}<UserMenu {logout} /></div>

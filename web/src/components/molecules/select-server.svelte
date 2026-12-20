@@ -1,6 +1,6 @@
 <script lang="ts">
   import { mutedText } from '../../alerts'
-  import { byTrouble, highest, statusText, switchHref } from '../../nav'
+  import { byTrouble, highest, serverHref, statusText, switchHref } from '../../nav'
   import { route } from '../../router.svelte'
   import { isAdmin, store } from '../../store.svelte'
   import type { ServerSummary } from '../../types'
@@ -9,8 +9,8 @@
   import SearchInput from './search-input.svelte'
   import StatusMark from '../atoms/status-mark.svelte'
 
-  /** small: only the icon, for the folded side bar. */
-  let { current, small = false }: { current: ServerSummary | undefined; small?: boolean } = $props()
+  /** icon: only the icon, for the folded side bar. crumb: the muted name in the breadcrumb of a project, leading to the projects of a server. */
+  let { current, look = 'row' }: { current: ServerSummary | undefined; look?: 'row' | 'icon' | 'crumb' } = $props()
 
   const FILTER_FROM = 8
   let filter = $state('')
@@ -31,23 +31,27 @@
   bottom={isAdmin() ? add : undefined}
   label="Switch server, now {current?.name ?? 'All servers'}, {status}"
   onopen={() => (filter = '')}
-  variant="row"
+  variant={look === 'crumb' ? 'crumb' : 'row'}
   panelClass="left-0 w-[16.5rem]"
 >
   {#snippet button()}
-    <span class="flex min-w-0 items-center gap-2 {small ? '' : 'p-1.5'}">
-      <span class="bg-bg grid size-8 shrink-0 place-items-center rounded-lg border"><Icon name={current ? 'server' : 'list'} /></span>
-      {#if !small}
-        <span class="grid min-w-0 flex-1 text-xs">
-          <span class="truncate text-sm font-medium" title={current?.name}>{current?.name ?? 'All servers'}</span>
-          <span class="text-muted-ink flex min-w-0 items-center gap-1.5">
-            <StatusMark status={current?.status ?? (!servers.length ? 'pending' : online === servers.length ? 'online' : online ? 'pending' : 'offline')} />
-            <span class="truncate" title={status}>{status}</span>
+    {#if look === 'crumb'}
+      <span class="text-muted-ink truncate" title={current?.name}>{current?.name ?? 'All servers'}</span>
+    {:else}
+      <span class="flex min-w-0 items-center gap-2 {look === 'icon' ? '' : 'p-1.5'}">
+        <span class="bg-bg grid size-8 shrink-0 place-items-center rounded-lg border"><Icon name={current ? 'server' : 'list'} /></span>
+        {#if look !== 'icon'}
+          <span class="grid min-w-0 flex-1 text-xs">
+            <span class="truncate text-sm font-medium" title={current?.name}>{current?.name ?? 'All servers'}</span>
+            <span class="text-muted-ink flex min-w-0 items-center gap-1.5">
+              <StatusMark status={current?.status ?? (!servers.length ? 'pending' : online === servers.length ? 'online' : online ? 'pending' : 'offline')} />
+              <span class="truncate" title={status}>{status}</span>
+            </span>
           </span>
-        </span>
-        <span class="text-muted-ink"><Icon name="updown" /></span>
-      {/if}
-    </span>
+          <span class="text-muted-ink"><Icon name="updown" /></span>
+        {/if}
+      </span>
+    {/if}
   {/snippet}
 
   {#snippet top()}
@@ -69,7 +73,7 @@
   {#each shown as s (s.id)}
     {@const top = highest(s)}
     <a
-      href={switchHref(s.id, route.current.path, route.current.query)}
+      href={look === 'crumb' ? serverHref(s.id, 'deploy') : switchHref(s.id, route.current.path, route.current.query)}
       role="menuitemradio"
       aria-checked={s.id === current?.id}
       tabindex="-1"

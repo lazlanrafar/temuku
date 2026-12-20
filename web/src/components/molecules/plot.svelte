@@ -6,8 +6,8 @@
   import { untrack } from 'svelte'
   import uPlot from 'uplot'
   import 'uplot/dist/uPlot.min.css'
-  import { axisTime } from '../../format'
-  import { spread } from '../../usage'
+  import { axisTime, dateTime } from '../../format'
+  import { spread, tipAt } from '../../usage'
 
   type Props = {
     label: string
@@ -32,6 +32,45 @@
   let {
     label, times, columns, lines, from, to, format, max, limit, binary = false, sync, big = false, mark, focus = null, hover = $bindable(null),
   }: Props = $props()
+
+  let plot: uPlot | undefined
+  /** The arrow keys moved the point, not the pointer. */
+  let keyed = false
+  /** The hovered point and the plot area, in px of the wrapper, while the pointer or the keyboard is on this chart. Synced charts get none. */
+  let tip = $state<{ x: number; y: number; left: number; top: number; width: number; height: number } | null>(null)
+  let tipWidth = $state(0)
+  let tipHeight = $state(0)
+  const at = $derived(hover ?? times.length - 1)
+  const rows = $derived([
+    ...lines.map((l, i) => ({ name: l.name ?? '', color: l.color, dash: l.dash ?? [], value: columns[i]?.[at] ?? null })),
+    ...(limit === undefined ? [] : [{ name: 'Limit', color: '--c-ink', dash: [2, 4], value: limit }]),
+  ])
+  const text = $derived(times[at] === undefined ? 'No data' : `${dateTime(times[at])}: ${rows.map((r) => `${r.name} ${r.value === null ? 'no data' : format(r.value)}`).join(', ')}`)
+  const place = $derived(tip && tipAt(tip.x, tip.y, tipWidth, tipHeight, tip.width, tip.height))
+
+  function track(u: uPlot) {
+    hover = u.cursor.left! < 0 ? null : (u.cursor.idx ?? null)
+    if (u.cursor.event) keyed = false
+    const i = hover
+    if (i === null || (!u.cursor.event && !keyed)) return void (tip = null)
+    const ys = columns.flatMap((c) => (c[i] == null ? [] : [u.valToPos(c[i], 'y')]))
+    const { offsetLeft: left, offsetTop: top, clientWidth: width, clientHeight: height } = u.over
+    tip = { x: u.valToPos(times[i]!, 'x'), y: ys.length ? Math.min(...ys) : 0, left, top, width, height }
+  }
+
+  function key(e: KeyboardEvent) {
+    const last = times.length - 1
+    const to = hover === null && e.key.startsWith('Arrow') ? last : { ArrowLeft: at - 1, ArrowRight: at + 1, Home: 0, End: last, Escape: -1 }[e.key]
+    if (!plot || to === undefined || last < 0) return
+    e.preventDefault()
+    keyed = to >= 0
+    point(keyed ? Math.min(Math.max(to, 0), last) : -1)
+  }
+
+  /** Puts the point on index `i`, or takes it away for -1. */
+  function point(i: number) {
+    plot?.setCursor(i < 0 ? { left: -10, top: -10 } : { left: plot.valToPos(times[i]!, 'x'), top: 0 })
+  }
 
   function draw(el: HTMLElement) {
     const css = (name: string) => getComputedStyle(el).getPropertyValue(name)
@@ -144,7 +183,7 @@
           ),
         ],
         hooks: {
-          setCursor: [(u) => (hover = u.cursor.left! < 0 ? null : (u.cursor.idx ?? null))],
+          setCursor: [track],
           draw: [drawLimit, drawMarks],
         },
       },
@@ -152,22 +191,54 @@
       el,
     )
     // New data must not rebuild the plot. A caller whose lines change wraps it in {#key}.
-    const plot = untrack(build)
-    $effect(() => plot.setData([times, ...columns] as uPlot.AlignedData))
-    $effect(() => plot.setSeries(focus === null ? null : focus + 1, { focus: true }))
+    plot = untrack(build)
+    const u = plot
+    $effect(() => u.setData([times, ...columns] as uPlot.AlignedData))
+    $effect(() => u.setSeries(focus === null ? null : focus + 1, { focus: true }))
 
-    const resize = new ResizeObserver(() => plot.setSize(size()))
+    const resize = new ResizeObserver(() => u.setSize(size()))
     resize.observe(el)
-    const repaint = () => plot.redraw()
+    const repaint = () => u.redraw()
     document.fonts.load(font(10)).then(repaint, () => {})
     const theme = new MutationObserver(repaint)
     theme.observe(document.documentElement, { attributeFilter: ['data-theme'] })
     return () => {
       theme.disconnect()
       resize.disconnect()
-      plot.destroy()
+      u.destroy()
+      plot = undefined
     }
   }
 </script>
 
-<div role="img" aria-label={label} class="min-w-0 overflow-hidden" {@attach draw}></div>
+<!-- A slider: the arrow keys move the point, and a screen reader reads its time and values. -->
+<div
+  role="slider"
+  tabindex="0"
+  aria-label={label}
+  aria-valuemin={0}
+  aria-valuemax={Math.max(times.length - 1, 0)}
+  aria-valuenow={Math.max(at, 0)}
+  aria-valuetext={text}
+  class="relative min-w-0"
+  onkeydown={key}
+  onblur={() => keyed && ((keyed = false), point(-1))}
+>
+  <div class="overflow-hidden" {@attach draw}></div>
+  <div
+    class="bg-card pointer-events-none absolute top-0 left-0 z-10 grid gap-1 rounded-lg border px-2.5 py-2 text-xs whitespace-nowrap shadow-lg {place ? '' : 'invisible'}"
+    style:translate={place && tip ? `${tip.left + place.left}px ${tip.top + place.top}px` : undefined}
+    bind:offsetWidth={tipWidth}
+    bind:offsetHeight={tipHeight}
+    aria-hidden="true"
+  >
+    {#if times[at] !== undefined}<span class="text-muted-ink">{dateTime(times[at])}</span>{/if}
+    {#each rows as r, i (i)}
+      <span class="flex items-center gap-2">
+        <svg class="h-2 w-4 shrink-0" viewBox="0 0 16 8"><path d="M0 4h16" stroke="var({r.color})" stroke-width="2" stroke-dasharray={r.dash.join(' ')} /></svg>
+        <span class="max-w-40 min-w-0 flex-1 truncate">{r.name}</span>
+        <span class="ml-3 font-medium">{r.value === null ? 'no data' : format(r.value)}</span>
+      </span>
+    {/each}
+  </div>
+</div>

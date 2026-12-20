@@ -2,7 +2,7 @@
 
 A light monitor and deployer for your Linux servers. It shows how much CPU, RAM and SSD is left on each VPS and what uses the rest, and it runs your container apps there with domains, databases and backups. Think of it as a small replacement for Coolify: three Rust programs of 2 to 7 MB and a web app.
 
-The name comes from Bali: a *temuku* divides the water of an irrigation channel over the rice fields. Until v0.4 this app was called Ronda; see [Coming from Ronda](#coming-from-ronda).
+The name comes from Bali: a *temuku* divides the water of an irrigation channel over the rice fields.
 
 ![All servers with their use over 24 hours](docs/images/servers.jpg)
 
@@ -142,17 +142,6 @@ Update the hub first. It marks agents that are behind. The agent script is at `h
 ```sh
 curl -fsSL https://temuku.example.com/install.sh | sudo sh
 ```
-
-## Coming from Ronda
-
-v0.5.0 only changes the name. Your users, servers, history and agent tokens stay, and everybody logs in once more. Back up the data, then update the hub before the agents.
-
-- **Coolify:** change the image to `ghcr.io/lazlanrafar/temuku` and keep the volume on `/data`. Rename `RONDA_PUBLIC_URL` to `TEMUKU_PUBLIC_URL`; the other settings change the same way. The hub still reads the old names until v0.6.
-- **Docker Compose:** use the new [docker-compose.yml](docker-compose.yml) in the **same folder** as before. Compose puts the folder name in front of the volume name, so from another folder the hub starts empty. If the folder has to change, add `-p` with the old folder name.
-- **Without Docker:** run the new `install-hub.sh` without options. It moves the data to `/var/lib/temuku`. If the new hub does not start, the old one comes back.
-- **Agents:** run `install.sh` from the hub again on each server, without options. Old agents keep reporting until you do.
-
-Does the hub ask for a first account after the update? Then it does not see your old data: stop it and check the volume. The data file keeps the name `ronda.db`, and v0.4.0 can still open it. The old image `ghcr.io/lazlanrafar/ronda` gets no updates after v0.4.0.
 
 ## Forgot the password
 

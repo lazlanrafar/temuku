@@ -540,42 +540,13 @@ fn receiver(statuses: &'static [&'static str]) -> (String, std::thread::JoinHand
     (url, seen)
 }
 
-#[test]
-fn never_starts_empty_beside_old_data() {
-    let dir = std::env::temp_dir().join(format!("temuku-test-{}", auth::random_hex(8)));
-    let users = |conn: rusqlite::Connection| conn.query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0)).unwrap();
-    assert_eq!(users(db::open(&dir).unwrap()), 0);
-    assert!(dir.join("temuku.db").exists(), "a new hub uses the new name");
-
-    std::fs::rename(dir.join("temuku.db"), dir.join("ronda.db")).unwrap();
-    // The old hub still runs, and its newest rows are only in the write-ahead log.
-    let old = db::open(&dir).unwrap();
-    old.execute("INSERT INTO users (username, admin) VALUES ('admin', 1)", []).unwrap();
-    assert_eq!(users(db::open(&dir).unwrap()), 1);
-    assert!(!dir.join("temuku.db").exists());
-
-    std::fs::write(dir.join("temuku.db"), "").unwrap();
-    assert!(db::open(&dir).unwrap_err().to_string().contains("both ronda.db and temuku.db"));
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn reads_settings_under_their_old_name() {
-    let get = |vars: &'static [(&str, &str)]| crate::setting("TEMUKU_PUBLIC_URL", |name| vars.iter().find(|v| v.0 == name).map(|v| v.1.to_string()));
-    assert_eq!(get(&[("RONDA_PUBLIC_URL", "old")]).as_deref(), Some("old"));
-    assert_eq!(get(&[("RONDA_PUBLIC_URL", "old"), ("TEMUKU_PUBLIC_URL", "")]).as_deref(), Some("old"));
-    assert_eq!(get(&[("RONDA_PUBLIC_URL", "old"), ("TEMUKU_PUBLIC_URL", "new")]).as_deref(), Some("new"));
-    assert_eq!(get(&[]), None);
-}
-
 #[tokio::test]
 async fn upgrades_a_v0_1_0_database() {
     let dir = std::env::temp_dir().join(format!("temuku-test-{}", auth::random_hex(8)));
     std::fs::create_dir_all(&dir).unwrap();
     let t0 = now();
-    // The app was called Ronda before v0.5: its file and its tokens keep working.
-    let token = "rnd_old";
-    let old = rusqlite::Connection::open(dir.join("ronda.db")).unwrap();
+    let token = "tmk_old";
+    let old = rusqlite::Connection::open(dir.join("temuku.db")).unwrap();
     old.execute_batch(db::MIGRATIONS[0]).unwrap();
     let mut scan = sample(1.0, 1, 1);
     scan.disk_usage = Some(DiskUsage { scanned_at: t0 - 100, items: vec![] });
