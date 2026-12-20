@@ -91,9 +91,10 @@ impl Fake {
                         }
                         continue;
                     }
-                    // psql that lists the databases, or counts the tables of a restored database.
+                    // psql that lists the databases with their owners, or counts the tables of a restored database.
                     if made_with["AttachStdout"] == true && cmd[0] == "psql" {
-                        let rows: &[u8] = if cmd.last().is_some_and(|sql| sql.contains("pg_database")) { b"left-alone\nmy-shop\npostgres\n" } else { b"3\n" };
+                        const LIST: &[u8] = br#"[["bad name","keeper"],["broken","keeper"],["left-alone","keeper"],["legacy","postgres"],["my-shop","my-shop"],["postgres","postgres"],["temuku_restore_test","postgres"]]"#;
+                        let rows: &[u8] = if cmd.last().is_some_and(|sql| sql.contains("pg_database")) { LIST } else { b"3\n" };
                         let _ = s.write_all(&[&[1, 0, 0, 0][..], &(rows.len() as u32).to_be_bytes(), rows].concat());
                         continue;
                     }

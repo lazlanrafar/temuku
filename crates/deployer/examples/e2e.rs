@@ -981,19 +981,18 @@ fn main() {
         let uploads = uploads();
         let identity = temuku_age::Identity::generate().unwrap();
         fs::write("/tmp/backup-key.txt", identity.to_file().as_bytes()).unwrap();
-        let backup = |ask: u32, release: u64, dumps: Value| {
+        let backup = |ask: u32, release: u64, dumps: Value, others: Value| {
             let from = t.hub.mark();
-            let body = json!({ "recipient": identity.recipient().to_string(), "repository": "acme/backups", "release": release, "token": "github_pat_e2e_s3cret", "dumps": dumps });
+            let body = json!({ "recipient": identity.recipient().to_string(), "repository": "acme/backups", "release": release, "token": "github_pat_e2e_s3cret", "dumps": dumps, "others": others });
             t.hub.send(json!({ "type": "backup", "ask": ask, "app": "pgb", "backup": body }));
             t.hub.wait("backup", from, 300, |m| if let FromDeployer::Backup { ask: a, dumps, others, error } = m { (*a == ask).then(|| (dumps.clone(), others.clone(), error.clone())) } else { None }).1
         };
         // A dump starts with PGDMP; encrypted, it never shows.
         let left = || sh("find /var/lib/temuku-deployer/backup -type f; grep -rl PGDMP /var/lib/temuku-deployer /tmp --exclude-dir=uploads || true");
 
-        // A database that Temuku did not make is named, not dumped.
+        // A database that Temuku did not make is named, not dumped, unless the hub asks for the others too.
         sh("docker exec temuku-pgb-live psql -U postgres -qc 'create database stray'");
-        let (dumps, others, error) = backup(901, 7, json!([{ "database": "postgres", "asset": "postgres.dump.age" }, { "database": "shop", "asset": "shop.dump.age" }]));
-        sh("docker exec temuku-pgb-live psql -U postgres -qc 'drop database stray'");
+        let (dumps, others, error) = backup(901, 7, json!([{ "database": "postgres", "asset": "postgres.dump.age" }, { "database": "shop", "asset": "shop.dump.age" }]), Value::Null);
         assert_eq!((error, others), (None, vec!["stray".to_string()]));
         assert!(dumps.iter().all(|d| d.error.is_none() && d.bytes > 0), "{dumps:?}");
         // With the id that GitHub gave each file and the SHA-256 of what went up.
@@ -1018,8 +1017,27 @@ fn main() {
         assert_eq!(restored, "1\n1\n1");
         println!("     {} and {} bytes, opened by age and read by pg_restore", dumps[0].bytes, dumps[1].bytes);
 
+        // Asked for the others, a database made outside Temuku goes as its own plain role, and `stray` as the superuser
+        // that owns it. Both are uploaded like the rest.
+        sh("docker exec temuku-pgb-live psql -U postgres -qc 'create role legacy login' -c 'create database legacy_app owner legacy'");
+        sh("docker exec temuku-pgb-live psql -U legacy -d legacy_app -qc \"create table l (z text); insert into l values ('kept-in-legacy')\"");
+        let named = json!([{ "database": "postgres", "asset": "postgres.040506.dump.age" }, { "database": "shop", "asset": "shop.040506.dump.age" }]);
+        let (dumps, others, error) = backup(903, 7, named, json!(".040506"));
+        sh("docker exec temuku-pgb-live psql -U postgres -qc 'drop database stray' -c 'drop database legacy_app' -c 'drop role legacy'");
+        assert_eq!((error, others), (None, vec![]));
+        let shown: Vec<_> = dumps.iter().map(|d| (d.database.as_str(), d.owner.as_deref(), d.asset.as_deref(), d.error.as_deref())).collect();
+        assert_eq!(shown[2..], [("legacy_app", Some("legacy"), Some("legacy_app.040506.dump.age"), None), ("stray", Some("postgres"), Some("stray.040506.dump.age"), None)]);
+        assert_eq!(dumps[2].sha256.clone(), Some(sha256(&fs::read("/tmp/uploads/legacy_app.040506.dump.age").unwrap())));
+        assert!(uploads.lock().unwrap().iter().any(|(p, _)| p == "/repos/acme/backups/releases/7/assets?name=legacy_app.040506.dump.age"));
+        let legacy = sh("docker run --rm -v /tmp/uploads:/u -v /tmp/backup-key.txt:/k.txt:ro localhost:5000/library/postgres:18-alpine sh -ec '
+            apk add -q age >/dev/null
+            age -d -i /k.txt /u/legacy_app.040506.dump.age | pg_restore -f - --data-only | grep -c kept-in-legacy'");
+        assert_eq!(legacy, "1");
+        assert_eq!(left(), "", "a backup file stayed after the others");
+        println!("     legacy_app as legacy, {} bytes, opened by age and read by pg_restore", dumps[2].bytes);
+
         // A database that is not there and an upload that GitHub refuses fail with a reason, and leave nothing either.
-        let (dumps, _, _) = backup(902, 666, json!([{ "database": "nothere", "asset": "nothere.dump.age" }, { "database": "shop", "asset": "shop.120000.dump.age" }]));
+        let (dumps, _, _) = backup(902, 666, json!([{ "database": "nothere", "asset": "nothere.dump.age" }, { "database": "shop", "asset": "shop.120000.dump.age" }]), Value::Null);
         let errors: Vec<String> = dumps.iter().map(|d| d.error.clone().unwrap_or_default()).collect();
         assert!(errors[0].starts_with("pg_dump of nothere ended with exit code 1.") && errors[0].contains("nothere"), "{errors:?}");
         assert_eq!(errors[1], "GitHub answered the upload with HTTP 500.");
