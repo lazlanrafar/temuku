@@ -29,7 +29,7 @@ const GITHUB: &str = "https://github.com";
 
 /// Each manifest flow that an admin started, by its state: the admin, when, and the organization ('' for their own
 /// account).
-pub type States = HashMap<String, (i64, i64, String)>;
+pub type States = HashMap<String, (String, i64, String)>;
 
 /// What a run needs to make its token.
 #[derive(Clone)]
@@ -87,7 +87,7 @@ pub async fn start(State(app): State<Shared>, Extension(user): Extension<User>, 
         let (state, now) = (auth::random_hex(32), app.now());
         let mut states = lock(&app.github_states);
         states.retain(|_, s| now - s.1 < STATE_SECS);
-        states.insert(state.clone(), (user.id, now, org.clone()));
+        states.insert(state.clone(), (user.id.clone(), now, org.clone()));
         drop(states);
         // GitHub allows 34 characters and wants the name unique on all of GitHub: the random part keeps two hubs of one
         // host apart.
@@ -120,7 +120,7 @@ pub struct Created {
 
 /// GitHub made the App: the hub trades the code for its id, slug and private key, and the page goes on to install it.
 pub async fn created(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<Created>) -> Result<Json<Value>, ApiError> {
-    let org = take_state(&app, user, &body.state)?;
+    let org = take_state(&app, &user, &body.state)?;
     let code = body.code;
     if !(1..=100).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
         return Err(ApiError::bad("invalid_code", "GitHub's answer cannot be read. Start again."));
@@ -144,7 +144,7 @@ pub async fn created(State(app): State<Shared>, Extension(user): Extension<User>
             "UPDATE settings SET backup_app_id = ?, backup_app_slug = ?, backup_app_org = ?, backup_app_key = ?, backup_installation = NULL",
             params![id, slug, org, sealed],
         )?;
-        let by = deploy::actor(&tx, user)?;
+        let by = deploy::actor(&tx, &user)?;
         backups::tell(&tx, &by, &format!("the GitHub App {slug} was made"), app.now())?;
         tx.commit()?;
         Ok(Json(json!({ "install_url": format!("{GITHUB}/apps/{slug}/installations/new") })))
@@ -207,9 +207,9 @@ pub async fn installed(State(app): State<Shared>, Extension(user): Extension<Use
         };
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        tx.execute("UPDATE settings SET backup_installation = ?", [installation.installation])?;
+        tx.execute("UPDATE settings SET backup_installation = ?", [&installation.installation])?;
         if let Some(repository) = &chosen {
-            backups::keep(app, &tx, user, repository, None)?;
+            backups::keep(app, &tx, &user, repository, None)?;
         }
         tx.commit()?;
         Ok(Json(json!({ "repositories": repositories, "settings": backups::load(&conn)? })))
@@ -234,7 +234,7 @@ pub async fn disconnect(State(app): State<Shared>, Extension(user): Extension<Us
         let mut conn = app.conn();
         let tx = conn.transaction()?;
         tx.execute("UPDATE settings SET backup_app_id = NULL, backup_app_slug = '', backup_app_org = '', backup_app_key = NULL, backup_installation = NULL", [])?;
-        let by = deploy::actor(&tx, user)?;
+        let by = deploy::actor(&tx, &user)?;
         backups::tell(&tx, &by, &format!("the GitHub App {slug} was disconnected"), app.now())?;
         tx.commit()?;
         let page = match org.as_str() {
@@ -262,7 +262,7 @@ fn only_one(conn: &Connection) -> Result<(), ApiError> {
 }
 
 /// The state of a flow that this admin started here less than 10 minutes ago, used once.
-fn take_state(app: &App, user: User, state: &str) -> Result<String, ApiError> {
+fn take_state(app: &App, user: &User, state: &str) -> Result<String, ApiError> {
     let found = lock(&app.github_states).remove(state);
     match found {
         Some((by, at, org)) if by == user.id && app.now() - at < STATE_SECS => Ok(org),

@@ -44,8 +44,8 @@ pub struct Page {
 }
 
 impl Page {
-    fn before(&self) -> Option<i64> {
-        self.before.as_ref().and_then(|id| id.parse().ok())
+    fn before(&self) -> Option<&str> {
+        self.before.as_deref()
     }
 }
 
@@ -62,16 +62,16 @@ pub async fn set_deployer(State(app): State<Shared>, Extension(user): Extension<
         let (token, install_command) = api::install_command(app, "install-deployer.sh", "tmr")?;
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        monitor::server(&tx, id)?;
+        monitor::server(&tx, &id)?;
         tx.execute(
             "INSERT INTO deployers (server_id, token_hash) VALUES (?, ?) ON CONFLICT (server_id) DO UPDATE SET token_hash = excluded.token_hash",
             params![id, auth::sha256(&token)],
         )?;
-        let (by, what) = (actor(&tx, user)?, "new deployer token");
-        deploy::note(&tx, id, None, &by, what, app.now())?;
-        deploy::tell(&tx, id, None, &by, what, "deployer", app.now())?;
+        let (by, what) = (actor(&tx, &user)?, "new deployer token");
+        deploy::note(&tx, &id, None, &by, what, app.now())?;
+        deploy::tell(&tx, &id, None, &by, what, "deployer", app.now())?;
         tx.commit()?;
-        deployer::disconnect(app, id);
+        deployer::disconnect(app, &id);
         Ok(Json(Install { install_command }))
     })
     .await
@@ -82,17 +82,17 @@ pub async fn delete_deployer(State(app): State<Shared>, Extension(user): Extensi
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        monitor::server(&tx, id)?;
-        if tx.prepare_cached("SELECT 1 FROM deploy_apps WHERE server_id = ?")?.exists([id])? {
+        monitor::server(&tx, &id)?;
+        if tx.prepare_cached("SELECT 1 FROM deploy_apps WHERE server_id = ?")?.exists([&id])? {
             return Err(ApiError::conflict("has_apps", "Delete the apps of this server first."));
         }
-        if tx.execute("DELETE FROM deployers WHERE server_id = ?", [id])? > 0 {
-            let (by, what) = (actor(&tx, user)?, "deployer removed");
-            deploy::note(&tx, id, None, &by, what, app.now())?;
-            deploy::tell(&tx, id, None, &by, what, "deployer", app.now())?;
+        if tx.execute("DELETE FROM deployers WHERE server_id = ?", [&id])? > 0 {
+            let (by, what) = (actor(&tx, &user)?, "deployer removed");
+            deploy::note(&tx, &id, None, &by, what, app.now())?;
+            deploy::tell(&tx, &id, None, &by, what, "deployer", app.now())?;
         }
         tx.commit()?;
-        deployer::disconnect(app, id);
+        deployer::disconnect(app, &id);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -114,18 +114,18 @@ struct Deployer {
 }
 
 pub async fn overview(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Overview>, ApiError> {
-    app.blocking(move |app| read_server(app, user, &id).map(Json)).await
+    app.blocking(move |app| read_server(app, &user, &id).map(Json)).await
 }
 
-pub fn read_server(app: &App, user: User, id: &str) -> Result<Overview, ApiError> {
+pub fn read_server(app: &App, user: &User, id: &str) -> Result<Overview, ApiError> {
     let id = parse_id(id)?;
     let conn = app.conn();
-    monitor::server_for(&conn, user, id)?;
+    monitor::server_for(&conn, user, &id)?;
     let deployer = conn
         .prepare_cached("SELECT protocol, version, last_seen, images FROM deployers WHERE server_id = ?")?
-        .query_row([id], |r| {
+        .query_row([id.clone()], |r| {
             let (protocol, version): (Option<u32>, Option<String>) = (r.get(0)?, r.get(1)?);
-            let connected = deployer::connected(app, id);
+            let connected = deployer::connected(app, &id);
             Ok(Deployer {
                 connected,
                 outdated: protocol.is_some_and(|p| p != DEPLOY_PROTOCOL) || version.as_ref().is_some_and(|v| monitor::older(v, VERSION)),
@@ -135,7 +135,7 @@ pub fn read_server(app: &App, user: User, id: &str) -> Result<Overview, ApiError
             })
         })
         .optional()?;
-    let apps = deploy::on_server(&conn, id, user.admin)?;
+    let apps = deploy::on_server(&conn, &id, user.admin)?;
     Ok(Overview { deployer, apps })
 }
 
@@ -143,8 +143,8 @@ pub async fn activity(State(app): State<Shared>, Path(id): Path<String>, Query(p
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let conn = app.conn();
-        monitor::server(&conn, id)?;
-        Ok(Json(deploy::activity(&conn, id, page.before())?))
+        monitor::server(&conn, &id)?;
+        Ok(Json(deploy::activity(&conn, &id, page.before())?))
     })
     .await
 }
@@ -191,46 +191,47 @@ pub async fn cleanup(State(app): State<Shared>, Extension(user): Extension<User>
 
 async fn look(app: Shared, user: User, id: &str, clean: bool) -> Result<Json<DockerView>, ApiError> {
     let id = parse_id(id)?;
+    let server = id.clone();
     let registries = app
         .blocking(move |app| {
             let conn = app.conn();
-            monitor::server(&conn, id)?;
-            deploy::need_deployer(&conn, id)?;
-            if deploy::outdated(&conn, id)? {
+            monitor::server(&conn, &server)?;
+            deploy::need_deployer(&conn, &server)?;
+            if deploy::outdated(&conn, &server)? {
                 return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for the Docker cleanup and the view of its logins. Update it with its install command."));
             }
-            if !deployer::connected(app, id) {
+            if !deployer::connected(app, &server) {
                 return Err(deployer::offline());
             }
             if clean {
-                deploy::note(&conn, id, None, &actor(&conn, user)?, "Docker cleanup asked", app.now())?;
+                deploy::note(&conn, &server, None, &actor(&conn, &user)?, "Docker cleanup asked", app.now())?;
             }
-            let images = conn.prepare_cached("SELECT DISTINCT image FROM deploy_apps WHERE server_id = ?")?.query_map([id], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            let images = conn.prepare_cached("SELECT DISTINCT image FROM deploy_apps WHERE server_id = ?")?.query_map([&server], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
             let mut registries: Vec<String> = images.iter().filter_map(|i| i.split_once('/')).map(|(r, _)| r.to_string()).collect();
             registries.sort();
             registries.dedup();
             Ok(registries)
         })
         .await?;
-    let answer = deployer::docker(&app, id, registries.clone(), clean).await?;
+    let answer = deployer::docker(&app, &id, registries.clone(), clean).await?;
     Ok(Json(DockerView::checked(answer, &registries)))
 }
 
 // ---- apps
 
 /// Tells the browsers about the change and answers with the app. `different` are the other apps it has an effect on.
-fn shown(app: &App, conn: &Connection, user: User, id: i64, different: &[i64]) -> Result<Json<DeployApp>, ApiError> {
+fn shown(app: &App, conn: &Connection, user: &User, id: &str, different: &[String]) -> Result<Json<DeployApp>, ApiError> {
     for other in different.iter().filter(|other| **other != id) {
-        deploy::publish(app, conn, *other)?;
+        deploy::publish(app, conn, other)?;
     }
     deploy::publish(app, conn, id)?;
-    let row = deploy::find(conn, user, &id.to_string())?;
-    let names = projects::names(conn, row.project_id)?;
+    let row = deploy::find(conn, user, id)?;
+    let names = projects::names(conn, &row.project_id)?;
     Ok(Json(deploy::view(conn, row, user.admin, &names)?))
 }
 
 pub async fn get(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<DeployApp>, ApiError> {
-    app.blocking(move |app| deploy::read(app, user, &id).map(Json)).await
+    app.blocking(move |app| deploy::read(app, &user, &id).map(Json)).await
 }
 
 pub async fn update(
@@ -242,21 +243,21 @@ pub async fn update(
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let row = deploy::find(&tx, user, &id)?;
-        let renamed = change_settings(app, &tx, user, &row, body)?;
-        let different = projects::refresh(app, &tx, row.project_id)?;
+        let row = deploy::find(&tx, &user, &id)?;
+        let renamed = change_settings(app, &tx, &user, &row, body)?;
+        let different = projects::refresh(app, &tx, &row.project_id)?;
         tx.commit()?;
         if renamed {
-            projects::changed_all(app, &conn, row.server_id, row.project_id)?;
+            projects::changed_all(app, &conn, &row.server_id, &row.project_id)?;
         }
-        shown(app, &conn, user, row.id, &different)
+        shown(app, &conn, &user, &row.id, &different)
     })
     .await
 }
 
 /// The one way to other settings, for the web app and for proposals. Returns whether the app has another name now.
 /// The caller works out afterwards what waits.
-pub fn change_settings(app: &App, conn: &Connection, user: User, row: &Row, mut body: Map<String, Value>) -> Result<bool, ApiError> {
+pub fn change_settings(app: &App, conn: &Connection, user: &User, row: &Row, mut body: Map<String, Value>) -> Result<bool, ApiError> {
     if row.managed.is_some() {
         managed::check_change(&body)?;
     }
@@ -265,10 +266,10 @@ pub fn change_settings(app: &App, conn: &Connection, user: User, row: &Row, mut 
     let image = text(&mut body, "image")?.unwrap_or_else(|| row.image.clone());
     let tag = if body.contains_key("tag") { text(&mut body, "tag")? } else { row.tag.clone() };
     let config = row.config.with(body, &row.file_paths)?;
-    let note = |what: &str| deploy::note(conn, row.server_id, Some(&row.title()), &by, what, app.now());
+    let note = |what: &str| deploy::note(conn, &row.server_id, Some(&row.title()), &by, what, app.now());
     let renamed = name != row.name;
     if renamed {
-        projects::rename(app, conn, row.project_id, row.id, &row.name, &name)?;
+        projects::rename(app, conn, &row.project_id, &row.id, &row.name, &name)?;
         note(&format!("renamed to {name}"))?;
     }
     if image != row.image || tag != row.tag || config != row.config {
@@ -282,7 +283,7 @@ pub fn change_settings(app: &App, conn: &Connection, user: User, row: &Row, mut 
         if config.domains != row.config.domains {
             let what = if config.domains.is_empty() { "no domain any more".into() } else { format!("domains are now {}", config.domains.join(", ")) };
             note(&what)?;
-            deploy::tell(conn, row.server_id, Some(&row.title()), &by, &what, "domains", app.now())?;
+            deploy::tell(conn, &row.server_id, Some(&row.title()), &by, &what, "domains", app.now())?;
         }
     }
     Ok(renamed)
@@ -327,11 +328,11 @@ async fn set_secrets(
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let row = deploy::find(&tx, user, &id)?;
-        change_secrets(app, &tx, user, &row, kind, set, &remove)?;
-        let different = projects::refresh(app, &tx, row.project_id)?;
+        let row = deploy::find(&tx, &user, &id)?;
+        change_secrets(app, &tx, &user, &row, kind, set, &remove)?;
+        let different = projects::refresh(app, &tx, &row.project_id)?;
         tx.commit()?;
-        shown(app, &conn, user, row.id, &different)
+        shown(app, &conn, &user, &row.id, &different)
     })
     .await
 }
@@ -340,7 +341,7 @@ async fn set_secrets(
 pub fn change_secrets(
     app: &App,
     conn: &Connection,
-    user: User,
+    user: &User,
     row: &Row,
     kind: &str,
     set: BTreeMap<String, String>,
@@ -350,13 +351,13 @@ pub fn change_secrets(
     if row.managed.is_some() {
         return Err(managed::refused("The variables and files of a database that Temuku runs are made by Temuku. Regenerate its password in its Connection section."));
     }
-    let mut secrets = projects::secrets(app, conn, projects::Owner::Service(row.id))?;
+    let mut secrets = projects::secrets(app, conn, projects::Owner::Service(row.id.clone()))?;
     let values = if kind == "env" { &mut secrets.env } else { &mut secrets.files };
     if let Some(what) = projects::edit(kind, values, set, remove) {
-        deploy::set_secrets(app, conn, row.id, &row.config, &secrets)?;
+        deploy::set_secrets(app, conn, &row.id, &row.config, &secrets)?;
         let by = actor(conn, user)?;
-        deploy::note(conn, row.server_id, Some(&row.title()), &by, &what, app.now())?;
-        deploy::tell(conn, row.server_id, Some(&row.title()), &by, &what, kind, app.now())?;
+        deploy::note(conn, &row.server_id, Some(&row.title()), &by, &what, app.now())?;
+        deploy::tell(conn, &row.server_id, Some(&row.title()), &by, &what, kind, app.now())?;
     }
     Ok(())
 }
@@ -382,7 +383,7 @@ pub async fn delete(
         .blocking(move |app| {
             let mut conn = app.conn();
             let tx = conn.transaction()?;
-            let row = deploy::find(&tx, user, &id)?;
+            let row = deploy::find(&tx, &user, &id)?;
             if body.name != row.name {
                 return Err(ApiError::bad("wrong_name", "Type the name of the app to delete it."));
             }
@@ -390,45 +391,46 @@ pub async fn delete(
                 return Err(ApiError::bad("invalid_body", "Only the data of a database that Temuku runs can be deleted here. Volumes of an app stay on the server."));
             }
             // An older deployer could not read the order at all.
-            if body.data && deploy::outdated(&tx, row.server_id)? {
+            if body.data && deploy::outdated(&tx, &row.server_id)? {
                 return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old to delete data. Update it with its install command first."));
             }
             if body.data {
                 let users: Vec<String> = tx
                     .prepare_cached("SELECT p.name FROM tenants t JOIN projects p ON p.id = t.project_id WHERE t.app_id = ? ORDER BY p.name")?
-                    .query_map([row.id], |r| r.get(0))?
+                    .query_map([&row.id], |r| r.get(0))?
                     .collect::<Result<_, _>>()?;
                 if !users.is_empty() {
                     return Err(ApiError::conflict("in_use", &format!("These projects keep their data in {}: {}. Delete them first, or delete it without its data.", row.name, users.join(", "))));
                 }
             }
-            projects::check_unused(&tx, row.project_id, row.id, &row.name)?;
-            let by = actor(&tx, user)?;
-            deploy::note(&tx, row.server_id, Some(&row.title()), &by, if body.data { "delete with its data asked" } else { "delete asked" }, app.now())?;
+            projects::check_unused(&tx, &row.project_id, &row.id, &row.name)?;
+            let by = actor(&tx, &user)?;
+            deploy::note(&tx, &row.server_id, Some(&row.title()), &by, if body.data { "delete with its data asked" } else { "delete asked" }, app.now())?;
             let touched = "SELECT 1 FROM deploys WHERE app_id = ? AND started_at IS NOT NULL";
-            if !tx.prepare_cached(touched)?.exists([row.id])? {
+            if !tx.prepare_cached(touched)?.exists([&row.id])? {
                 // Nothing of it ever reached the server.
-                tx.execute("DELETE FROM services WHERE id = ?", [row.id])?;
+                tx.execute("DELETE FROM services WHERE id = ?", [&row.id])?;
                 tx.commit()?;
-                projects::changed(app, row.server_id, row.project_id);
+                projects::changed(app, &row.server_id, &row.project_id);
                 app.deployed.send_replace(());
                 return Ok(None);
             }
-            if !deployer::connected(app, row.server_id) {
+            if !deployer::connected(app, &row.server_id) {
                 return Err(deployer::offline());
             }
-            let job = deploy::ask_action(app, &tx, &row, "remove", &Asker::of(&tx, user)?)?;
+            let job = deploy::ask_action(app, &tx, &row, "remove", &Asker::of(&tx, &user)?)?;
             tx.execute("UPDATE deploys SET with_data = ? WHERE id = ?", params![body.data, job])?;
             tx.commit()?;
-            deploy::publish(app, &conn, row.id)?;
-            deployer::wake(app, row.server_id);
+            deploy::publish(app, &conn, &row.id)?;
+            deployer::wake(app, &row.server_id);
             Ok(Some((row.id, job)))
         })
         .await?;
     let Some((id, job)) = asked else { return Ok(removed) };
     let until = Instant::now() + Duration::from_secs(MAX_HOLD);
     loop {
-        let Some(deploy) = app.blocking(move |app| Ok(deploy::deploy(&app.conn(), id, job)?)).await? else { return Ok(removed) };
+        let (app_id, job) = (id.clone(), job.clone());
+        let Some(deploy) = app.blocking(move |app| Ok(deploy::deploy(&app.conn(), &app_id, &job)?)).await? else { return Ok(removed) };
         if deploy.finished() {
             return Err(ApiError::conflict("remove_failed", &deploy.message));
         }
@@ -451,20 +453,20 @@ pub async fn regenerate(State(app): State<Shared>, Extension(user): Extension<Us
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let row = deploy::find(&tx, user, &id)?;
+        let row = deploy::find(&tx, &user, &id)?;
         let kind = row.managed.clone().ok_or_else(|| ApiError::bad("not_managed", "Only a database that Temuku runs has a password that Temuku makes."))?;
-        let secrets = projects::secrets(app, &tx, projects::Owner::Service(row.id))?;
-        deploy::set_secrets(app, &tx, row.id, &row.config, &managed::with_password(&kind, secrets, &managed::password()))?;
-        let by = actor(&tx, user)?;
-        deploy::note(&tx, row.server_id, Some(&row.title()), &by, "password regenerated", app.now())?;
-        deploy::tell(&tx, row.server_id, Some(&row.title()), &by, "password regenerated", "env", app.now())?;
-        let different = projects::refresh(app, &tx, row.project_id)?;
-        let users = different.iter().filter(|other| **other != row.id).map(|other| deploy::find(&tx, user, &other.to_string()).map(|r| r.title())).collect::<Result<_, _>>()?;
-        let job = match (row.current_id, row.tag.as_deref()) {
+        let secrets = projects::secrets(app, &tx, projects::Owner::Service(row.id.clone()))?;
+        deploy::set_secrets(app, &tx, &row.id, &row.config, &managed::with_password(&kind, secrets, &managed::password()))?;
+        let by = actor(&tx, &user)?;
+        deploy::note(&tx, &row.server_id, Some(&row.title()), &by, "password regenerated", app.now())?;
+        deploy::tell(&tx, &row.server_id, Some(&row.title()), &by, "password regenerated", "env", app.now())?;
+        let different = projects::refresh(app, &tx, &row.project_id)?;
+        let users = different.iter().filter(|other| **other != row.id).map(|other| deploy::find(&tx, &user, other).map(|r| r.title())).collect::<Result<_, _>>()?;
+        let job = match (&row.current_id, row.tag.as_deref()) {
             (Some(_), Some(tag)) => {
-                let loaded = projects::load(app, &tx, row.project_id)?;
-                let (job, _) = deploy::ask_deploy(app, &tx, &row, &loaded, tag, &Asker::of(&tx, user)?, false)?;
-                deploy::note(&tx, row.server_id, Some(&row.title()), &by, &format!("deploy of {tag} asked"), app.now())?;
+                let loaded = projects::load(app, &tx, &row.project_id)?;
+                let (job, _) = deploy::ask_deploy(app, &tx, &row, &loaded, tag, &Asker::of(&tx, &user)?, false)?;
+                deploy::note(&tx, &row.server_id, Some(&row.title()), &by, &format!("deploy of {tag} asked"), app.now())?;
                 Some(job)
             }
             // Never deployed: the first deploy brings it.
@@ -472,11 +474,11 @@ pub async fn regenerate(State(app): State<Shared>, Extension(user): Extension<Us
         };
         tx.commit()?;
         for other in different.iter().filter(|other| **other != row.id) {
-            deploy::publish(app, &conn, *other)?;
+            deploy::publish(app, &conn, other)?;
         }
         let deploy = match job {
-            Some(job) => Some(queued(app, &conn, &row, job)?),
-            None => deploy::publish(app, &conn, row.id).map(|()| None)?,
+            Some(job) => Some(queued(app, &conn, &row, &job)?),
+            None => deploy::publish(app, &conn, &row.id).map(|()| None)?,
         };
         Ok(Json(Regenerated { deploy, users }))
     })
@@ -486,7 +488,7 @@ pub async fn regenerate(State(app): State<Shared>, Extension(user): Extension<Us
 // ---- the databases that a shared database keeps for other projects
 
 /// A database that Temuku runs, for an admin.
-fn managed_db(conn: &Connection, user: User, id: &str) -> Result<Row, ApiError> {
+fn managed_db(conn: &Connection, user: &User, id: &str) -> Result<Row, ApiError> {
     if !user.admin {
         return Err(ApiError::admin_only());
     }
@@ -500,8 +502,8 @@ fn managed_db(conn: &Connection, user: User, id: &str) -> Result<Row, ApiError> 
 pub async fn tenants(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Vec<tenants::View>>, ApiError> {
     app.blocking(move |app| {
         let conn = app.conn();
-        let row = managed_db(&conn, user, &id)?;
-        Ok(Json(tenants::list(&conn, row.id)?))
+        let row = managed_db(&conn, &user, &id)?;
+        Ok(Json(tenants::list(&conn, &row.id)?))
     })
     .await
 }
@@ -514,21 +516,22 @@ pub struct Waiting {
 
 /// New passwords for the roles of one project, taken by Postgres at once. That project's apps wait to be applied.
 pub async fn tenant_password(State(app): State<Shared>, Extension(user): Extension<User>, Path((id, tenant)): Path<(String, String)>) -> Result<Json<Waiting>, ApiError> {
+    let who = user.clone();
     let job = app
         .blocking(move |app| {
             let mut conn = app.conn();
             let tx = conn.transaction()?;
-            let row = managed_db(&tx, user, &id)?;
+            let row = managed_db(&tx, &who, &id)?;
             let job = tenants::regenerate(app, &tx, &row, &tenant)?;
-            let (by, what) = (actor(&tx, user)?, format!("password of the database {} regenerated", job.name()));
-            deploy::note(&tx, row.server_id, Some(&row.title()), &by, &what, app.now())?;
-            deploy::tell(&tx, row.server_id, Some(&row.title()), &by, &what, "env", app.now())?;
+            let (by, what) = (actor(&tx, &who)?, format!("password of the database {} regenerated", job.name()));
+            deploy::note(&tx, &row.server_id, Some(&row.title()), &by, &what, app.now())?;
+            deploy::tell(&tx, &row.server_id, Some(&row.title()), &by, &what, "env", app.now())?;
             tx.commit()?;
             Ok(job)
         })
         .await?;
     let different = tenants::run(&app, vec![job]).await?;
-    let users = app.blocking(move |app| different.iter().map(|other| deploy::find(&app.conn(), user, &other.to_string()).map(|r| r.title())).collect()).await?;
+    let users = app.blocking(move |app| different.iter().map(|other| deploy::find(&app.conn(), &user, other).map(|r| r.title())).collect()).await?;
     Ok(Json(Waiting { users }))
 }
 
@@ -538,9 +541,9 @@ pub async fn drop_tenant(State(app): State<Shared>, Extension(user): Extension<U
         .blocking(move |app| {
             let mut conn = app.conn();
             let tx = conn.transaction()?;
-            let row = managed_db(&tx, user, &id)?;
+            let row = managed_db(&tx, &user, &id)?;
             let job = tenants::drop_left_over(app, &tx, &row, &tenant, &body.name)?;
-            deploy::note(&tx, row.server_id, Some(&row.title()), &actor(&tx, user)?, &format!("drop of the left over database {} asked", job.name()), app.now())?;
+            deploy::note(&tx, &row.server_id, Some(&row.title()), &actor(&tx, &user)?, &format!("drop of the left over database {} asked", job.name()), app.now())?;
             tx.commit()?;
             Ok(job)
         })
@@ -552,21 +555,22 @@ pub async fn drop_tenant(State(app): State<Shared>, Extension(user): Extension<U
 /// A database restored from a backup becomes that of the project whose role owns it, once its name is typed. The database
 /// it used is left over. That project's apps wait to be applied with the new database name.
 pub async fn use_tenant(State(app): State<Shared>, Extension(user): Extension<User>, Path((id, tenant)): Path<(String, String)>, Body(body): Body<Typed>) -> Result<Json<Waiting>, ApiError> {
+    let who = user.clone();
     let job = app
         .blocking(move |app| {
             let mut conn = app.conn();
             let tx = conn.transaction()?;
-            let row = managed_db(&tx, user, &id)?;
+            let row = managed_db(&tx, &who, &id)?;
             let job = tenants::use_restored(app, &tx, &row, &tenant, &body.name)?;
-            let (by, what) = (actor(&tx, user)?, format!("the restored database {} is used from now on", job.name()));
-            deploy::note(&tx, row.server_id, Some(&row.title()), &by, &what, app.now())?;
-            deploy::tell(&tx, row.server_id, Some(&row.title()), &by, &what, "env", app.now())?;
+            let (by, what) = (actor(&tx, &who)?, format!("the restored database {} is used from now on", job.name()));
+            deploy::note(&tx, &row.server_id, Some(&row.title()), &by, &what, app.now())?;
+            deploy::tell(&tx, &row.server_id, Some(&row.title()), &by, &what, "env", app.now())?;
             tx.commit()?;
             Ok(job)
         })
         .await?;
     let different = tenants::run(&app, vec![job]).await?;
-    let users = app.blocking(move |app| different.iter().map(|other| deploy::find(&app.conn(), user, &other.to_string()).map(|r| r.title())).collect()).await?;
+    let users = app.blocking(move |app| different.iter().map(|other| deploy::find(&app.conn(), &user, &other.to_string()).map(|r| r.title())).collect()).await?;
     Ok(Json(Waiting { users }))
 }
 
@@ -578,13 +582,13 @@ pub async fn deploys(
     Path(id): Path<String>,
     Query(page): Query<Page>,
 ) -> Result<Json<Vec<Deploy>>, ApiError> {
-    app.blocking(move |app| read_deploys(app, user, &id, page.before()).map(Json)).await
+    app.blocking(move |app| read_deploys(app, &user, &id, page.before()).map(Json)).await
 }
 
-pub fn read_deploys(app: &App, user: User, id: &str, before: Option<i64>) -> Result<Vec<Deploy>, ApiError> {
+pub fn read_deploys(app: &App, user: &User, id: &str, before: Option<&str>) -> Result<Vec<Deploy>, ApiError> {
     let conn = app.conn();
     let row = deploy::find(&conn, user, id)?;
-    Ok(deploy::deploys(&conn, row.id, before)?)
+    Ok(deploy::deploys(&conn, &row.id, before)?)
 }
 
 pub enum Order {
@@ -594,7 +598,7 @@ pub enum Order {
     Action(String),
 }
 
-pub fn order(app: &App, user: User, id: &str, order: &Order) -> Result<Deploy, ApiError> {
+pub fn order(app: &App, user: &User, id: &str, order: &Order) -> Result<Deploy, ApiError> {
     if !user.admin {
         return Err(ApiError::admin_only());
     }
@@ -606,16 +610,16 @@ pub fn order(app: &App, user: User, id: &str, order: &Order) -> Result<Deploy, A
     if agent {
         connections::start(&tx, user, &row, app.now())?;
     } else if !matches!(order, Order::Action(_)) {
-        connections::trust(&tx, row.id)?;
+        connections::trust(&tx, &row.id)?;
     }
     let (job, what) = match order {
         Order::Deploy { tag } => {
-            let loaded = projects::load(app, &tx, row.project_id)?;
+            let loaded = projects::load(app, &tx, &row.project_id)?;
             // An agent asks again when its first answer got lost, like CI.
             let (job, new) = deploy::ask_deploy(app, &tx, &row, &loaded, tag, &asker, agent)?;
             if !new {
                 // Without a commit, so it does not count as a start either.
-                return deploy::deploy(&tx, row.id, job)?.ok_or_else(|| ApiError::internal("deploy", "the running deploy is gone"));
+                return deploy::deploy(&tx, &row.id, &job)?.ok_or_else(|| ApiError::internal("deploy", "the running deploy is gone"));
             }
             (job, format!("deploy of {tag} asked"))
         }
@@ -625,9 +629,9 @@ pub fn order(app: &App, user: User, id: &str, order: &Order) -> Result<Deploy, A
         }
         Order::Action(kind) => (deploy::ask_action(app, &tx, &row, kind, &asker)?, format!("{kind} asked")),
     };
-    deploy::note(&tx, row.server_id, Some(&row.title()), &asker.by, &what, app.now())?;
+    deploy::note(&tx, &row.server_id, Some(&row.title()), &asker.by, &what, app.now())?;
     tx.commit()?;
-    queued(app, &conn, &row, job)
+    queued(app, &conn, &row, &job)
 }
 
 #[derive(Deserialize)]
@@ -648,7 +652,7 @@ pub async fn deploy(
         (None, Some(to)) => Order::Rollback { to },
         _ => return Err(ApiError::bad("invalid_body", "Send either a tag or rollback_to.")),
     };
-    let deploy = app.blocking(move |app| order(app, user, &id, &asked)).await?;
+    let deploy = app.blocking(move |app| order(app, &user, &id, &asked)).await?;
     Ok((StatusCode::ACCEPTED, Json(deploy)))
 }
 
@@ -663,16 +667,16 @@ pub async fn action(
     Path(id): Path<String>,
     Body(body): Body<NewAction>,
 ) -> Result<(StatusCode, Json<Deploy>), ApiError> {
-    let deploy = app.blocking(move |app| order(app, user, &id, &Order::Action(body.action))).await?;
+    let deploy = app.blocking(move |app| order(app, &user, &id, &Order::Action(body.action))).await?;
     Ok((StatusCode::ACCEPTED, Json(deploy)))
 }
 
-fn queued(app: &App, conn: &Connection, row: &deploy::Row, job: i64) -> Result<Deploy, ApiError> {
-    deploy::publish(app, conn, row.id)?;
-    deployer::wake(app, row.server_id);
+fn queued(app: &App, conn: &Connection, row: &deploy::Row, job: &str) -> Result<Deploy, ApiError> {
+    deploy::publish(app, conn, &row.id)?;
+    deployer::wake(app, &row.server_id);
     // Somebody who waits for the deploy that was replaced.
     app.deployed.send_replace(());
-    deploy::deploy(conn, row.id, job)?.ok_or_else(|| ApiError::internal("deploy", "the new deploy is gone"))
+    deploy::deploy(conn, &row.id, job)?.ok_or_else(|| ApiError::internal("deploy", "the new deploy is gone"))
 }
 
 // ---- deploy tokens
@@ -702,7 +706,7 @@ pub async fn set_token(
     let days = body.days;
     app.blocking(move |app| {
         let expires_at = app.now() + days * db::DAY;
-        change_token(app, user, &id, Some((hash, expires_at)), &format!("new deploy token for {days} days"))?;
+        change_token(app, &user, &id, Some((hash, expires_at)), &format!("new deploy token for {days} days"))?;
         Ok(Json(ShownToken { token, expires_at }))
     })
     .await
@@ -710,13 +714,13 @@ pub async fn set_token(
 
 pub async fn delete_token(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     app.blocking(move |app| {
-        change_token(app, user, &id, None, "deploy token revoked")?;
+        change_token(app, &user, &id, None, "deploy token revoked")?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
 
-fn change_token(app: &App, user: User, id: &str, token: Option<([u8; 32], i64)>, what: &str) -> Result<(), ApiError> {
+fn change_token(app: &App, user: &User, id: &str, token: Option<([u8; 32], i64)>, what: &str) -> Result<(), ApiError> {
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let row = deploy::find(&tx, user, id)?;
@@ -726,10 +730,10 @@ fn change_token(app: &App, user: User, id: &str, token: Option<([u8; 32], i64)>,
         params![hash, expires_at, row.id],
     )?;
     let by = actor(&tx, user)?;
-    deploy::note(&tx, row.server_id, Some(&row.title()), &by, what, app.now())?;
-    deploy::tell(&tx, row.server_id, Some(&row.title()), &by, what, "token", app.now())?;
+    deploy::note(&tx, &row.server_id, Some(&row.title()), &by, what, app.now())?;
+    deploy::tell(&tx, &row.server_id, Some(&row.title()), &by, what, "token", app.now())?;
     tx.commit()?;
-    deploy::publish(app, &conn, row.id)
+    deploy::publish(app, &conn, &row.id)
 }
 
 // ---- CI
@@ -763,18 +767,18 @@ pub fn order_by_token(app: &App, hash: &[u8; 32], tag: &str) -> Result<Deploy, A
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let row = deploy::find_by_token(&tx, hash, app.now())?;
-    let loaded = projects::load(app, &tx, row.project_id)?;
+    let loaded = projects::load(app, &tx, &row.project_id)?;
     let (job, new) = deploy::ask_deploy(app, &tx, &row, &loaded, tag, &Asker::ci(), true)?;
     if new {
         let asked = "SELECT count(*) FROM deploys WHERE app_id = ? AND by = ? AND created_at > ?";
         if tx.prepare_cached(asked)?.query_row(params![row.id, CI, app.now() - 60], |r| r.get::<_, i64>(0))? > CI_A_MINUTE {
             return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_deploys", "More than 10 deploys of this app in one minute. Try again in a minute."));
         }
-        deploy::note(&tx, row.server_id, Some(&row.title()), CI, &format!("deploy of {tag} asked"), app.now())?;
+        deploy::note(&tx, &row.server_id, Some(&row.title()), CI, &format!("deploy of {tag} asked"), app.now())?;
     }
     tx.execute("UPDATE deploy_apps SET token_last_used = ? WHERE id = ?", params![app.now(), row.id])?;
     tx.commit()?;
-    queued(app, &conn, &row, job)
+    queued(app, &conn, &row, &job)
 }
 
 #[derive(Deserialize)]
@@ -785,11 +789,10 @@ pub struct Wait {
 /// The token is looked up again every time, so it stops working at once when it is revoked.
 pub async fn ci_wait(State(app): State<Shared>, headers: HeaderMap, Path(id): Path<String>, Query(query): Query<Wait>) -> Result<Json<CiDeploy>, ApiError> {
     let hash = api::agent_token(&headers)?;
-    let id: i64 = id.parse().unwrap_or_default();
     let look = move |app: &App| {
         let conn = app.conn();
         let row = deploy::find_by_token(&conn, &hash, app.now())?;
-        let deploy = deploy::deploy(&conn, row.id, id)?.ok_or_else(|| ApiError::not_found("This deploy does not exist."))?;
+        let deploy = deploy::deploy(&conn, &row.id, &id)?.ok_or_else(|| ApiError::not_found("This deploy does not exist."))?;
         Ok((row, deploy))
     };
     let (_, deploy) = wait_for(&app, query.wait.unwrap_or(0), auth::Queue::Ci, look).await?;
@@ -800,7 +803,7 @@ pub async fn ci_wait(State(app): State<Shared>, headers: HeaderMap, Path(id): Pa
 pub async fn wait_for(
     app: &Shared,
     secs: u64,
-    queue: fn(i64) -> auth::Queue,
+    queue: fn(String) -> auth::Queue,
     look: impl Fn(&App) -> Result<(Row, Deploy), ApiError> + Clone + Send + 'static,
 ) -> Result<(Row, Deploy), ApiError> {
     let mut deployed = app.deployed.subscribe();

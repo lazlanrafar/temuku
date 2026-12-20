@@ -27,7 +27,7 @@ const KEPT_RUNS_OF_APP: i64 = 200;
 const NEXT: usize = 3;
 
 /// A run as the deployer reports it, perhaps not for the first time.
-pub fn record(app: &App, server: i64, run: CronRun) -> Result<(), ApiError> {
+pub fn record(app: &App, server: &str, run: CronRun) -> Result<(), ApiError> {
     let CronRun { app: slug, name, started, secs, outcome, exit_code, log } = run;
     let outcome = match outcome {
         CronOutcome::Running => "running",
@@ -50,7 +50,7 @@ pub fn record(app: &App, server: i64, run: CronRun) -> Result<(), ApiError> {
     }
     let mut log = deploy::plain(&log);
     if ended && !log.is_empty() {
-        log = match deploy::hidden(app, &conn, row.id) {
+        log = match deploy::hidden(app, &conn, &row.id) {
             Ok(hidden) => hidden.text(&log),
             Err(_) => "The output is not shown, because the hub cannot check it for secret values.".into(),
         };
@@ -71,7 +71,7 @@ pub fn record(app: &App, server: i64, run: CronRun) -> Result<(), ApiError> {
     let alert = if ended { evaluate(&tx, &row, app.now())? } else { None };
     tx.commit()?;
     // The page loads the runs again when it hears of the app.
-    deploy::publish(app, &conn, row.id)?;
+    deploy::publish(app, &conn, &row.id)?;
     if let Some(server) = alert {
         app.publish(&monitor::load_summary(&conn, server, app.now())?);
     }
@@ -87,11 +87,11 @@ pub fn evaluate(conn: &Connection, row: &Row, now: i64) -> Result<Option<monitor
                AND started = (SELECT max(started) FROM cron_runs WHERE app_id = ?1 AND name = r.name AND outcome IN ('ok', 'failed', 'time_limit'))
              ORDER BY started DESC",
         )?
-        .query_map([row.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .query_map([&row.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<_, _>>()?;
     // A job that was taken out of the app fails no more.
     let failing = failing.into_iter().find(|(name, ..)| row.config.cron.iter().any(|j| j.name == *name));
-    let open = open_alert(conn, row.id)?;
+    let open = open_alert(conn, &row.id)?;
     if failing.is_some() == open.is_some() {
         return Ok(None);
     }
@@ -107,21 +107,21 @@ pub fn evaluate(conn: &Connection, row: &Row, now: i64) -> Result<Option<monitor
             let id = alerts::open(conn, &server, "cron", Some(&row.title()), format!("{place}: the scheduled job {name} {how}."), now)?;
             conn.prepare_cached("UPDATE deploy_apps SET cron_alert = ? WHERE id = ?")?.execute(params![id, row.id])?;
         }
-        (None, Some(id)) => alerts::resolve(conn, id, &format!("{place}: the scheduled jobs work again."), now)?,
+        (None, Some(id)) => alerts::resolve(conn, &id, &format!("{place}: the scheduled jobs work again."), now)?,
         (None, None) => {}
     }
     Ok(Some(server))
 }
 
-fn open_alert(conn: &Connection, app: i64) -> rusqlite::Result<Option<i64>> {
+fn open_alert(conn: &Connection, app: &str) -> rusqlite::Result<Option<String>> {
     conn.prepare_cached("SELECT a.id FROM deploy_apps d JOIN alerts a ON a.id = d.cron_alert WHERE d.id = ? AND a.resolved_at IS NULL")?
-        .query_row([app], |r| r.get(0))
+        .query_row([&app], |r| r.get(0))
         .optional()
 }
 
 /// The app is being removed, and its alert with it.
-pub fn forget(conn: &Connection, app: i64, now: i64) -> rusqlite::Result<()> {
-    open_alert(conn, app)?.map_or(Ok(()), |id| alerts::resolve_silently(conn, id, now))
+pub fn forget(conn: &Connection, app: &str, now: i64) -> rusqlite::Result<()> {
+    open_alert(conn, app)?.map_or(Ok(()), |id| alerts::resolve_silently(conn, &id, now))
 }
 
 #[derive(Serialize)]
@@ -143,7 +143,7 @@ pub struct Run {
 }
 
 /// The saved jobs of an app with their next and last runs.
-pub fn history(app: &App, user: User, id: &str) -> Result<Vec<Job>, ApiError> {
+pub fn history(app: &App, user: &User, id: &str) -> Result<Vec<Job>, ApiError> {
     if !user.admin {
         return Err(ApiError::admin_only());
     }
@@ -152,7 +152,7 @@ pub fn history(app: &App, user: User, id: &str) -> Result<Vec<Job>, ApiError> {
     let mut runs: HashMap<String, Vec<Run>> = HashMap::new();
     let found = conn
         .prepare_cached("SELECT name, started, secs, outcome, exit_code, log FROM cron_runs WHERE app_id = ? ORDER BY started DESC")?
-        .query_map([row.id], |r| Ok((r.get::<_, String>(0)?, Run { started: r.get(1)?, secs: r.get(2)?, outcome: r.get(3)?, exit_code: r.get(4)?, log: r.get(5)? })))?
+        .query_map([&row.id], |r| Ok((r.get::<_, String>(0)?, Run { started: r.get(1)?, secs: r.get(2)?, outcome: r.get(3)?, exit_code: r.get(4)?, log: r.get(5)? })))?
         .collect::<Result<Vec<_>, _>>()?;
     found.into_iter().for_each(|(name, run)| runs.entry(name).or_default().push(run));
     let minute = app.now() / 60;
@@ -164,7 +164,7 @@ pub fn history(app: &App, user: User, id: &str) -> Result<Vec<Job>, ApiError> {
 }
 
 /// Sent to the deployer, which runs it in the version that serves. Refused while a run of the job goes on.
-pub fn run_now(app: &App, user: User, id: &str, name: &str) -> Result<(), ApiError> {
+pub fn run_now(app: &App, user: &User, id: &str, name: &str) -> Result<(), ApiError> {
     if !user.admin {
         return Err(ApiError::admin_only());
     }
@@ -176,20 +176,20 @@ pub fn run_now(app: &App, user: User, id: &str, name: &str) -> Result<(), ApiErr
     if conn.prepare_cached(going)?.exists(params![row.id, name, app.now() - i64::from(job.limit_secs) - 60])? {
         return Err(ApiError::conflict("cron_running", "This job runs now. Wait until it ends."));
     }
-    if deploy::outdated(&conn, row.server_id)? {
+    if deploy::outdated(&conn, &row.server_id)? {
         return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for scheduled jobs. Update it with its install command."));
     }
-    deployer::run_cron(app, row.server_id, row.slug.clone(), name.into())?;
+    deployer::run_cron(app, &row.server_id, row.slug.clone(), name.into())?;
     let by = deploy::actor(&conn, user)?;
-    deploy::note(&conn, row.server_id, Some(&row.title()), &by, &format!("run of the scheduled job {name} asked"), app.now())?;
+    deploy::note(&conn, &row.server_id, Some(&row.title()), &by, &format!("run of the scheduled job {name} asked"), app.now())?;
     Ok(())
 }
 
 pub async fn runs(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Vec<Job>>, ApiError> {
-    app.blocking(move |app| history(app, user, &id).map(Json)).await
+    app.blocking(move |app| history(app, &user, &id).map(Json)).await
 }
 
 pub async fn run(State(app): State<Shared>, Extension(user): Extension<User>, Path((id, name)): Path<(String, String)>) -> Result<StatusCode, ApiError> {
-    app.blocking(move |app| run_now(app, user, &id, &name)).await?;
+    app.blocking(move |app| run_now(app, &user, &id, &name)).await?;
     Ok(StatusCode::ACCEPTED)
 }

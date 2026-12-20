@@ -18,7 +18,7 @@
   const PAGE = 50
   const only = $derived(server ?? route.current.query.get('server'))
   let items = $state.raw<AlertEvent[] | null>(null)
-  let next = $state<number | null>(null)
+  let next = $state<string | null>(null)
   let error = $state('')
   let busy = $state(false)
   let shown = 0
@@ -30,7 +30,7 @@
   const live = $derived(openAlerts(servers.filter((s) => !only || s.id === only)).map((a) => a.id + a.text.replace(/\d+/g, '')))
   const signature = $derived(live.join())
 
-  function page(limit: number, before: number | null) {
+  function page(limit: number, before: string | null) {
     const query = new URLSearchParams({ limit: String(limit) })
     if (only) query.set('server', only)
     if (before !== null) query.set('before', String(before))
@@ -44,7 +44,7 @@
     let active = true
     const load = async () => {
       let all: AlertEvent[] = []
-      let cursor: number | null = null
+      let cursor: string | null = null
       // An alert that opened long ago can sit below the first page, and it belongs on top.
       for (let round = 0; round < 5; round++) {
         const result: AlertPage = await page(Math.min(200, Math.max(PAGE, shown)), cursor)

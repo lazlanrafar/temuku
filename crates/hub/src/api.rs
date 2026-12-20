@@ -401,8 +401,12 @@ async fn report(State(app): State<Shared>, req: Request) -> Result<StatusCode, A
 
 // ---- servers
 
-pub fn parse_id(id: &str) -> Result<i64, ApiError> {
-    id.parse().map_err(|_| ApiError::not_found("This server does not exist."))
+/// An id from a path or a query: a CUID2. Anything else is a server that does not exist.
+pub fn parse_id(id: &str) -> Result<String, ApiError> {
+    match temuku_proto::deploy::check::job(id) {
+        true => Ok(id.into()),
+        false => Err(ApiError::not_found("This server does not exist.")),
+    }
 }
 
 pub fn clean_name(name: &str) -> Result<String, ApiError> {
@@ -436,7 +440,7 @@ async fn list_servers(State(app): State<Shared>, Extension(user): Extension<User
     app.blocking(move |app| Ok(Json(summaries(app, user.viewer())?))).await
 }
 
-fn summaries(app: &App, viewer: Option<i64>) -> Result<Vec<monitor::Summary>, ApiError> {
+fn summaries(app: &App, viewer: Option<&str>) -> Result<Vec<monitor::Summary>, ApiError> {
     let conn = app.conn();
     monitor::servers(&conn, viewer)?.into_iter().map(|s| monitor::load_summary(&conn, s, app.now())).collect()
 }
@@ -451,8 +455,12 @@ async fn create_server(State(app): State<Shared>, Body(body): Body<NewServer>) -
         let name = clean_name(&body.name)?;
         let (token, install_command) = enroll_command(app)?;
         let conn = app.conn();
-        conn.execute("INSERT INTO servers (name, token_hash, created_at) VALUES (?, ?, ?)", params![name, auth::sha256(&token), app.now()])?;
-        let server = monitor::load_summary(&conn, monitor::server(&conn, conn.last_insert_rowid())?, app.now())?;
+        let id: String = conn.query_row(
+            "INSERT INTO servers (name, token_hash, created_at) VALUES (?, ?, ?) RETURNING id",
+            params![name, auth::sha256(&token), app.now()],
+            |r| r.get(0),
+        )?;
+        let server = monitor::load_summary(&conn, monitor::server(&conn, &id)?, app.now())?;
         app.publish(&server);
         Ok(Json(Enrolled { server, install_command }))
     })
@@ -463,9 +471,9 @@ async fn get_server(State(app): State<Shared>, Extension(user): Extension<User>,
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let conn = app.conn();
-        let server = monitor::server_for(&conn, user, id)?;
-        let report = monitor::latest_report(&conn, id)?;
-        let disk_usage = disk::latest(&conn, id)?;
+        let server = monitor::server_for(&conn, &user, &id)?;
+        let report = monitor::latest_report(&conn, &id)?;
+        let disk_usage = disk::latest(&conn, &id)?;
         let server = monitor::summary(&conn, server, report.as_ref(), app.now())?;
         Ok(Json(serde_json::json!({ "server": server, "report": report, "disk_usage": disk_usage })))
     })
@@ -487,11 +495,11 @@ async fn update_server(
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let mut server = monitor::server(&tx, id)?;
+        let mut server = monitor::server(&tx, &id)?;
         if let Some(name) = &body.name {
             server.name = clean_name(name)?;
         }
-        let report = monitor::latest_report(&tx, id)?;
+        let report = monitor::latest_report(&tx, &id)?;
         if let Some(t) = body.thresholds {
             if ![t.cpu, t.mem, t.disk].iter().all(|p| (1.0..=100.0).contains(p)) || !(30..=86_400).contains(&t.offline_secs) {
                 return Err(ApiError::bad(
@@ -522,10 +530,10 @@ async fn delete_server(State(app): State<Shared>, Path(id): Path<String>) -> Res
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let conn = app.conn();
-        monitor::server(&conn, id)?;
-        conn.execute("DELETE FROM servers WHERE id = ?", [id])?;
-        live::disconnect(app, id);
-        deployer::disconnect(app, id);
+        monitor::server(&conn, &id)?;
+        conn.execute("DELETE FROM servers WHERE id = ?", [&id])?;
+        live::disconnect(app, &id);
+        deployer::disconnect(app, &id);
         // An error only means that no browser is listening.
         let _ = app.events.send(live::Event::Deleted { id });
         app.access_changed();
@@ -539,9 +547,9 @@ async fn rotate_token(State(app): State<Shared>, Path(id): Path<String>) -> Resu
     app.blocking(move |app| {
         let (token, install_command) = enroll_command(app)?;
         let conn = app.conn();
-        let server = monitor::server(&conn, id)?;
+        let server = monitor::server(&conn, &id)?;
         conn.execute("UPDATE servers SET token_hash = ? WHERE id = ?", params![auth::sha256(&token), id])?;
-        live::disconnect(app, id);
+        live::disconnect(app, &id);
         Ok(Json(Enrolled { server: monitor::load_summary(&conn, server, app.now())?, install_command }))
     })
     .await
@@ -590,7 +598,7 @@ async fn history(
     };
     app.blocking(move |app| {
         let conn = app.conn();
-        monitor::server_for(&conn, user, id)?;
+        monitor::server_for(&conn, &user, &id)?;
         let from = app.now() - range;
         let Some(group) = q.group else {
             let points: Vec<Point> = conn
@@ -622,7 +630,7 @@ async fn list_apps(State(app): State<Shared>, Extension(user): Extension<User>, 
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let conn = app.conn();
-        Ok(Json(apps::list(&conn, &monitor::server_for(&conn, user, id)?)?))
+        Ok(Json(apps::list(&conn, &monitor::server_for(&conn, &user, &id)?)?))
     })
     .await
 }
@@ -642,7 +650,7 @@ async fn watch_app(
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let server = monitor::server(&tx, id)?;
+        let server = monitor::server(&tx, &id)?;
         apps::watch(&tx, &server, &body.key, body.watched, app.now())?;
         let list = apps::list(&tx, &server)?;
         let summary = monitor::load_summary(&tx, server, app.now())?;
@@ -669,8 +677,8 @@ async fn growth(
     let days = days.ok_or_else(|| ApiError::bad("invalid_days", "Use 1 to 30 days."))?;
     app.blocking(move |app| {
         let conn = app.conn();
-        monitor::server_for(&conn, user, id)?;
-        Ok(Json(disk::growth(&conn, id, days)?))
+        monitor::server_for(&conn, &user, &id)?;
+        Ok(Json(disk::growth(&conn, &id, days)?))
     })
     .await
 }
@@ -678,7 +686,7 @@ async fn growth(
 #[derive(Deserialize)]
 struct AlertQuery {
     server: Option<String>,
-    before: Option<i64>,
+    before: Option<String>,
     limit: Option<usize>,
 }
 
@@ -687,14 +695,17 @@ async fn alert_log(
     Extension(user): Extension<User>,
     query: Result<Query<AlertQuery>, axum::extract::rejection::QueryRejection>,
 ) -> Result<Json<alerts::AlertPage>, ApiError> {
-    let Query(q) = query.map_err(|_| ApiError::bad("invalid_query", "Use whole numbers for before and limit."))?;
+    let Query(q) = query.map_err(|_| ApiError::bad("invalid_query", "Use an id from next for before, and a whole number for limit."))?;
     let server = q.server.as_deref().map(parse_id).transpose()?;
+    if q.before.as_deref().is_some_and(|before| !temuku_proto::deploy::check::job(before)) {
+        return Err(ApiError::bad("invalid_query", "Use an id from next for before, and a whole number for limit."));
+    }
     app.blocking(move |app| {
         let conn = app.conn();
-        if let Some(id) = server {
-            monitor::server_for(&conn, user, id)?;
+        if let Some(id) = &server {
+            monitor::server_for(&conn, &user, id)?;
         }
-        Ok(Json(alerts::page(&conn, user.viewer(), server, false, q.before, q.limit.unwrap_or(50).clamp(1, 200))?))
+        Ok(Json(alerts::page(&conn, user.viewer(), server.as_deref(), false, q.before.as_deref(), q.limit.unwrap_or(50).clamp(1, 200))?))
     })
     .await
 }
@@ -723,7 +734,7 @@ async fn mute_server(State(app): State<Shared>, Path(id): Path<String>, Body(bod
         let mut conn = app.conn();
         let tx = conn.transaction()?;
         tx.execute("UPDATE servers SET muted_until = ? WHERE id = ?", params![until, id])?;
-        let summary = monitor::load_summary(&tx, monitor::server(&tx, id)?, now)?;
+        let summary = monitor::load_summary(&tx, monitor::server(&tx, &id)?, now)?;
         alerts::announce(&tx, now)?;
         tx.commit()?;
         app.publish(&summary);
@@ -739,7 +750,7 @@ async fn mute_all(State(app): State<Shared>, Body(body): Body<Mute>) -> Result<J
         {
             let mut conn = app.conn();
             let tx = conn.transaction()?;
-            tx.execute("UPDATE settings SET muted_until = ?", [until])?;
+            tx.execute("UPDATE settings SET muted_until = ?", [&until])?;
             alerts::announce(&tx, now)?;
             tx.commit()?;
         }
@@ -861,16 +872,17 @@ async fn events(
     let mut stopping = app.stopping.subscribe();
     // Subscribed before the access is read, so no change falls in between.
     let mut access = app.access.subscribe();
+    let session = user.session;
     let look = move |app: &App| {
         let conn = app.conn();
-        let user = auth::user_of(&conn, user.session)?;
-        user.map(|user| Ok::<_, ApiError>((user, users::scope(&conn, user)?))).transpose()
+        let user = auth::user_of(&conn, session)?;
+        user.map(|user| Ok::<_, ApiError>((users::scope(&conn, &user)?, user))).transpose().map(|found| found.map(|(scope, user)| (user, scope)))
     };
     let Some((user, scope)) = app.blocking(look).await? else { return Err(ApiError::unauthorized("unauthenticated", "Log in to continue.")) };
     // Sessions expire without a signal.
     let mut recheck = tokio::time::interval(Duration::from_secs(60));
     recheck.reset();
-    let chosen: Option<i64> = query.ok().and_then(|q| q.0.server?.parse().ok());
+    let chosen: Option<String> = query.ok().and_then(|q| q.0.server);
     let viewer = Viewer::new(&app);
     let mut queue: VecDeque<(&str, Arc<str>)> = VecDeque::new();
     let mut doubt = false;
@@ -887,25 +899,28 @@ async fn events(
         if let Some((name, json)) = queue.pop_front() {
             return Some(Ok(Event::default().event(name).data(&*json)));
         }
-        let allowed = |id: i64| scope.as_ref().is_none_or(|scope| scope.contains(&id));
+        let allowed = |id: &str| scope.as_ref().is_none_or(|scope| scope.contains(id));
         tokio::select! {
             event = rx.recv() => match event {
-                Ok(live::Event::Server { id, json }) if allowed(id) => queue.push_back(("server", json)),
-                Ok(live::Event::Deleted { id }) if allowed(id) => queue.push_back(("server_deleted", serde_json::json!({ "id": id.to_string() }).to_string().into())),
-                Ok(live::Event::Live { id, brief, full }) if allowed(id) => queue.push_back(("live", if chosen == Some(id) { full } else { brief })),
-                Ok(live::Event::Deploy { id, json }) if allowed(id) => queue.push_back(("deploy", json)),
-                Ok(live::Event::Project { id, json }) if allowed(id) => queue.push_back(("project", json)),
+                Ok(live::Event::Server { id, json }) if allowed(&id) => queue.push_back(("server", json)),
+                Ok(live::Event::Deleted { id }) if allowed(&id) => queue.push_back(("server_deleted", serde_json::json!({ "id": id }).to_string().into())),
+                Ok(live::Event::Live { id, brief, full }) if allowed(&id) => queue.push_back(("live", if chosen.as_ref() == Some(&id) { full } else { brief })),
+                Ok(live::Event::Deploy { id, json }) if allowed(&id) => queue.push_back(("deploy", json)),
+                Ok(live::Event::Project { id, json }) if allowed(&id) => queue.push_back(("project", json)),
                 // Only an admin has no limits.
                 Ok(live::Event::Proposal { json }) if scope.is_none() => queue.push_back(("proposal", json)),
                 Ok(_) => {}
                 // A slow browser missed updates: send the current state of every server and app instead.
                 Err(RecvError::Lagged(_)) => {
                     rx = rx.resubscribe();
-                    let all = app.blocking(move |app| summaries(app, user.viewer())).await.ok()?;
+                    let who = user.clone();
+                    let all = app.blocking(move |app| summaries(app, who.viewer())).await.ok()?;
                     queue.extend(all.iter().filter_map(|s| serde_json::to_string(s).ok()).map(|json| ("server", json.into())));
-                    let apps = app.blocking(move |app| deploy::events(app, user.viewer())).await.ok()?;
+                    let who = user.clone();
+                    let apps = app.blocking(move |app| deploy::events(app, who.viewer())).await.ok()?;
                     queue.extend(apps.into_iter().map(|json| ("deploy", json.into())));
-                    let projects = app.blocking(move |app| Ok(projects::events(&app.conn(), user.viewer())?)).await.ok()?;
+                    let who = user.clone();
+                    let projects = app.blocking(move |app| Ok(projects::events(&app.conn(), who.viewer())?)).await.ok()?;
                     queue.extend(projects.into_iter().map(|json| ("project", json.into())));
                     if scope.is_none() {
                         let proposal = app.blocking(move |app| Ok(proposals::latest(&app.conn())?)).await.ok()?;

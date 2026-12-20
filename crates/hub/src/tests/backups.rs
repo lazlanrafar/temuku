@@ -679,7 +679,7 @@ async fn failing_days_never_push_out_the_good_ones() {
 /// Sets `key` of `database` in the newest backup run, or removes it with Null.
 fn change_run(hub: &Hub, db: &str, database: &str, key: &str, value: Value) {
     let conn = hub.app.conn();
-    let (id, text): (i64, String) = conn.query_row("SELECT id, databases FROM backups WHERE app_id = ? AND kind = 'backup' ORDER BY started DESC LIMIT 1", [db], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    let (id, text): (String, String) = conn.query_row("SELECT id, databases FROM backups WHERE app_id = ? AND kind = 'backup' ORDER BY started DESC, rowid DESC LIMIT 1", [db], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
     let mut databases: Value = serde_json::from_str(&text).unwrap();
     let d = databases.as_array_mut().unwrap().iter_mut().find(|d| d["database"] == database).unwrap().as_object_mut().unwrap();
     match value {
@@ -739,7 +739,7 @@ async fn a_restore_that_nobody_saw_end_leaves_its_database_over() {
     let run = view(&hub, &db).await["runs"][0]["id"].clone();
     let path = format!("/api/deploy/apps/{db}/backups/restore");
     let copy = |hub: &Hub| {
-        let tenants = hub.app.conn().prepare("SELECT id, project_id IS NULL, done >= version FROM tenants WHERE name = 'shop_restored_20261219'").unwrap().query_row([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?))).ok();
+        let tenants = hub.app.conn().prepare("SELECT id, project_id IS NULL, done >= version FROM tenants WHERE name = 'shop_restored_20261219'").unwrap().query_row([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?, r.get::<_, bool>(2)?))).ok();
         tenants
     };
 

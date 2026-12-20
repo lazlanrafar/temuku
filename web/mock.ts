@@ -85,7 +85,7 @@ const apps: WatchedApp[] = [
 const sortedApps = () => apps.toSorted((a, b) => Number(a.running) - Number(b.running) || a.label.localeCompare(b.label))
 
 const event = (id: number, s: [string, string], kind: AlertKind, text: string, hours: number, minutes: number | null, subject: string | null = null): AlertEvent => ({
-  id, server_id: s[0], server_name: s[1], kind, subject, message: `${s[1]}: ${text}`, opened_at: now() - hours * 3600, resolved_at: minutes === null ? null : now() - hours * 3600 + minutes * 60, muted: false,
+  id: String(id), server_id: s[0], server_name: s[1], kind, subject, message: `${s[1]}: ${text}`, opened_at: now() - hours * 3600, resolved_at: minutes === null ? null : now() - hours * 3600 + minutes * 60, muted: false,
 })
 const [A, B, C] = [['srv_a', 'coolify-main'], ['srv_b', 'web-1'], ['srv_c', 'backup-sg']] as [string, string][]
 const events: AlertEvent[] = process.env.EMPTY ? [] : [
@@ -95,7 +95,7 @@ const events: AlertEvent[] = process.env.EMPTY ? [] : [
   event(0, A!, 'app', 'app nightly-report is down', 25, null, 'nightly-report'),
   ...Array.from({ length: 170 }, (_, i) => event(i, [A!, B!, C!][i % 3]!, (['mem', 'cpu', 'offline', 'disk_soon'] as const)[i % 4]!, ['RAM 93% used (limit 90%). Largest: Shop / api, 1.4 GB', 'CPU 97% used for 10 minutes (limit 90%)', 'no report for 2 minutes', 'SSD full in about 6 days'][i % 4]!, 27 + i * 9, 4 + i * 7)),
   event(0, A!, 'disk', 'disk 87% used (limit 85%). Largest: shop_postgres-data', 700, null),
-].sort((a, b) => b.opened_at - a.opened_at).map((e, i, all) => ({ ...e, id: all.length - i, muted: i % 7 === 5 }))
+].sort((a, b) => b.opened_at - a.opened_at).map((e, i, all) => ({ ...e, id: `a${String(all.length - i).padStart(3, '0')}`, muted: i % 7 === 5 }))
 
 function growth(days: number): Growth {
   const c = (kind: DiskItem['kind'], name: string, gb: number, change: number, added = false) => ({ kind, name, bytes: gb * GB, change: change * GB, added })
@@ -318,7 +318,7 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
   }
   if (key === 'GET /alerts') {
     const q = url.searchParams
-    const found = events.filter((e) => sees(e.server_id) && (!q.get('server') || e.server_id === q.get('server')) && (!q.get('before') || e.id < Number(q.get('before'))))
+    const found = events.filter((e) => sees(e.server_id) && (!q.get('server') || e.server_id === q.get('server')) && (!q.get('before') || e.id < q.get('before')!))
     const page = found.slice(0, Number(q.get('limit') ?? 50))
     return Response.json({ items: page, next: page.length < found.length ? page.at(-1)!.id : null })
   }

@@ -16,7 +16,7 @@ use std::{
     thread::{self, sleep},
     time::{Duration, Instant},
 };
-use temuku_proto::deploy::{CronOutcome, CronRun, Docker, FromDeployer, JobResult, LoginState, Unused};
+use temuku_proto::deploy::{CronOutcome, CronRun, Docker, FromDeployer, Job, JobResult, LoginState, Unused};
 use tungstenite::{accept, Error, Message};
 
 #[path = "../src/web.rs"]
@@ -183,8 +183,8 @@ impl Hub {
         panic!("waited {secs} s for {what}; seen: {:#?}", &self.seen.lock().unwrap()[from..]);
     }
 
-    fn result(&self, from: usize, job: i64, secs: u64) -> JobResult {
-        let of = |r: &JobResult| (r.job == job).then(|| r.clone());
+    fn result(&self, from: usize, job: &Job, secs: u64) -> JobResult {
+        let of = |r: &JobResult| (r.job == *job).then(|| r.clone());
         self.wait(&format!("job {job}"), from, secs, |m| match m {
             FromDeployer::Done(r) => of(r),
             FromDeployer::Hello { results, .. } => results.iter().find_map(of),
@@ -194,9 +194,9 @@ impl Hub {
     }
 }
 
-fn step_name(m: &FromDeployer) -> Option<(i64, String)> {
+fn step_name(m: &FromDeployer) -> Option<(Job, String)> {
     let FromDeployer::Step { job, step } = m else { return None };
-    Some((*job, serde_json::to_value(step).unwrap().as_str().unwrap().to_string()))
+    Some((job.clone(), serde_json::to_value(step).unwrap().as_str().unwrap().to_string()))
 }
 
 // ---- helpers
@@ -296,8 +296,9 @@ struct Test {
 }
 
 impl Test {
-    fn next(&self) -> i64 {
-        self.job.fetch_add(1, SeqCst) + 1
+    /// Shaped like a CUID2: 24 of a-z and 0-9, a letter first.
+    fn next(&self) -> Job {
+        Job(format!("j{:023}", self.job.fetch_add(1, SeqCst) + 1))
     }
 
     fn spec(&self, tag: &str, host: &str, code: u16) -> Value {
@@ -305,7 +306,7 @@ impl Test {
             "volumes": [], "health_path": "/health", "health_secs": 20, "single": false, "drain_secs": 2, "stop_secs": 3, "memory_mb": 64, "milli_cpus": null })
     }
 
-    fn send(&self, app: &str, mut action: Value) -> (i64, usize) {
+    fn send(&self, app: &str, mut action: Value) -> (Job, usize) {
         let (job, from) = (self.next(), self.hub.mark());
         if action.get("do").is_none() {
             action["do"] = json!("deploy");
@@ -316,7 +317,7 @@ impl Test {
 
     fn run(&self, app: &str, action: Value) -> JobResult {
         let (job, from) = self.send(app, action);
-        self.hub.result(from, job, 90)
+        self.hub.result(from, &job, 90)
     }
 
     fn good(&self, app: &str, action: Value) -> JobResult {
@@ -458,6 +459,36 @@ fn main() {
     let r = t.good("shop", first);
     assert!(r.message.contains("already runs"), "{}", r.message);
 
+    if want("legacy") {
+        title("a container and state of a deployer before 1.1.0, with a numeric job");
+        // An older hub numbers its jobs, and this deployer still takes a number.
+        let (old, from) = (Job::from("42"), t.hub.mark());
+        let mut action = t.spec("v1", "legacy.test", 201);
+        action["do"] = json!("deploy");
+        t.hub.send(json!({ "type": "run", "job": 42, "app": "legacy", "action": action }));
+        assert!(t.hub.result(from, &old, 90).ok);
+        t.one("legacy", "legacy.test", &[201]);
+        let names = r#"docker ps -a --filter label=temuku.app=legacy --format '{{.Names}} {{.Label "temuku.job"}}'"#;
+        assert_eq!(sh(names), "temuku-legacy-42 42");
+        // What a deployer before 1.1.0 wrote: the job as a number.
+        t.kill();
+        let path = "/var/lib/temuku-deployer/apps/legacy/state.json";
+        let mut state: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        (state["current"]["job"], state["last"]["job"]) = (json!(42), json!(42));
+        fs::write(path, state.to_string()).unwrap();
+        let from = t.hub.mark();
+        t.revive();
+        let (_, apps) = t.hub.wait("hello", from, 90, |m| if let FromDeployer::Hello { apps, .. } = m { Some(apps.clone()) } else { None });
+        assert!(apps.iter().any(|a| a.app == "legacy" && a.job == Some(old.clone())), "{apps:?}");
+        // A hub since 1.1.0 replaces it with a CUID2 job.
+        let r = t.good("legacy", t.spec("v2", "legacy.test", 202));
+        t.one("legacy", "legacy.test", &[202]);
+        let state: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(state["current"]["job"], json!(r.job.0), "saved as a string");
+        assert_eq!(sh(names), format!("temuku-legacy-{} {}", r.job, r.job));
+        t.good("legacy", json!({ "do": "remove" }));
+    }
+
     // Not part of a normal run: BUSY processor, to find what only happens on a slow server.
     let hogs: Vec<_> = (0..env::var("HOGS").ok().and_then(|n| n.parse().ok()).unwrap_or(0)).map(|_| Command::new("sh").args(["-c", "while :; do :; done"]).spawn().unwrap()).collect();
 
@@ -468,7 +499,7 @@ fn main() {
         let mut switched = vec![];
         for n in 2..=11u16 {
             let (job, from) = t.send("shop", t.spec(&format!("v{n}"), "shop.test", 200 + n));
-            let at = |step: &'static str| t.hub.wait(step, from, 60, move |m| (step_name(m)? == (job, step.into())).then_some(())).0;
+            let at = |step: &'static str| t.hub.wait(step, from, 60, |m| (step_name(m)? == (job.clone(), step.into())).then_some(())).0;
             let (pull, start, check, switch) = (at("pulling"), at("starting"), at("checking"), at("switching"));
             let (done, r) = t.hub.wait("done", from, 60, |m| if let FromDeployer::Done(r) = m { (r.job == job).then(|| r.clone()) } else { None });
             assert!(r.ok, "{}", r.message);
@@ -659,12 +690,12 @@ fn main() {
         let mut big = t.spec("big", "room.test", 201);
         big["image"] = json!(SLOW);
         let (job, from) = t.send("room", big);
-        t.hub.wait("pulling", from, 20, |m| (step_name(m)? == (job, "pulling".into())).then_some(()));
+        t.hub.wait("pulling", from, 20, |m| (step_name(m)? == (job.clone(), "pulling".into())).then_some(()));
         sleep(Duration::from_secs(5));
         let during = used();
         sh("fallocate -l 800m /var/lib/containerd/full");
         let start = Instant::now();
-        let r = t.hub.result(from, job, 60);
+        let r = t.hub.result(from, &job, 60);
         println!("     after {:.1} s: {}", start.elapsed().as_secs_f64(), r.message);
         assert!(!r.ok && r.message.contains("before the disk is full"), "{}", r.message);
         assert!(during > before + 10, "the download had begun: {before} MB, then {during} MB");
@@ -757,12 +788,12 @@ fn main() {
         title("a hub that disappears in the middle");
         t.good("gone", t.spec("v1", "gone.test", 201));
         let (job, from) = t.send("gone", t.spec("slow", "gone.test", 202));
-        t.hub.wait("checking", from, 30, |m| (step_name(m)? == (job, "checking".into())).then_some(()));
+        t.hub.wait("checking", from, 30, |m| (step_name(m)? == (job.clone(), "checking".into())).then_some(()));
         t.hub.away.store(true, SeqCst);
         until("the deploy ends without a hub", 40, || status("gone.test") == Ok(202));
         let from = t.hub.mark();
         t.hub.away.store(false, SeqCst);
-        let r = t.hub.result(from, job, 90);
+        let r = t.hub.result(from, &job, 90);
         assert!(r.ok);
         // The same job again: the stored answer, and nothing changes.
         until("the old version is gone", 30, || sh("docker ps -q --filter label=temuku.app=gone").lines().count() == 1);
@@ -770,7 +801,7 @@ fn main() {
         let mut action = t.spec("slow", "gone.test", 202);
         action["do"] = json!("deploy");
         t.hub.send(json!({ "type": "run", "job": job, "app": "gone", "action": action }));
-        assert_eq!(t.hub.result(from, job, 20), r);
+        assert_eq!(t.hub.result(from, &job, 20), r);
         assert_eq!(before, sh("docker ps -q --filter label=temuku.app=gone"));
     }
 
@@ -1290,9 +1321,9 @@ fn crashes(t: &Test, app: &str, single: bool, delays: &[u64], forgets: bool, bro
             let new = if now == 201 { 202 } else { 201 };
             let (job, from) = t.send(app, spec(&format!("v{}", new - 200), new));
             if step == "draining" {
-                t.hub.result(from, job, 60);
+                t.hub.result(from, &job, 60);
             } else {
-                t.hub.wait(step, from, 30, |m| (step_name(m)? == (job, step.into())).then_some(()));
+                t.hub.wait(step, from, 30, |m| (step_name(m)? == (job.clone(), step.into())).then_some(()));
             }
             sleep(ms(*delay));
             broken(t);
@@ -1303,7 +1334,7 @@ fn crashes(t: &Test, app: &str, single: bool, delays: &[u64], forgets: bool, bro
                 FromDeployer::Done(r) => r.job == job,
                 _ => false,
             }) || !forgets;
-            let r = if known { Some(t.hub.result(0, job, 120)) } else { None };
+            let r = if known { Some(t.hub.result(0, &job, 120)) } else { None };
             let serves = t.one(app, host, &[now, new]);
             println!("     {step} + {delay} ms: {}, {serves} serves", r.as_ref().map_or("job unknown to the deployer".into(), |r| format!("{} ({})", if r.ok { "done" } else { "failed" }, r.message)));
             if let Some(r) = r {

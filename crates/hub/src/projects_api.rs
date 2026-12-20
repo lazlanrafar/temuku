@@ -18,11 +18,11 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 pub async fn list(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<Json<Vec<Summary>>, ApiError> {
-    app.blocking(move |app| projects::summaries(app, user).map(Json)).await
+    app.blocking(move |app| projects::summaries(app, &user).map(Json)).await
 }
 
 pub async fn get(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<View>, ApiError> {
-    app.blocking(move |app| projects::read(app, user, &id).map(Json)).await
+    app.blocking(move |app| projects::read(app, &user, &id).map(Json)).await
 }
 
 #[derive(Deserialize)]
@@ -39,14 +39,14 @@ pub async fn create(State(app): State<Shared>, Extension(user): Extension<User>,
         let id = {
             let mut conn = app.conn();
             let tx = conn.transaction()?;
-            monitor::server(&tx, server)?;
-            let id = projects::create(&tx, server, name)?;
-            deploy::note(&tx, server, Some(name), &deploy::actor(&tx, user)?, "project added", app.now())?;
+            monitor::server(&tx, &server)?;
+            let id = projects::create(&tx, &server, name)?;
+            deploy::note(&tx, &server, Some(name), &deploy::actor(&tx, &user)?, "project added", app.now())?;
             tx.commit()?;
             id
         };
-        projects::changed(app, server, id);
-        projects::read(app, user, &id.to_string()).map(Json)
+        projects::changed(app, &server, &id);
+        projects::read(app, &user, &id).map(Json)
     })
     .await
 }
@@ -68,32 +68,32 @@ pub async fn update(State(app): State<Shared>, Extension(user): Extension<User>,
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let mut project = projects::find(&tx, user, &id)?;
-        let by = deploy::actor(&tx, user)?;
+        let mut project = projects::find(&tx, &user, &id)?;
+        let by = deploy::actor(&tx, &user)?;
         let mut different = Vec::new();
         // Before the name: what is refused while others use it is named under the old one.
         if let Some(shared) = body.is_shared.filter(|shared| *shared != project.shared) {
             projects::set_shared(&tx, &project, shared)?;
             project.shared = shared;
             let what = if shared { "project shared with the other projects of its server" } else { "project no longer shared" };
-            deploy::note(&tx, project.server_id, Some(&project.name), &by, what, app.now())?;
-            different = projects::refresh(app, &tx, project.id)?;
+            deploy::note(&tx, &project.server_id, Some(&project.name), &by, what, app.now())?;
+            different = projects::refresh(app, &tx, &project.id)?;
         }
         if let Some(name) = body.name.as_deref().map(str::trim).filter(|name| *name != project.name) {
             projects::set_title(app, &tx, &project, name)?;
-            deploy::note(&tx, project.server_id, Some(name), &by, &format!("project renamed, before: {}", project.name), app.now())?;
+            deploy::note(&tx, &project.server_id, Some(name), &by, &format!("project renamed, before: {}", project.name), app.now())?;
             if project.shared {
                 // References of other projects to the new name are no longer broken.
-                different.extend(projects::refresh(app, &tx, project.id)?);
+                different.extend(projects::refresh(app, &tx, &project.id)?);
             }
         }
         tx.commit()?;
         for id in different {
-            deploy::publish(app, &conn, id)?;
+            deploy::publish(app, &conn, &id)?;
         }
-        projects::changed_all(app, &conn, project.server_id, project.id)?;
+        projects::changed_all(app, &conn, &project.server_id, &project.id)?;
         drop(conn);
-        projects::read(app, user, &id).map(Json)
+        projects::read(app, &user, &id).map(Json)
     })
     .await
 }
@@ -102,14 +102,14 @@ pub async fn delete(State(app): State<Shared>, Extension(user): Extension<User>,
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let project = projects::find(&tx, user, &id)?;
+        let project = projects::find(&tx, &user, &id)?;
         if body.name != project.name {
             return Err(ApiError::bad("wrong_name", "Type the name of the project to delete it."));
         }
         projects::delete(&tx, &project)?;
-        deploy::note(&tx, project.server_id, Some(&project.name), &deploy::actor(&tx, user)?, "project deleted", app.now())?;
+        deploy::note(&tx, &project.server_id, Some(&project.name), &deploy::actor(&tx, &user)?, "project deleted", app.now())?;
         tx.commit()?;
-        projects::changed(app, project.server_id, project.id);
+        projects::changed(app, &project.server_id, &project.id);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -118,61 +118,61 @@ pub async fn delete(State(app): State<Shared>, Extension(user): Extension<User>,
 pub async fn set_shared(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Value>) -> Result<Json<View>, ApiError> {
     let change: EnvChange = quietly(body)?;
     app.blocking(move |app| {
-        let find = |conn: &_| projects::find(conn, user, &id).map(|p| (p.server_id, p.id, Owner::Shared(p.id), p.name));
-        change_env(app, user, change, find)?;
-        projects::read(app, user, &id).map(Json)
+        let find = |conn: &_| projects::find(conn, &user, &id).map(|p| (p.server_id, p.id.clone(), Owner::Shared(p.id), p.name));
+        change_env(app, &user, change, find)?;
+        projects::read(app, &user, &id).map(Json)
     })
     .await
 }
 
 /// The saved values, for an admin in the browser only: tokens of MCP, OAuth and CI have no way to them. Each read is noted.
-fn read_env(app: &App, user: User, find: impl Fn(&Connection) -> Result<(i64, Owner, String), ApiError>) -> Result<Json<Value>, ApiError> {
+fn read_env(app: &App, user: &User, find: impl Fn(&Connection) -> Result<(String, Owner, String), ApiError>) -> Result<Json<Value>, ApiError> {
     let conn = app.conn();
     let (server, owner, title) = find(&conn)?;
     let env = projects::secrets(app, &conn, owner)?.env;
-    deploy::note(&conn, server, Some(&title), &deploy::actor(&conn, user)?, "values of the variables shown", app.now())?;
+    deploy::note(&conn, &server, Some(&title), &deploy::actor(&conn, user)?, "values of the variables shown", app.now())?;
     Ok(Json(serde_json::json!({ "env": env })))
 }
 
 pub async fn shared_env(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    app.blocking(move |app| read_env(app, user, |conn| projects::find(conn, user, &id).map(|p| (p.server_id, Owner::Shared(p.id), p.name)))).await
+    app.blocking(move |app| read_env(app, &user, |conn| projects::find(conn, &user, &id).map(|p| (p.server_id, Owner::Shared(p.id), p.name)))).await
 }
 
 pub async fn external_env(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
     app.blocking(move |app| {
-        read_env(app, user, |conn| projects::find_external(conn, app.now(), user, &id).map(|r| (r.server_id, Owner::Service(r.id), r.title())))
+        read_env(app, &user, |conn| projects::find_external(conn, app.now(), &user, &id).map(|r| (r.title(), r.server_id, Owner::Service(r.id))).map(|(t, s, o)| (s, o, t)))
     })
     .await
 }
 
 pub async fn app_env(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Value>, ApiError> {
-    app.blocking(move |app| read_env(app, user, |conn| deploy::find(conn, user, &id).map(|r| (r.server_id, Owner::Service(r.id), r.title())))).await
+    app.blocking(move |app| read_env(app, &user, |conn| deploy::find(conn, &user, &id).map(|r| (r.title(), r.server_id, Owner::Service(r.id))).map(|(t, s, o)| (s, o, t)))).await
 }
 
 /// Changes variables that are not those of an app, and tells everybody whose deploy they have an effect on.
 fn change_env(
     app: &App,
-    user: User,
+    user: &User,
     change: EnvChange,
-    find: impl Fn(&rusqlite::Connection) -> Result<(i64, i64, Owner, String), ApiError>,
+    find: impl Fn(&rusqlite::Connection) -> Result<(String, String, Owner, String), ApiError>,
 ) -> Result<(), ApiError> {
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let (server, project, owner, title) = find(&tx)?;
-    let mut secrets = projects::secrets(app, &tx, owner)?;
+    let mut secrets = projects::secrets(app, &tx, owner.clone())?;
     let mut different = Vec::new();
     if let Some(what) = projects::edit("env", &mut secrets.env, change.set, &change.remove) {
         projects::set_secrets(app, &tx, owner, &secrets)?;
-        different = projects::refresh(app, &tx, project)?;
+        different = projects::refresh(app, &tx, &project)?;
         let by = deploy::actor(&tx, user)?;
-        deploy::note(&tx, server, Some(&title), &by, &what, app.now())?;
-        deploy::tell(&tx, server, Some(&title), &by, &what, "env", app.now())?;
+        deploy::note(&tx, &server, Some(&title), &by, &what, app.now())?;
+        deploy::tell(&tx, &server, Some(&title), &by, &what, "env", app.now())?;
     }
     tx.commit()?;
     for id in different {
-        deploy::publish(app, &conn, id)?;
+        deploy::publish(app, &conn, &id)?;
     }
-    projects::changed(app, server, project);
+    projects::changed(app, &server, &project);
     Ok(())
 }
 
@@ -194,12 +194,12 @@ pub async fn layout(State(app): State<Shared>, Extension(user): Extension<User>,
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let project = projects::find(&tx, user, &id)?;
+        let project = projects::find(&tx, &user, &id)?;
         for spot in &body.services {
-            projects::place(&tx, project.id, &spot.id, spot.x, spot.y)?;
+            projects::place(&tx, &project.id, &spot.id, spot.x, spot.y)?;
         }
         tx.commit()?;
-        projects::changed(app, project.server_id, project.id);
+        projects::changed(app, &project.server_id, &project.id);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -214,24 +214,24 @@ pub async fn create_app(
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let project = projects::find(&tx, user, &id)?;
-        let id = add_app(app, &tx, user, &project, body)?;
-        let different = projects::refresh(app, &tx, project.id)?;
+        let project = projects::find(&tx, &user, &id)?;
+        let id = add_app(app, &tx, &user, &project, body)?;
+        let different = projects::refresh(app, &tx, &project.id)?;
         tx.commit()?;
         for other in different.into_iter().filter(|other| *other != id) {
-            deploy::publish(app, &conn, other)?;
+            deploy::publish(app, &conn, &other)?;
         }
-        deploy::publish(app, &conn, id)?;
+        deploy::publish(app, &conn, &id)?;
         // References to this name are no longer broken.
-        projects::changed_all(app, &conn, project.server_id, project.id)?;
+        projects::changed_all(app, &conn, &project.server_id, &project.id)?;
         drop(conn);
-        deploy::read(app, user, &id.to_string()).map(Json)
+        deploy::read(app, &user, &id).map(Json)
     })
     .await
 }
 
 /// The one way to a new app, for the web app and for proposals. The caller works out afterwards what waits.
-pub fn add_app(app: &App, conn: &Connection, user: User, project: &Project, mut body: Map<String, Value>) -> Result<i64, ApiError> {
+pub fn add_app(app: &App, conn: &Connection, user: &User, project: &Project, mut body: Map<String, Value>) -> Result<String, ApiError> {
     let mut place = |key: &str| match body.remove(key) {
         None => Ok(0),
         Some(n) => n.as_i64().ok_or_else(|| ApiError::bad("invalid_place", "Use whole numbers from -20000 to 20000 for x and y.")),
@@ -244,32 +244,32 @@ pub fn add_app(app: &App, conn: &Connection, user: User, project: &Project, mut 
     let image = text(&mut body, "image")?.unwrap_or_default();
     let tag = text(&mut body, "tag")?;
     let config = deploy::Config::default().with(body, &[])?;
-    let id = projects::add_service(conn, project.id, &name, x, y)?;
-    deploy::create(conn, project, id, &name, &image, tag.as_deref(), &config)?;
+    let id = projects::add_service(conn, &project.id, &name, x, y)?;
+    deploy::create(conn, project, &id, &name, &image, tag.as_deref(), &config)?;
     let title = format!("{}/{name}", project.name);
     let settings = projects::settings((Some(&image), None, &deploy::Config::default()), (Some(&image), tag.as_deref(), &config));
     let names: Vec<&str> = settings.iter().map(|c| c.what.as_str()).collect();
     let set = if names.is_empty() { String::new() } else { format!(", set: {}", names.join(", ")) };
-    deploy::note(conn, project.server_id, Some(&title), &deploy::actor(conn, user)?, &format!("app added with the image {image}{set}"), app.now())?;
+    deploy::note(conn, &project.server_id, Some(&title), &deploy::actor(conn, user)?, &format!("app added with the image {image}{set}"), app.now())?;
     Ok(id)
 }
 
 /// A database that Temuku runs: everything but its name and place comes from `managed::make`, its password too.
 #[allow(clippy::too_many_arguments)]
-fn add_managed(app: &App, conn: &Connection, user: User, project: &Project, name: &str, choice: &str, (x, y): (i64, i64), body: Map<String, Value>) -> Result<i64, ApiError> {
+fn add_managed(app: &App, conn: &Connection, user: &User, project: &Project, name: &str, choice: &str, (x, y): (i64, i64), body: Map<String, Value>) -> Result<String, ApiError> {
     if let Some(key) = body.keys().next() {
         return Err(managed::refused(&format!("{} is set by Temuku for a database it runs. Send only name, managed, x and y.", deploy::plain(key))));
     }
     let made = managed::make(choice)?;
-    if deploy::outdated(conn, project.server_id)? {
+    if deploy::outdated(conn, &project.server_id)? {
         return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old to run a database. Update it with its install command first."));
     }
-    let id = projects::add_service(conn, project.id, name, x, y)?;
-    deploy::create(conn, project, id, name, made.image, Some(made.tag), &made.config)?;
+    let id = projects::add_service(conn, &project.id, name, x, y)?;
+    deploy::create(conn, project, &id, name, made.image, Some(made.tag), &made.config)?;
     conn.execute("UPDATE deploy_apps SET managed = ? WHERE id = ?", rusqlite::params![made.kind, id])?;
-    deploy::set_secrets(app, conn, id, &made.config, &made.secrets)?;
+    deploy::set_secrets(app, conn, &id, &made.config, &made.secrets)?;
     let title = format!("{}/{name}", project.name);
-    deploy::note(conn, project.server_id, Some(&title), &deploy::actor(conn, user)?, &format!("database added with the image {}:{}", made.image, made.tag), app.now())?;
+    deploy::note(conn, &project.server_id, Some(&title), &deploy::actor(conn, user)?, &format!("database added with the image {}:{}", made.image, made.tag), app.now())?;
     Ok(id)
 }
 
@@ -289,24 +289,24 @@ pub async fn create_external(State(app): State<Shared>, Extension(user): Extensi
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let project = projects::find(&tx, user, &id)?;
-        let id = projects::add_service(&tx, project.id, body.name.trim(), body.x, body.y)?;
-        projects::set_external(&tx, project.server_id, id, &body.icon, body.container.as_deref())?;
-        let different = projects::refresh(app, &tx, project.id)?;
-        let row = projects::find_external(&tx, app.now(), user, &id.to_string())?;
-        deploy::note(&tx, project.server_id, Some(&row.title()), &deploy::actor(&tx, user)?, "external service added", app.now())?;
+        let project = projects::find(&tx, &user, &id)?;
+        let id = projects::add_service(&tx, &project.id, body.name.trim(), body.x, body.y)?;
+        projects::set_external(&tx, &project.server_id, &id, &body.icon, body.container.as_deref())?;
+        let different = projects::refresh(app, &tx, &project.id)?;
+        let row = projects::find_external(&tx, app.now(), &user, &id)?;
+        deploy::note(&tx, &project.server_id, Some(&row.title()), &deploy::actor(&tx, &user)?, "external service added", app.now())?;
         tx.commit()?;
         shown(app, &conn, row, &different)
     })
     .await
 }
 
-fn shown(app: &App, conn: &rusqlite::Connection, row: projects::ExternalRow, different: &[i64]) -> Result<Json<External>, ApiError> {
+fn shown(app: &App, conn: &rusqlite::Connection, row: projects::ExternalRow, different: &[String]) -> Result<Json<External>, ApiError> {
     for id in different {
-        deploy::publish(app, conn, *id)?;
+        deploy::publish(app, conn, id)?;
     }
-    projects::changed_all(app, conn, row.server_id, row.project_id)?;
-    let names = projects::names(conn, row.project_id)?;
+    projects::changed_all(app, conn, &row.server_id, &row.project_id)?;
+    let names = projects::names(conn, &row.project_id)?;
     Ok(Json(row.view(&names, true)))
 }
 
@@ -325,21 +325,21 @@ pub async fn update_external(
         }
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let row = projects::find_external(&tx, app.now(), user, &id)?;
+        let row = projects::find_external(&tx, app.now(), &user, &id)?;
         let mut different = Vec::new();
-        let by = deploy::actor(&tx, user)?;
+        let by = deploy::actor(&tx, &user)?;
         if let Some(name) = name.filter(|name| *name != row.name) {
-            projects::rename(app, &tx, row.project_id, row.id, &row.name, &name)?;
-            different = projects::refresh(app, &tx, row.project_id)?;
-            deploy::note(&tx, row.server_id, Some(&row.title()), &by, &format!("renamed to {name}"), app.now())?;
+            projects::rename(app, &tx, &row.project_id, &row.id, &row.name, &name)?;
+            different = projects::refresh(app, &tx, &row.project_id)?;
+            deploy::note(&tx, &row.server_id, Some(&row.title()), &by, &format!("renamed to {name}"), app.now())?;
         }
         if icon.is_some() || clear {
             let old = row.linked();
             let container = if clear { container } else { old.1 };
-            projects::set_external(&tx, row.server_id, row.id, icon.as_deref().unwrap_or(&old.0), container.as_deref())?;
-            deploy::note(&tx, row.server_id, Some(&row.title()), &by, "settings changed", app.now())?;
+            projects::set_external(&tx, &row.server_id, &row.id, icon.as_deref().unwrap_or(&old.0), container.as_deref())?;
+            deploy::note(&tx, &row.server_id, Some(&row.title()), &by, "settings changed", app.now())?;
         }
-        let row = projects::find_external(&tx, app.now(), user, &id)?;
+        let row = projects::find_external(&tx, app.now(), &user, &id)?;
         tx.commit()?;
         shown(app, &conn, row, &different)
     })
@@ -349,13 +349,14 @@ pub async fn update_external(
 pub async fn set_external_env(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Value>) -> Result<Json<External>, ApiError> {
     let change: EnvChange = quietly(body)?;
     app.blocking(move |app| {
-        change_env(app, user, change, |conn| {
-            let row = projects::find_external(conn, app.now(), user, &id)?;
-            Ok((row.server_id, row.project_id, Owner::Service(row.id), row.title()))
+        change_env(app, &user, change, |conn| {
+            let row = projects::find_external(conn, app.now(), &user, &id)?;
+            let title = row.title();
+            Ok((row.server_id, row.project_id, Owner::Service(row.id), title))
         })?;
         let conn = app.conn();
-        let row = projects::find_external(&conn, app.now(), user, &id)?;
-        let names = projects::names(&conn, row.project_id)?;
+        let row = projects::find_external(&conn, app.now(), &user, &id)?;
+        let names = projects::names(&conn, &row.project_id)?;
         Ok(Json(row.view(&names, true)))
     })
     .await
@@ -365,12 +366,12 @@ pub async fn delete_external(State(app): State<Shared>, Extension(user): Extensi
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        let row = projects::find_external(&tx, app.now(), user, &id)?;
-        projects::check_unused(&tx, row.project_id, row.id, &row.name)?;
-        tx.execute("DELETE FROM services WHERE id = ?", [row.id])?;
-        deploy::note(&tx, row.server_id, Some(&row.title()), &deploy::actor(&tx, user)?, "external service deleted", app.now())?;
+        let row = projects::find_external(&tx, app.now(), &user, &id)?;
+        projects::check_unused(&tx, &row.project_id, &row.id, &row.name)?;
+        tx.execute("DELETE FROM services WHERE id = ?", [&row.id])?;
+        deploy::note(&tx, &row.server_id, Some(&row.title()), &deploy::actor(&tx, &user)?, "external service deleted", app.now())?;
         tx.commit()?;
-        projects::changed(app, row.server_id, row.project_id);
+        projects::changed(app, &row.server_id, &row.project_id);
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -384,11 +385,11 @@ pub struct Chosen {
 
 pub async fn apply(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Chosen>) -> Result<(StatusCode, Json<Vec<Deploy>>), ApiError> {
     // Databases of shared projects first: the apps deploy with their values.
-    tenants::ready(&app, user, id.clone(), body.apps.clone()).await?;
-    let deploys = app.blocking(move |app| projects::apply(app, user, &id, body.apps.as_deref())).await?;
+    tenants::ready(&app, user.clone(), id.clone(), body.apps.clone()).await?;
+    let deploys = app.blocking(move |app| projects::apply(app, &user, &id, body.apps.as_deref())).await?;
     Ok((StatusCode::ACCEPTED, Json(deploys)))
 }
 
 pub async fn discard(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Chosen>) -> Result<Json<View>, ApiError> {
-    app.blocking(move |app| projects::discard(app, user, &id, body.apps.as_deref()).map(Json)).await
+    app.blocking(move |app| projects::discard(app, &user, &id, body.apps.as_deref()).map(Json)).await
 }

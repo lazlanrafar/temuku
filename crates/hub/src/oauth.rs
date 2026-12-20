@@ -290,7 +290,7 @@ pub struct Approval {
 
 /// What a person allowed, until the client fetches it.
 pub struct Code {
-    user: i64,
+    user: String,
     /// A new password in between voids the code, also when it was set on the command line.
     password: String,
     client_id: String,
@@ -314,8 +314,8 @@ pub async fn approve(State(app): State<Shared>, Extension(user): Extension<User>
         // Ends without a commit: the person hears now what would fail when the client comes.
         let trial = conn.transaction()?;
         let user = auth::user_of(&trial, user.session)?.ok_or_else(|| ApiError::unauthorized("unauthenticated", "Log in to continue."))?;
-        connections::add(&trial, user, &new, "", Some(&client), now)?;
-        let password = trial.query_row("SELECT password_hash FROM users WHERE id = ?", [user.id], |r| r.get(0))?;
+        connections::add(&trial, &user, &new, "", Some(&client), now)?;
+        let password = trial.query_row("SELECT password_hash FROM users WHERE id = ?", [&user.id], |r| r.get(0))?;
         drop(trial);
 
         let code = auth::random_hex(32);
@@ -440,8 +440,8 @@ fn exchange(app: &App, code: Code) -> Result<Value, ApiError> {
     // Rights that the person lost in between.
     new.rights.retain(|right| admin || *right == Right::Read);
     let user = User { id: code.user, admin, session: [0; 32], connection: None };
-    let id = connections::add(&tx, user, &new, "", Some(&code.client), now)?;
-    let tokens = issue(&tx, id, &code.client_id, &auth::random_hex(16), now)?;
+    let id = connections::add(&tx, &user, &new, "", Some(&code.client), now)?;
+    let tokens = issue(&tx, &id, &code.client_id, &auth::random_hex(16), now)?;
     tx.commit()?;
     Ok(tokens)
 }
@@ -460,7 +460,7 @@ fn known_family(app: &App, token: &str) -> bool {
 }
 
 /// Replaces both tokens of a connection.
-fn issue(conn: &Db, id: i64, client_id: &str, family: &str, now: i64) -> Result<Value, ApiError> {
+fn issue(conn: &Db, id: &str, client_id: &str, family: &str, now: i64) -> Result<Value, ApiError> {
     let (access, refresh) = (format!("tma_{}", auth::random_hex(32)), format!("tmf_{family}{}", auth::random_hex(32)));
     let hash = |text: &str| auth::sha256(text);
     let (access_ends, rights): (i64, Vec<Right>) = conn
@@ -488,15 +488,15 @@ fn refresh(app: &App, token: &str, client_id: &str) -> Result<Value, Refused> {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional();
-    let (id, newest, same_client): (i64, bool, bool) = known.map_err(|e| failed(e.into()))?.ok_or_else(unknown)?;
+    let (id, newest, same_client): (String, bool, bool) = known.map_err(|e| failed(e.into()))?.ok_or_else(unknown)?;
     let done = if !newest {
         // One of two holders stole it, and nobody can tell which one asks.
         let why = "an old token of it came back, so somebody may have stolen it. Connect again only if you know why";
-        connections::end(&tx, id, "Temuku", why, true, now).map_err(ApiError::from).map(Err)
+        connections::end(&tx, &id, "Temuku", why, true, now).map_err(ApiError::from).map(Err)
     } else if !same_client {
         return Err(grant("This refresh token belongs to another client_id."));
     } else {
-        issue(&tx, id, client_id, family, now).map(Ok)
+        issue(&tx, &id, client_id, family, now).map(Ok)
     };
     let tokens = done.map_err(failed)?;
     tx.commit().map_err(|e| failed(e.into()))?;
@@ -519,8 +519,8 @@ pub async fn revoke(State(app): State<Shared>, req: Request) -> Result<Response,
         let mut conn = app.conn();
         let tx = conn.transaction()?;
         let known = format!("SELECT id, client FROM connections WHERE {column} = ?");
-        let Some((id, client)) = tx.query_row(&known, [auth::sha256(secret)], |r| Ok((r.get(0)?, r.get::<_, String>(1)?))).optional()? else { return Ok(()) };
-        let apps = connections::end_by_program(&tx, id, &client, app.now())?;
+        let Some((id, client)) = tx.query_row(&known, [auth::sha256(secret)], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))).optional()? else { return Ok(()) };
+        let apps = connections::end_by_program(&tx, &id, &client, app.now())?;
         tx.commit()?;
         connections::ended(app, &conn, &apps)
     })

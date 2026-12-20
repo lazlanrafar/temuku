@@ -566,7 +566,7 @@ async fn agents_deploy_within_limits() {
     let started = tool(&hub, &token, "deploy_app", deploy("v1")).await;
     assert_eq!(started["saved_changes_that_go_along"], json!(["new"]));
     let job = started["deploy"].as_str().unwrap().to_owned();
-    assert_eq!(hear(&mut ws)["job"].to_string(), job);
+    assert_eq!(hear(&mut ws)["job"].as_str().unwrap().to_string(), job);
     // An answer that got lost: asking again starts nothing and does not count.
     for _ in 0..12 {
         assert_eq!(tool(&hub, &token, "deploy_app", deploy("v1")).await["deploy"], job);
@@ -612,7 +612,7 @@ async fn three_failures_need_a_person() {
     }
     let mut end = async |token: &str, name: &str, args: Value, ok: bool| {
         let job = tool(&hub, token, name, args).await["deploy"].as_str().unwrap().to_owned();
-        assert_eq!(hear(&mut ws)["job"].to_string(), job);
+        assert_eq!(hear(&mut ws)["job"].as_str().unwrap().to_string(), job);
         say(&mut ws, done(&job, ok));
         until(&hub, &app, "/latest/status", if ok { "succeeded" } else { "failed" }).await;
     };
@@ -649,7 +649,7 @@ async fn three_failures_need_a_person() {
 
     // An admin who approves one is.
     hub.json("POST", &format!("/api/proposals/{proposal}/approve"), json!({})).await;
-    assert_eq!(count(&hub, &format!("SELECT agent_failures FROM deploy_apps WHERE id = {app}")), 0);
+    assert_eq!(count(&hub, &format!("SELECT agent_failures FROM deploy_apps WHERE id = '{app}'")), 0);
     for (n, person) in [0, 1, 2].into_iter().enumerate() {
         hub.app.conn().execute("UPDATE deploy_apps SET agent_failures = 3 WHERE id = ?", [&app]).unwrap();
         stops().await;
@@ -816,7 +816,7 @@ async fn a_proposal_changes_nothing_until_an_admin_approves() {
     }
     let job = ask(&hub, &app, json!({ "tag": "v2" })).await;
     let run = hear(&mut ws);
-    assert_eq!(run["job"].to_string(), job);
+    assert_eq!(run["job"].as_str().unwrap().to_string(), job);
     assert_eq!(run["action"]["env"], json!({ "NEW": format!("pg://{SECRET}@db"), "OLD": "agent-value", "TOKEN": "admin-value" }));
     let said: Vec<String> = hub.json("GET", &format!("/api/servers/{server}/deploy/activity"), Value::Null).await.as_array().unwrap().iter().map(|a| format!("{}: {}", a["by"].as_str().unwrap(), a["what"].as_str().unwrap())).collect();
     assert!(said.contains(&format!("admin: proposal {id} of admin through Claude Code approved")), "{said:?}");
@@ -1060,7 +1060,8 @@ fn projects_stay_when_connections_come() {
     let one = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
     assert_eq!(one("SELECT count(*) FROM deploy_apps a JOIN deploys d ON d.app_id = a.id WHERE d.spec = x'01' AND d.agent = 0 AND a.agent_failures = 0 AND a.revision = 0"), 1);
     assert_eq!(one("SELECT count(*) FROM services WHERE secrets = x'01' AND env_keys = '[\"A\"]'"), 1);
-    assert_eq!((one("SELECT sum(server_id) FROM visible WHERE user_id = 2"), one("SELECT count(*) FROM visible WHERE user_id < 0")), (1, 0));
+    let bob = "SELECT v.server_id = (SELECT id FROM servers WHERE name = 'web') FROM visible v JOIN users u ON u.id = v.user_id WHERE u.username = 'bob'";
+    assert_eq!((one(bob), one("SELECT count(*) FROM visible WHERE user_id NOT IN (SELECT id FROM users)")), (1, 0));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1086,9 +1087,9 @@ fn old_orders_of_agents_end_with_the_update() {
     .unwrap();
     drop(conn);
     let conn = db::open(&dir).unwrap();
-    let all: Vec<String> = conn.prepare("SELECT id || ' ' || status FROM deploys ORDER BY id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
+    let all: Vec<String> = conn.prepare("SELECT old_id || ' ' || status FROM deploys ORDER BY old_id").unwrap().query_map([], |r| r.get(0)).unwrap().collect::<Result<_, _>>().unwrap();
     assert_eq!(all, ["1 running", "2 superseded", "3 queued"]);
-    assert!(conn.query_row("SELECT spec IS NULL AND finished_at > 5 AND message <> '' FROM deploys WHERE id = 2", [], |r| r.get::<_, bool>(0)).unwrap());
+    assert!(conn.query_row("SELECT spec IS NULL AND finished_at > 5 AND message <> '' FROM deploys WHERE old_id = 2", [], |r| r.get::<_, bool>(0)).unwrap());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1179,7 +1180,7 @@ async fn proposals_end_with_those_who_stand_behind_them() {
     let told = std::iter::from_fn(|| events.try_recv().ok()).find_map(|e| if let live::Event::Proposal { json } = e { Some(json) } else { None });
     assert_eq!(serde_json::from_str::<Value>(&told.unwrap()).unwrap(), json!({ "id": first, "open": 1 }));
     assert_eq!((status(&first).await, status(&stays).await), (over("Its connection was ended."), open.clone()));
-    assert_eq!(count(&hub, &format!("SELECT count(*) FROM proposals WHERE id = {first} AND content IS NOT NULL")), 0);
+    assert_eq!(count(&hub, &format!("SELECT count(*) FROM proposals WHERE id = '{first}' AND content IS NOT NULL")), 0);
     assert_eq!(code(hub.call("POST", &format!("/api/proposals/{first}/approve"), json!({})).await).await, "already_decided");
 
     // One that only came to its end keeps them, also when a new one takes its name.
@@ -1238,7 +1239,7 @@ async fn an_agent_never_takes_the_place_of_a_person() {
     assert_eq!(count(&hub, "SELECT json_array_length(starts) FROM connections"), used, "a refusal does not count");
     // After it the agent may ask again.
     say(&mut ws, done(&running, true));
-    let stop = hear(&mut ws)["job"].to_string();
+    let stop = hear(&mut ws)["job"].as_str().unwrap().to_string();
     say(&mut ws, done(&stop, true));
     until(&hub, &app, "/latest/status", "succeeded").await;
     tool(&hub, &token, "deploy_app", orders[0].1.clone()).await;
@@ -1452,7 +1453,7 @@ async fn no_source_can_fill_the_queue_of_messages() {
     let app = app_on(&hub, &server, "shop").await;
     hub.telegram();
     for n in 0..80 {
-        crate::deploy::tell(&hub.app.conn(), server.parse().unwrap(), Some("p/shop"), "GitHub Actions", &format!("v{n} is deployed"), "succeeded", 5).unwrap();
+        crate::deploy::tell(&hub.app.conn(), &server, Some("p/shop"), "GitHub Actions", &format!("v{n} is deployed"), "succeeded", 5).unwrap();
     }
     assert_eq!(hub.messages().len(), 50);
     set_env(&hub, &app, json!({ "A": "1" })).await;
@@ -1573,7 +1574,7 @@ async fn the_end_of_a_connection_drops_what_it_waits_for() {
     assert_eq!(hub.call("DELETE", &format!("/api/connections/{id}"), Value::Null).await.status(), 204);
     assert_eq!(latest(&hub, &app).await.1, "queued");
     say(&mut ws, done(&running, true));
-    assert_eq!(hear(&mut ws)["job"].to_string(), job);
+    assert_eq!(hear(&mut ws)["job"].as_str().unwrap().to_string(), job);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1605,7 +1606,7 @@ async fn an_order_belongs_to_the_highest_who_asked_for_it() {
     // It is no longer an order of that connection.
     assert_eq!(hub.call("DELETE", &format!("/api/connections/{id}"), Value::Null).await.status(), 204);
     say(&mut ws, done(&running, true));
-    assert_eq!(hear(&mut ws)["job"].to_string(), job);
+    assert_eq!(hear(&mut ws)["job"].as_str().unwrap().to_string(), job);
     say(&mut ws, done(&job, true));
     until(&hub, &app, "/latest/status", "succeeded").await;
 
@@ -1619,7 +1620,7 @@ async fn an_order_belongs_to_the_highest_who_asked_for_it() {
     assert_ne!(own, running);
     assert_eq!((latest(&hub, &app).await, count(&hub, "SELECT count(*) FROM deploys WHERE status = 'queued'")), (("deploy v6".into(), "queued".into(), "admin".into()), 1));
     say(&mut ws, done(&running, false));
-    assert_eq!(hear(&mut ws)["job"].to_string(), own);
+    assert_eq!(hear(&mut ws)["job"].as_str().unwrap().to_string(), own);
 }
 
 #[tokio::test]
@@ -1656,7 +1657,7 @@ async fn ci_does_not_replace_a_rollback_of_a_person() {
     assert_eq!(deploy::app(&hub, &app).await["config"]["tag"], "v2", "a refusal changes nothing");
     // Once it is done, CI may go on.
     say(&mut ws, done(&running, true));
-    assert_eq!(hear(&mut ws)["job"].to_string(), back);
+    assert_eq!(hear(&mut ws)["job"].as_str().unwrap().to_string(), back);
     say(&mut ws, done(&back, true));
     until(&hub, &app, "/latest/status", "succeeded").await;
     assert_eq!(asks().await.status(), 202);
@@ -1704,7 +1705,7 @@ async fn ci_does_not_start_what_a_person_stops() {
     hub.app.conn().execute("UPDATE deploys SET status = 'superseded' WHERE status = 'queued'", []).unwrap();
     action("stop").await;
     say(&mut ws, done(&running, true));
-    let stop = hear(&mut ws)["job"].to_string();
+    let stop = hear(&mut ws)["job"].as_str().unwrap().to_string();
     say(&mut ws, done(&stop, true));
     until(&hub, &app, "/latest/status", "succeeded").await;
     assert_eq!(asks("v3").await.status(), 202);

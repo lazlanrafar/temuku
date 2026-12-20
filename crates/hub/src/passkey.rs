@@ -56,23 +56,24 @@ impl Challenges {
         mac
     }
 
-    /// 16 random bytes, the end time, the user it is for (0: a login) and the first half of the signature.
-    fn make(&self, user: i64, now: i64) -> String {
+    /// 16 random bytes, the end time, the user it is for (the start of the SHA-256 of the id, of "" for a login) and the
+    /// first half of the signature.
+    fn make(&self, user: &str, now: i64) -> String {
         let mut c = [0u8; 48];
         getrandom::fill(&mut c[..16]).expect("the system has no random source");
         c[16..24].copy_from_slice(&(now + CHALLENGE_SECS).to_be_bytes());
-        c[24..32].copy_from_slice(&user.to_be_bytes());
+        c[24..32].copy_from_slice(&Sha256::digest(user)[..8]);
         let sig = self.mac(&c[..32]).finalize().into_bytes();
         c[32..].copy_from_slice(&sig[..16]);
         B64.encode(c)
     }
 
     /// The random part of a challenge this hub made for `user`, still valid.
-    fn check(&self, text: &str, user: i64, now: i64) -> Option<[u8; 16]> {
+    fn check(&self, text: &str, user: &str, now: i64) -> Option<[u8; 16]> {
         let c: [u8; 48] = B64.decode(text).ok()?.try_into().ok()?;
         self.mac(&c[..32]).verify_truncated_left(&c[32..]).ok()?;
         let ends = i64::from_be_bytes(c[16..24].try_into().ok()?);
-        (ends > now && i64::from_be_bytes(c[24..32].try_into().ok()?) == user).then(|| c[..16].try_into().ok()).flatten()
+        (ends > now && c[24..32] == Sha256::digest(user)[..8]).then(|| c[..16].try_into().ok()).flatten()
     }
 
     /// False when the challenge was used before: a copied answer cannot log in twice.
@@ -109,7 +110,7 @@ struct ClientData {
 }
 
 /// Checks what the browser signed and the authenticator data. Returns the random part of the challenge.
-fn checked(app: &App, client_data: &[u8], auth_data: &[u8], kind: &str, user: i64) -> Result<[u8; 16], ApiError> {
+fn checked(app: &App, client_data: &[u8], auth_data: &[u8], kind: &str, user: &str) -> Result<[u8; 16], ApiError> {
     let (origin, rp) = relying_party(app)?;
     let data: ClientData = serde_json::from_slice(client_data).map_err(|_| denied())?;
     let random = app.passkeys.check(&data.challenge, user, app.now()).ok_or_else(denied)?;
@@ -122,7 +123,7 @@ fn checked(app: &App, client_data: &[u8], auth_data: &[u8], kind: &str, user: i6
 
 pub async fn start(State(app): State<Shared>, user: Option<Extension<User>>) -> Result<Json<serde_json::Value>, ApiError> {
     let (_, rp) = relying_party(&app)?;
-    let challenge = app.passkeys.make(user.map_or(0, |u| u.id), app.now());
+    let challenge = app.passkeys.make(user.as_ref().map_or("", |u| &u.id), app.now());
     Ok(Json(serde_json::json!({ "challenge": challenge, "rp_id": rp })))
 }
 
@@ -131,10 +132,10 @@ pub async fn start(State(app): State<Shared>, user: Option<Extension<User>>) -> 
 pub async fn list(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<Json<serde_json::Value>, ApiError> {
     app.blocking(move |app| {
         let conn = app.conn();
-        let mut stmt = conn.prepare_cached("SELECT id, name, credential, created_at, used_at FROM passkeys WHERE user_id = ? ORDER BY id")?;
-        let all = stmt.query_map([user.id], |r| {
+        let mut stmt = conn.prepare_cached("SELECT id, name, credential, created_at, used_at FROM passkeys WHERE user_id = ? ORDER BY created_at, rowid")?;
+        let all = stmt.query_map([&user.id], |r| {
             Ok(serde_json::json!({
-                "id": r.get::<_, i64>(0)?.to_string(), "name": r.get::<_, String>(1)?, "credential": B64.encode(r.get::<_, Vec<u8>>(2)?),
+                "id": r.get::<_, String>(0)?, "name": r.get::<_, String>(1)?, "credential": B64.encode(r.get::<_, Vec<u8>>(2)?),
                 "created_at": r.get::<_, i64>(3)?, "used_at": r.get::<_, Option<i64>>(4)?,
             }))
         })?;
@@ -171,27 +172,27 @@ pub async fn add(State(app): State<Shared>, Extension(user): Extension<User>, Bo
     }
     let created = app
         .blocking(move |app| {
-            checked(app, &client_data, &auth_data, "webauthn.create", user.id).map_err(auth::not_a_logout)?;
+            checked(app, &client_data, &auth_data, "webauthn.create", &user.id).map_err(auth::not_a_logout)?;
             let conn = app.conn();
-            let count: i64 = conn.query_row("SELECT COUNT(*) FROM passkeys WHERE user_id = ?", [user.id], |r| r.get(0))?;
+            let count: i64 = conn.query_row("SELECT COUNT(*) FROM passkeys WHERE user_id = ?", [&user.id], |r| r.get(0))?;
             if count >= MAX_PASSKEYS {
                 return Err(ApiError::conflict("too_many_passkeys", "You have 20 passkeys. Remove one first."));
             }
-            let added = conn.execute(
-                "INSERT OR IGNORE INTO passkeys (user_id, name, credential, public_key, alg, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                params![user.id, name, id, key, body.alg, app.now()],
-            )?;
-            if added == 0 {
-                return Err(ApiError::conflict("passkey_exists", "This passkey is already added."));
-            }
-            Ok(conn.last_insert_rowid())
+            let added: Option<String> = conn
+                .query_row(
+                    "INSERT OR IGNORE INTO passkeys (user_id, name, credential, public_key, alg, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+                    params![user.id, name, id, key, body.alg, app.now()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            added.ok_or_else(|| ApiError::conflict("passkey_exists", "This passkey is already added."))
         })
         .await?;
-    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": created.to_string() }))))
+    Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": created }))))
 }
 
-pub async fn remove(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<i64>) -> Result<StatusCode, ApiError> {
-    app.blocking(move |app| match app.conn().execute("DELETE FROM passkeys WHERE id = ? AND user_id = ?", [id, user.id])? {
+pub async fn remove(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    app.blocking(move |app| match app.conn().execute("DELETE FROM passkeys WHERE id = ? AND user_id = ?", [&id, &user.id])? {
         0 => Err(ApiError::not_found("There is no such passkey.")),
         _ => Ok(StatusCode::NO_CONTENT),
     })
@@ -216,10 +217,10 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Ass
             let conn = app.conn();
             let key = conn
                 .prepare_cached("SELECT id, user_id, public_key, alg, sign_count FROM passkeys WHERE credential = ?")?
-                .query_row([id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))
+                .query_row([&id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, i64>(3)?, r.get::<_, i64>(4)?)))
                 .optional()?;
             Ok(match key {
-                Some(key) => Some((auth::account(&conn, key.1)?, key)),
+                Some(key) => Some((auth::account(&conn, &key.1)?, key)),
                 None => None,
             })
         })
@@ -227,7 +228,7 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Ass
     let account = found.as_ref().and_then(|(account, _)| account.clone());
     let (token, hash) = auth::attempt(&app, &parts, account.as_ref(), move |app| {
         let (Some(account), (passkey, user, key, alg, count)) = found.ok_or_else(denied)? else { return Err(denied()) };
-        let random = checked(app, &client_data, &auth_data, "webauthn.get", 0)?;
+        let random = checked(app, &client_data, &auth_data, "webauthn.get", "")?;
         let signed = [&auth_data[..], &Sha256::digest(&client_data)[..]].concat();
         let kind: &dyn ring::signature::VerificationAlgorithm = if alg == ES256 { &ECDSA_P256_SHA256_ASN1 } else { &ED25519 };
         UnparsedPublicKey::new(kind, &key).verify(&signed, &signature).map_err(|_| denied())?;
@@ -242,7 +243,7 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Ass
         let hash = account.password_hash.clone().ok_or_else(denied)?;
         let conn = app.conn();
         conn.execute("UPDATE passkeys SET sign_count = ?, used_at = ? WHERE id = ?", params![now_count, app.now(), passkey])?;
-        Ok((auth::new_session(&conn, user, &hash)?.ok_or_else(denied)?, hash))
+        Ok((auth::new_session(&conn, &user, &hash)?.ok_or_else(denied)?, hash))
     })
     .await?;
     Ok(auth::logged_in(&app, &token, &hash))
@@ -255,15 +256,15 @@ pub mod tests {
     #[test]
     fn a_challenge_holds_for_its_user_and_time_only() {
         let c = Challenges::default();
-        let text = c.make(7, 1000);
-        assert!(c.check(&text, 7, 1000).is_some());
-        assert!(c.check(&text, 0, 1000).is_none(), "another user");
-        assert!(c.check(&text, 7, 1000 + CHALLENGE_SECS).is_none(), "too old");
-        assert!(Challenges::default().check(&text, 7, 1000).is_none(), "another hub");
+        let text = c.make("u7", 1000);
+        assert!(c.check(&text, "u7", 1000).is_some());
+        assert!(c.check(&text, "", 1000).is_none(), "another user");
+        assert!(c.check(&text, "u7", 1000 + CHALLENGE_SECS).is_none(), "too old");
+        assert!(Challenges::default().check(&text, "u7", 1000).is_none(), "another hub");
         let mut forged = B64.decode(&text).unwrap();
-        forged[24..32].copy_from_slice(&0i64.to_be_bytes());
-        assert!(c.check(&B64.encode(forged), 0, 1000).is_none(), "the user changed");
-        let random = c.check(&text, 7, 1000).unwrap();
+        forged[24..32].copy_from_slice(&Sha256::digest("")[..8]);
+        assert!(c.check(&B64.encode(forged), "", 1000).is_none(), "the user changed");
+        let random = c.check(&text, "u7", 1000).unwrap();
         assert!(c.spend(random, 1000));
         assert!(!c.spend(random, 1001), "used twice");
     }

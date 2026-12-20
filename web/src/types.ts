@@ -74,13 +74,13 @@ export type BackupSettings = {
 }
 export type GithubRepository = { full_name: string; private: boolean }
 export type AlertEvent = {
-  id: number; server_id: string; server_name: string; kind: AlertKind
+  id: string; server_id: string; server_name: string; kind: AlertKind
   subject: string | null // the app, for kind 'app'
   message: string // as sent, for example "web-1: disk 87% used (limit 85%). Largest: ..."
   opened_at: number; resolved_at: number | null
   muted: boolean // nobody was told when it opened
 }
-export type AlertPage = { items: AlertEvent[]; next: number | null } // pass next as before=
+export type AlertPage = { items: AlertEvent[]; next: string | null } // pass next as before=
 export type WatchedApp = {
   key: string; kind: Group['kind']; label: string // "project / app", or the container or unit name
   running: boolean; watched: boolean; last_seen: number; down_since: number | null

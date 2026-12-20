@@ -51,11 +51,12 @@ fn date(at: i64) -> String {
 }
 
 /// `backup/KEY8/PROJECT-SERVICE-ID/`: the slug is unique on its server only, the id on the hub, and both servers may back
-/// up into one repository. KEY8, the first 8 characters of the hub's public key after `age1`, keeps the backups of two
-/// hubs on one repository apart, like a reinstalled hub whose ids start again at 1. A slug ends in a letter or digit and
+/// up into one repository. ID is the old number of an app from before the ids were CUID2s, so its backups keep their
+/// place. KEY8, the first 8 characters of the hub's public key after `age1`, keeps the backups of two hubs on one
+/// repository apart, like a reinstalled hub whose old numbers started again at 1. A slug ends in a letter or digit and
 /// the id is the last part, so no prefix holds another.
 fn prefix(recipient: &str, row: &Row) -> String {
-    format!("backup/{}/{}-{}/", recipient.get(4..12).unwrap_or_default(), row.slug, row.id)
+    format!("backup/{}/{}-{}/", recipient.get(4..12).unwrap_or_default(), row.slug, row.named_as)
 }
 
 /// The mark of a project role as a backup run keeps it: hashed, because the run is shown and the mark is kept sealed.
@@ -65,7 +66,7 @@ fn hashed(mark: &str) -> String {
 
 /// The mark of the role now, when it is the one the backup was made with. Another mark is a role of the same name that a
 /// later project got, which must never own an old project's data.
-fn same_role(app: &App, conn: &Connection, db: i64, role: &str, kept: Option<&str>) -> Result<Option<String>, ApiError> {
+fn same_role(app: &App, conn: &Connection, db: &str, role: &str, kept: Option<&str>) -> Result<Option<String>, ApiError> {
     Ok(tenants::mark_of(app, conn, db, role)?.filter(|mark| kept == Some(hashed(mark).as_str())))
 }
 
@@ -78,7 +79,7 @@ fn is_date(s: &str) -> bool {
 
 /// What a run needs. The token is dropped with it.
 pub struct Plan {
-    id: i64,
+    id: String,
     row: Row,
     target: Target,
     tag: String,
@@ -89,7 +90,7 @@ pub struct Plan {
 }
 
 /// Notes a run as started and returns what it needs.
-pub fn begin(app: &App, id: i64, by: Option<&str>) -> Result<Plan, ApiError> {
+pub fn begin(app: &App, id: &str, by: Option<&str>) -> Result<Plan, ApiError> {
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let started = app.now();
@@ -98,7 +99,7 @@ pub fn begin(app: &App, id: i64, by: Option<&str>) -> Result<Plan, ApiError> {
     // A restored copy of `postgres` stays out: only the superuser could dump it.
     let mut databases = vec![("postgres".to_string(), None, None)];
     let made = "SELECT name, role FROM tenants WHERE app_id = ? AND name IS NOT NULL AND done >= 1 AND coalesce(role, '') <> 'postgres' ORDER BY name";
-    for (name, role) in tx.prepare_cached(made)?.query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?.collect::<Result<Vec<_>, _>>()? {
+    for (name, role) in tx.prepare_cached(made)?.query_map([&id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?.collect::<Result<Vec<_>, _>>()? {
         let mark = tenants::mark_of(app, &tx, id, role.as_deref().unwrap_or(&name))?.map(|m| hashed(&m));
         databases.push((name, role, mark));
     }
@@ -111,7 +112,7 @@ pub fn begin(app: &App, id: i64, by: Option<&str>) -> Result<Plan, ApiError> {
 
 /// What every run checks before it starts, then the run noted as started. One at a time per server, so no two dumps or
 /// restores share its disk and line.
-fn claim(app: &App, tx: &Connection, id: i64, kind: &str, tag: &dyn Fn(&Row, &Target) -> String, by: Option<&str>) -> Result<(Row, Target, i64), ApiError> {
+fn claim(app: &App, tx: &Connection, id: &str, kind: &str, tag: &dyn Fn(&Row, &Target) -> String, by: Option<&str>) -> Result<(Row, Target, String), ApiError> {
     let row = deploy::by_id(tx, id)?.ok_or_else(|| ApiError::not_found("This app does not exist. It may have been deleted."))?;
     if row.managed.as_deref() != Some(managed::POSTGRES) {
         return Err(ApiError::conflict("not_postgres", "Only a Postgres that Temuku runs is backed up."));
@@ -120,21 +121,21 @@ fn claim(app: &App, tx: &Connection, id: i64, kind: &str, tag: &dyn Fn(&Row, &Ta
     if row.current_id.is_none() {
         return Err(ApiError::conflict("not_deployed", "This database was not deployed yet."));
     }
-    if deploy::outdated(tx, row.server_id)? {
+    if deploy::outdated(tx, &row.server_id)? {
         return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for backups. Update it with its install command."));
     }
-    if target.app.is_some() && deploy::older_than(tx, row.server_id, APP_TOKENS_SINCE)? {
+    if target.app.is_some() && deploy::older_than(tx, &row.server_id, APP_TOKENS_SINCE)? {
         return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for backups through the GitHub App. Update it with its install command."));
     }
-    if !deployer::connected(app, row.server_id) {
+    if !deployer::connected(app, &row.server_id) {
         return Err(deployer::offline());
     }
     let busy = "SELECT 1 FROM backups b JOIN deploy_apps a ON a.id = b.app_id WHERE a.server_id = ? AND b.outcome = 'running'";
-    if tx.prepare_cached(busy)?.exists([row.server_id])? {
+    if tx.prepare_cached(busy)?.exists([&row.server_id])? {
         return Err(ApiError::conflict("backup_running", "A backup runs on this server. Try again when it ends."));
     }
-    let insert = "INSERT INTO backups (app_id, started, outcome, tag, by, kind) VALUES (?, ?, 'running', ?, ?, ?)";
-    let run = tx.prepare_cached(insert)?.insert(params![id, app.now(), tag(&row, &target), by, kind])?;
+    let insert = "INSERT INTO backups (app_id, started, outcome, tag, by, kind) VALUES (?, ?, 'running', ?, ?, ?) RETURNING id";
+    let run = tx.prepare_cached(insert)?.query_row(params![id, app.now(), tag(&row, &target), by, kind], |r| r.get(0))?;
     Ok((row, target, run))
 }
 
@@ -155,7 +156,7 @@ pub async fn run(app: Shared, plan: Plan) {
             // shortcut: one token for the whole job, and one of the App lasts an hour, so dumps that take longer fail to
             // upload; make one per database when a server's dumps take that long.
             let backup = Backup { recipient: target.recipient.clone(), repository: target.repository.clone(), release, token: target.token.to_string(), dumps: dumps.clone() };
-            deployer::backup(&app, row.server_id, row.slug.clone(), backup).await.map(|(done, others)| (dumps, done, others))
+            deployer::backup(&app, &row.server_id, row.slug.clone(), backup).await.map(|(done, others)| (dumps, done, others))
         }
         Err(e) => Err(e),
     };
@@ -163,7 +164,7 @@ pub async fn run(app: Shared, plan: Plan) {
         // The upload may have outlived the token of the App: the old days are deleted with a new one, or tried with the old.
         let _ = github_app::ready(&app, &mut target, true).await;
     }
-    let _ = app.blocking(move |app| finish(app, id, &row, (&target, keep), result, &marks)).await;
+    let _ = app.blocking(move |app| finish(app, &id, &row, (&target, keep), result, &marks)).await;
 }
 
 /// Finds or makes the release of the day, and picks a free name for each database in it: `DB.dump.age`, or with the time
@@ -294,7 +295,7 @@ type Answered = Result<(Vec<Dump>, Vec<Dumped>, Vec<String>), String>;
 
 /// `target` and `keep`: where the older backups are deleted after one that worked, and how many days stay. `marks`: the
 /// hashed mark of the owner of each database of a project.
-fn finish(app: &App, id: i64, row: &Row, (target, keep): (&Target, i64), result: Answered, marks: &BTreeMap<String, String>) -> Result<(), ApiError> {
+fn finish(app: &App, id: &str, row: &Row, (target, keep): (&Target, i64), result: Answered, marks: &BTreeMap<String, String>) -> Result<(), ApiError> {
     let (databases, mut message) = match result {
         Ok((asked, done, others)) => {
             let mut databases: Vec<Database> = asked
@@ -333,20 +334,20 @@ fn finish(app: &App, id: i64, row: &Row, (target, keep): (&Target, i64), result:
 }
 
 /// Notes how a run ended. After a backup or a test, the alert is open while the newest of either failed.
-fn record(app: &App, id: i64, row: &Row, kind: &str, databases: Vec<Database>, message: String) -> Result<(), ApiError> {
+fn record(app: &App, id: &str, row: &Row, kind: &str, databases: Vec<Database>, message: String) -> Result<(), ApiError> {
     let (now, ok) = (app.now(), message.is_empty());
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     tx.prepare_cached("UPDATE backups SET ended = ?, outcome = ?, message = ?, databases = ? WHERE id = ?")?
         .execute(params![now, if ok { "ok" } else { "failed" }, alerts::clip(message), monitor::to_json(&databases)?, id])?;
-    tx.prepare_cached("DELETE FROM backups WHERE app_id = ?1 AND started < (SELECT started FROM backups WHERE app_id = ?1 ORDER BY started DESC LIMIT 1 OFFSET ?2)")?
+    tx.prepare_cached("DELETE FROM backups WHERE app_id = ?1 AND started < (SELECT started FROM backups WHERE app_id = ?1 ORDER BY started DESC, rowid DESC LIMIT 1 OFFSET ?2)")?
         .execute(params![row.id, KEPT_RUNS - 1])?;
     let changed = match kind {
         "restore" => None,
-        _ => evaluate(&tx, row, failing(&tx, row.id)?, now)?,
+        _ => evaluate(&tx, row, failing(&tx, &row.id)?, now)?,
     };
     tx.commit()?;
-    deploy::publish(app, &conn, row.id)?;
+    deploy::publish(app, &conn, &row.id)?;
     if let Some(server) = changed {
         app.publish(&monitor::load_summary(&conn, server, now)?);
     }
@@ -356,8 +357,8 @@ fn record(app: &App, id: i64, row: &Row, kind: &str, databases: Vec<Database>, m
 // ---- alert
 
 /// Why the backups of the app do not work now: the newest backup or the newest weekly test that ended, and failed.
-fn failing(conn: &Connection, app: i64) -> rusqlite::Result<Option<String>> {
-    let newest = "SELECT outcome = 'failed', message FROM backups WHERE app_id = ? AND kind = ? AND outcome <> 'running' ORDER BY started DESC, id DESC LIMIT 1";
+fn failing(conn: &Connection, app: &str) -> rusqlite::Result<Option<String>> {
+    let newest = "SELECT outcome = 'failed', message FROM backups WHERE app_id = ? AND kind = ? AND outcome <> 'running' ORDER BY started DESC, rowid DESC LIMIT 1";
     for (kind, why) in [("backup", "the backup failed."), ("test", "the weekly restore test failed.")] {
         if let Some((true, message)) = conn.prepare_cached(newest)?.query_row(params![app, kind], |r| Ok((r.get::<_, bool>(0)?, r.get::<_, String>(1)?))).optional()? {
             return Ok(Some(format!("{why} {message}")));
@@ -369,7 +370,7 @@ fn failing(conn: &Connection, app: i64) -> rusqlite::Result<Option<String>> {
 /// Opens the alert of the app with `failing` as its reason, or resolves it when that is None. Returns the server when that
 /// changed. A second failure while it is open changes nothing.
 fn evaluate(conn: &Connection, row: &Row, failing: Option<String>, now: i64) -> Result<Option<monitor::Server>, ApiError> {
-    let open = open_alert(conn, row.id)?;
+    let open = open_alert(conn, &row.id)?;
     if failing.is_some() == open.is_some() {
         return Ok(None);
     }
@@ -380,21 +381,21 @@ fn evaluate(conn: &Connection, row: &Row, failing: Option<String>, now: i64) -> 
             let id = alerts::open(conn, &server, "backup", Some(&row.title()), format!("{place}: {why}"), now)?;
             conn.prepare_cached("UPDATE deploy_apps SET backup_alert = ? WHERE id = ?")?.execute(params![id, row.id])?;
         }
-        (None, Some(id)) => alerts::resolve(conn, id, &format!("{place}: the backups work again."), now)?,
+        (None, Some(id)) => alerts::resolve(conn, &id, &format!("{place}: the backups work again."), now)?,
         (None, None) => {}
     }
     Ok(Some(server))
 }
 
-fn open_alert(conn: &Connection, app: i64) -> rusqlite::Result<Option<i64>> {
+fn open_alert(conn: &Connection, app: &str) -> rusqlite::Result<Option<String>> {
     conn.prepare_cached("SELECT a.id FROM deploy_apps d JOIN alerts a ON a.id = d.backup_alert WHERE d.id = ? AND a.resolved_at IS NULL")?
-        .query_row([app], |r| r.get(0))
+        .query_row([&app], |r| r.get(0))
         .optional()
 }
 
 /// The app is being removed or its backups are turned off, and its alert goes with them.
-pub fn forget(conn: &Connection, app: i64, now: i64) -> rusqlite::Result<()> {
-    open_alert(conn, app)?.map_or(Ok(()), |id| alerts::resolve_silently(conn, id, now))
+pub fn forget(conn: &Connection, app: &str, now: i64) -> rusqlite::Result<()> {
+    open_alert(conn, app)?.map_or(Ok(()), |id| alerts::resolve_silently(conn, &id, now))
 }
 
 // ---- schedule
@@ -426,19 +427,21 @@ pub fn restarted(app: &App) -> Result<(), ApiError> {
 pub async fn tick(app: &Shared) -> Result<(), ApiError> {
     let (backups, tests) = app.blocking(due).await?;
     for id in backups {
-        match app.blocking(move |app| begin(app, id, None)).await {
+        let key = id.clone();
+        match app.blocking(move |app| begin(app, &key, None)).await {
             Ok(plan) => drop(tokio::spawn(run(app.clone(), plan))),
             // The next minute tries again.
             Err(e) if e.code == "backup_running" => {}
             // Counts as the run of the day, so that the alert says why.
-            Err(e) => app.blocking(move |app| refused(app, id, "backup", &e.message)).await?,
+            Err(e) => app.blocking(move |app| refused(app, &id, "backup", &e.message)).await?,
         }
     }
     for id in tests {
-        match app.blocking(move |app| begin_test(app, id)).await {
+        let key = id.clone();
+        match app.blocking(move |app| begin_test(app, &key)).await {
             Ok(plan) => drop(tokio::spawn(restore(app.clone(), plan))),
             Err(e) if e.code == "backup_running" => {}
-            Err(e) => app.blocking(move |app| refused(app, id, "test", &e.message)).await?,
+            Err(e) => app.blocking(move |app| refused(app, &id, "test", &e.message)).await?,
         }
     }
     Ok(())
@@ -451,16 +454,16 @@ fn sunday(now: i64) -> bool {
 
 /// The apps whose backup of the day has not started yet, and on Sundays those whose backup of the day ended and whose
 /// weekly test has not started yet. Nothing without backup settings.
-fn due(app: &App) -> Result<(Vec<i64>, Vec<i64>), ApiError> {
+fn due(app: &App) -> Result<(Vec<String>, Vec<String>), ApiError> {
     if !backups::load(&app.conn())?.set {
         return Ok((vec![], vec![]));
     }
     let now = app.now();
     let mut conn = app.conn();
     let tx = conn.transaction()?;
-    tx.prepare_cached("UPDATE deploy_apps SET backup_since = ? WHERE managed = 'postgres' AND backup_off = 0 AND backup_since IS NULL")?.execute([now])?;
+    tx.prepare_cached("UPDATE deploy_apps SET backup_since = ? WHERE managed = 'postgres' AND backup_off = 0 AND backup_since IS NULL")?.execute([&now])?;
     // id, since, last start, last end of one that worked, whether one runs.
-    type Seen = (i64, i64, Option<i64>, Option<i64>, bool);
+    type Seen = (String, i64, Option<i64>, Option<i64>, bool);
     let found: Vec<Seen> = tx
         .prepare_cached(
             "SELECT a.id, a.backup_since, (SELECT max(started) FROM backups WHERE app_id = a.id AND kind = 'backup'),
@@ -477,7 +480,7 @@ fn due(app: &App) -> Result<(Vec<i64>, Vec<i64>), ApiError> {
         if !running && last.unwrap_or(0).max(since) < due_since(now) {
             due.push(id);
         } else if !running && now - since.max(worked.unwrap_or(0)) > LATE {
-            let Some(row) = deploy::by_id(&tx, id)? else { continue };
+            let Some(row) = deploy::by_id(&tx, &id)? else { continue };
             changed.extend(evaluate(&tx, &row, Some("no backup worked for 26 hours.".into()), now)?);
         }
     }
@@ -503,13 +506,16 @@ fn due(app: &App) -> Result<(Vec<i64>, Vec<i64>), ApiError> {
 }
 
 /// A daily backup or a weekly test that could not start, noted as failed.
-fn refused(app: &App, id: i64, kind: &str, why: &str) -> Result<(), ApiError> {
+fn refused(app: &App, id: &str, kind: &str, why: &str) -> Result<(), ApiError> {
     let Some(row) = deploy::by_id(&app.conn(), id)? else { return Ok(()) };
     let now = app.now();
     let recipient = backups::load(&app.conn())?.public_key.unwrap_or_default();
     let tag = format!("{}{}", prefix(&recipient, &row), date(now));
-    let run = app.conn().prepare_cached("INSERT INTO backups (app_id, started, outcome, tag, kind) VALUES (?, ?, 'running', ?, ?)")?.insert(params![id, now, tag, kind])?;
-    record(app, run, &row, kind, vec![], why.into())
+    let run: String = app
+        .conn()
+        .prepare_cached("INSERT INTO backups (app_id, started, outcome, tag, kind) VALUES (?, ?, 'running', ?, ?) RETURNING id")?
+        .query_row(params![id, now, tag, kind], |r| r.get(0))?;
+    record(app, &run, &row, kind, vec![], why.into())
 }
 
 // ---- restores and the weekly test
@@ -523,13 +529,13 @@ struct Item {
     sha256: String,
     owner: String,
     mark: String,
-    into: Option<(String, i64)>,
+    into: Option<(String, String)>,
     skip: Option<String>,
 }
 
 /// What a restore or a test needs. The token and the private key are dropped with it.
 pub struct Restoring {
-    id: i64,
+    id: String,
     kind: &'static str,
     row: Row,
     target: Target,
@@ -547,10 +553,10 @@ fn checked(d: &Database) -> Result<(u64, String), ApiError> {
 }
 
 /// The backup `run` of the app, or its newest one that worked: the release and what it holds.
-fn newest(conn: &Connection, app: i64, run: Option<i64>) -> Result<Option<(String, Vec<Database>)>, ApiError> {
+fn newest(conn: &Connection, app: &str, run: Option<&str>) -> Result<Option<(String, Vec<Database>)>, ApiError> {
     let sql = match run {
         Some(_) => "SELECT tag, databases FROM backups WHERE app_id = ?1 AND kind = 'backup' AND id = ?2",
-        None => "SELECT tag, databases FROM backups WHERE app_id = ?1 AND kind = 'backup' AND outcome = 'ok' AND ?2 IS NULL ORDER BY started DESC, id DESC LIMIT 1",
+        None => "SELECT tag, databases FROM backups WHERE app_id = ?1 AND kind = 'backup' AND outcome = 'ok' AND ?2 IS NULL ORDER BY started DESC, rowid DESC LIMIT 1",
     };
     Ok(conn.prepare_cached(sql)?.query_row(params![app, run], |r| Ok((r.get(0)?, deploy::parsed(r, 1)?))).optional()?)
 }
@@ -558,7 +564,7 @@ fn newest(conn: &Connection, app: i64, run: Option<i64>) -> Result<Option<(Strin
 /// The weekly test: each database of the newest backup that worked goes into a temporary database. One whose role is no
 /// longer the one it was backed up with is left out with a note: its project and its data are gone, and a role of the
 /// same name of another project must never own them.
-pub fn begin_test(app: &App, id: i64) -> Result<Restoring, ApiError> {
+pub fn begin_test(app: &App, id: &str) -> Result<Restoring, ApiError> {
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let (tag, databases) = newest(&tx, id, None)?.ok_or_else(|| ApiError::conflict("no_backup", "No backup worked yet, so there is nothing to test."))?;
@@ -592,29 +598,28 @@ pub struct Asked {
 
 /// A restore that an admin asked for: one file of a backup into `DATABASE_restored_YYYYMMDD`, a new database of the owner
 /// of the one that was backed up. Nothing that exists is overwritten.
-pub fn begin_restore(app: &App, user: User, id: &str, asked: &Asked) -> Result<Restoring, ApiError> {
+pub fn begin_restore(app: &App, user: &User, id: &str, asked: &Asked) -> Result<Restoring, ApiError> {
     let mut conn = app.conn();
     let row = postgres(&conn, user, id)?;
     let tx = conn.transaction()?;
     let missing = || ApiError::not_found("This backup holds no file of that database that worked. It may be past the kept backups.");
-    let run: i64 = asked.run.parse().map_err(|_| missing())?;
-    let (tag, databases) = newest(&tx, row.id, Some(run))?.ok_or_else(missing)?;
+    let (tag, databases) = newest(&tx, &row.id, Some(&asked.run))?.ok_or_else(missing)?;
     let d = databases.into_iter().find(|d| d.database == asked.database && d.error.is_none() && d.note.is_none()).ok_or_else(missing)?;
     let (asset_id, sha256) = checked(&d)?;
     let owner = d.owner();
     let mark = match owner.as_str() {
         "postgres" => String::new(),
-        role => same_role(app, &tx, row.id, role, d.mark.as_deref())?
+        role => same_role(app, &tx, &row.id, role, d.mark.as_deref())?
             .ok_or_else(|| ApiError::conflict("role_gone", &format!("The role {role} that owned this database was dropped, or its name now belongs to another project, so nothing can own a copy of it.")))?,
     };
     let by = deploy::actor(&tx, user)?;
-    let (row, target, run) = claim(app, &tx, row.id, "restore", &|_, _| tag.clone(), Some(&by))?;
-    let name = tenants::restored_name(&tx, row.id, &d.database, &date(app.now()).replace('-', ""))?;
-    let tenant = tenants::keep_restored(app, &tx, row.id, &name, &owner, &mark)?;
-    deploy::note(&tx, row.server_id, Some(&row.title()), &by, &format!("restore of {} from {tag} into {name} asked", d.database), app.now())?;
+    let (row, target, run) = claim(app, &tx, &row.id, "restore", &|_, _| tag.clone(), Some(&by))?;
+    let name = tenants::restored_name(&tx, &row.id, &d.database, &date(app.now()).replace('-', ""))?;
+    let tenant = tenants::keep_restored(app, &tx, &row.id, &name, &owner, &mark)?;
+    deploy::note(&tx, &row.server_id, Some(&row.title()), &by, &format!("restore of {} from {tag} into {name} asked", d.database), app.now())?;
     let identity = backups::identity(app, &tx)?;
     tx.commit()?;
-    deploy::publish(app, &conn, row.id)?;
+    deploy::publish(app, &conn, &row.id)?;
     let item = Item { database: d.database, asset: d.asset, asset_id, sha256, owner, mark, into: Some((name, tenant)), skip: None };
     Ok(Restoring { id: run, kind: "restore", row, target, identity, items: vec![item] })
 }
@@ -643,7 +648,7 @@ pub async fn restore(app: Shared, plan: Restoring) {
             sha256: item.sha256.clone(),
         };
         let mut result = match ready {
-            Ok(()) => deployer::restore(&app, row.server_id, row.slug.clone(), restore).await,
+            Ok(()) => deployer::restore(&app, &row.server_id, row.slug.clone(), restore).await,
             Err(e) => Err((e, false)),
         };
         if let Some((name, tenant)) = item.into.clone() {
@@ -651,7 +656,7 @@ pub async fn restore(app: Shared, plan: Restoring) {
                 Err((why, true)) => *why += &format!(" The database {name} is left over: drop it under Other projects when it is not needed."),
                 done => {
                     let ok = done.is_ok();
-                    let _ = app.blocking(move |app| Ok(tenants::restored(&app.conn(), tenant, ok)?)).await;
+                    let _ = app.blocking(move |app| Ok(tenants::restored(&app.conn(), &tenant, ok)?)).await;
                 }
             }
         }
@@ -662,7 +667,7 @@ pub async fn restore(app: Shared, plan: Restoring) {
         failed.extend(error.as_ref().map(|e| format!("{}: {e}", item.database)));
         databases.push(Database { database: item.database, asset: item.asset, error, tables, restored: item.into.map(|(name, _)| name), ..Default::default() });
     }
-    let _ = app.blocking(move |app| record(app, id, &row, kind, databases, failed.join(" "))).await;
+    let _ = app.blocking(move |app| record(app, &id, &row, kind, databases, failed.join(" "))).await;
 }
 
 // ---- routes
@@ -701,17 +706,16 @@ pub struct Run {
     by: Option<String>,
 }
 
-pub fn view(app: &App, user: User, id: &str) -> Result<View, ApiError> {
+pub fn view(app: &App, user: &User, id: &str) -> Result<View, ApiError> {
     let conn = app.conn();
     let row = postgres(&conn, user, id)?;
-    let (off, keep): (bool, i64) = conn.query_row("SELECT backup_off, backup_keep FROM deploy_apps WHERE id = ?", [row.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    let (off, keep): (bool, i64) = conn.query_row("SELECT backup_off, backup_keep FROM deploy_apps WHERE id = ?", [&row.id], |r| Ok((r.get(0)?, r.get(1)?)))?;
     let settings = backups::load(&conn)?;
     let runs = |filter: &str, limit: i64| -> rusqlite::Result<Vec<Run>> {
-        let sql = format!("SELECT id, started, ended, outcome, message, tag, databases, by, kind FROM backups WHERE app_id = ? {filter} ORDER BY started DESC, id DESC LIMIT ?");
+        let sql = format!("SELECT id, started, ended, outcome, message, tag, databases, by, kind FROM backups WHERE app_id = ? {filter} ORDER BY started DESC, rowid DESC LIMIT ?");
         conn.prepare_cached(&sql)?
             .query_map(params![row.id, limit], |r| {
-                let id: i64 = r.get(0)?;
-                Ok(Run { id: id.to_string(), kind: r.get(8)?, started: r.get(1)?, ended: r.get(2)?, outcome: r.get(3)?, message: r.get(4)?, tag: r.get(5)?, databases: deploy::parsed(r, 6)?, by: r.get(7)? })
+                Ok(Run { id: r.get(0)?, kind: r.get(8)?, started: r.get(1)?, ended: r.get(2)?, outcome: r.get(3)?, message: r.get(4)?, tag: r.get(5)?, databases: deploy::parsed(r, 6)?, by: r.get(7)? })
             })?
             .collect()
     };
@@ -720,15 +724,15 @@ pub fn view(app: &App, user: User, id: &str) -> Result<View, ApiError> {
     let mut targets = BTreeMap::new();
     for database in runs.iter().filter(|r| r.kind == "backup").flat_map(|r| r.databases.as_array().into_iter().flatten()).filter_map(|d| d["database"].as_str()) {
         if !targets.contains_key(database) {
-            targets.insert(database.to_string(), tenants::restored_name(&conn, row.id, database, &day)?);
+            targets.insert(database.to_string(), tenants::restored_name(&conn, &row.id, database, &day)?);
         }
     }
     let next = (settings.set && !off).then(|| due_since(app.now()) + DAY);
-    Ok(View { available: settings.set, repository: settings.repository, on: !off, keep, next, runs, test, restored: tenants::restored_list(&conn, row.id)?, targets })
+    Ok(View { available: settings.set, repository: settings.repository, on: !off, keep, next, runs, test, restored: tenants::restored_list(&conn, &row.id)?, targets })
 }
 
 /// A Postgres that Temuku runs, seen by an admin.
-fn postgres(conn: &Connection, user: User, id: &str) -> Result<Row, ApiError> {
+fn postgres(conn: &Connection, user: &User, id: &str) -> Result<Row, ApiError> {
     if !user.admin {
         return Err(ApiError::admin_only());
     }
@@ -740,7 +744,7 @@ fn postgres(conn: &Connection, user: User, id: &str) -> Result<Row, ApiError> {
 }
 
 pub async fn get(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<View>, ApiError> {
-    app.blocking(move |app| view(app, user, &id).map(Json)).await
+    app.blocking(move |app| view(app, &user, &id).map(Json)).await
 }
 
 #[derive(Deserialize)]
@@ -757,7 +761,7 @@ pub async fn update(State(app): State<Shared>, Extension(user): Extension<User>,
     app.blocking(move |app| {
         let now = app.now();
         let mut conn = app.conn();
-        let row = postgres(&conn, user, &id)?;
+        let row = postgres(&conn, &user, &id)?;
         let tx = conn.transaction()?;
         let mut what = vec![];
         if let Some(keep) = change.keep {
@@ -771,25 +775,25 @@ pub async fn update(State(app): State<Shared>, Extension(user): Extension<User>,
                 what.push("backups on".into());
             }
             Some(false) => {
-                tx.execute("UPDATE deploy_apps SET backup_off = 1 WHERE id = ?", [row.id])?;
-                forget(&tx, row.id, now)?;
+                tx.execute("UPDATE deploy_apps SET backup_off = 1 WHERE id = ?", [&row.id])?;
+                forget(&tx, &row.id, now)?;
                 what.push("backups off".into());
             }
             None => {}
         }
         if !what.is_empty() {
-            deploy::note(&tx, row.server_id, Some(&row.title()), &deploy::actor(&tx, user)?, &what.join(", "), now)?;
+            deploy::note(&tx, &row.server_id, Some(&row.title()), &deploy::actor(&tx, &user)?, &what.join(", "), now)?;
         }
         tx.commit()?;
         drop(conn);
-        view(app, user, &id).map(Json)
+        view(app, &user, &id).map(Json)
     })
     .await
 }
 
 /// "Restore": starts at once and answers 202; the page follows the run in the list and then lists the new database.
 pub async fn restore_now(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(asked): Body<Asked>) -> Result<StatusCode, ApiError> {
-    let plan = app.blocking(move |app| begin_restore(app, user, &id, &asked)).await?;
+    let plan = app.blocking(move |app| begin_restore(app, &user, &id, &asked)).await?;
     tokio::spawn(restore(app, plan));
     Ok(StatusCode::ACCEPTED)
 }
@@ -798,10 +802,10 @@ pub async fn restore_now(State(app): State<Shared>, Extension(user): Extension<U
 pub async fn start(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     let plan = app
         .blocking(move |app| {
-            let row = postgres(&app.conn(), user, &id)?;
-            let by = deploy::actor(&app.conn(), user)?;
-            let plan = begin(app, row.id, Some(&by))?;
-            deploy::note(&app.conn(), row.server_id, Some(&row.title()), &by, "backup asked", app.now())?;
+            let row = postgres(&app.conn(), &user, &id)?;
+            let by = deploy::actor(&app.conn(), &user)?;
+            let plan = begin(app, &row.id, Some(&by))?;
+            deploy::note(&app.conn(), &row.server_id, Some(&row.title()), &by, "backup asked", app.now())?;
             Ok(plan)
         })
         .await?;
