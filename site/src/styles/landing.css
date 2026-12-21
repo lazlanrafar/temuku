@@ -1,0 +1,429 @@
+/* The landing page in the look of the hub: tokens from web/src/app.css, sizes from web/DESIGN.md. */
+@font-face {
+  font-family: 'Geist';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('@fontsource-variable/geist/files/geist-latin-wght-normal.woff2') format('woff2');
+}
+@font-face {
+  font-family: 'Geist Mono';
+  font-weight: 100 900;
+  font-display: swap;
+  src: url('@fontsource-variable/geist-mono/files/geist-mono-latin-wght-normal.woff2') format('woff2');
+}
+
+:root {
+  color-scheme: dark;
+  --c-bg: #000000;
+  --c-card: #0a0a0a;
+  --c-tile: #1a1a1a;
+  --c-muted: #1f1f1f;
+  --c-muted-ink: #a1a1a1;
+  --c-line: rgb(255 255 255 / 0.14);
+  --c-ink: #ededed;
+  --c-primary: #e5e5e5;
+  --c-on-primary: #171717;
+  --c-ok: #5fc299;
+}
+:root[data-theme='light'] {
+  color-scheme: light;
+  --c-bg: #ffffff;
+  --c-card: #fafafa;
+  --c-tile: #f5f5f5;
+  --c-muted: #f5f5f5;
+  --c-muted-ink: #737373;
+  --c-line: #e5e5e5;
+  --c-ink: #0a0a0a;
+  --c-primary: #171717;
+  --c-on-primary: #fafafa;
+  --c-ok: #1f7a50;
+}
+
+* {
+  box-sizing: border-box;
+}
+html {
+  scroll-behavior: smooth;
+}
+body {
+  margin: 0;
+  background: var(--c-bg);
+  color: var(--c-ink);
+  font: 14px/1.5 'Geist', system-ui, sans-serif;
+  font-variant-numeric: tabular-nums;
+}
+a {
+  color: inherit;
+}
+h1,
+h2 {
+  margin: 0;
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  text-wrap: balance;
+}
+h1 {
+  font-size: clamp(2.25rem, 5vw, 3.75rem);
+  line-height: 1.05;
+}
+h2 {
+  font-size: clamp(1.75rem, 3.2vw, 2.5rem);
+  line-height: 1.1;
+}
+:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 2px;
+}
+
+/* Buttons of the hub: 32 px, 12 px text, 8 px corners; the large one for the hero only. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  height: 2rem;
+  padding: 0 0.75rem;
+  border: 1px solid transparent;
+  border-radius: 0.5rem;
+  background: var(--c-primary);
+  color: var(--c-on-primary);
+  font: 500 0.75rem/1 inherit;
+  text-decoration: none;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.btn:hover {
+  opacity: 0.9;
+}
+.btn.ghost {
+  background: transparent;
+  color: var(--c-ink);
+}
+.btn.ghost:hover,
+.btn.outline:hover {
+  background: var(--c-muted);
+  opacity: 1;
+}
+.btn.outline {
+  background: transparent;
+  color: var(--c-ink);
+  border-color: var(--c-line);
+}
+.btn.lg {
+  height: 2.5rem;
+  padding: 0 1rem;
+  font-size: 0.875rem;
+}
+.btn.sm {
+  height: 1.75rem;
+  padding: 0 0.625rem;
+  font-size: 0.6875rem;
+}
+
+.nav {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 1.5rem;
+  height: 3.5rem;
+  padding: 0 max(1rem, calc((100vw - 72rem) / 2));
+  background: color-mix(in srgb, var(--c-bg) 85%, transparent);
+  backdrop-filter: blur(8px);
+  border-bottom: 1px solid var(--c-line);
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-weight: 600;
+  font-size: 1rem;
+  text-decoration: none;
+}
+.links {
+  display: flex;
+  gap: 1.25rem;
+  margin: 0 auto;
+}
+.links a {
+  color: var(--c-muted-ink);
+  text-decoration: none;
+}
+.links a:hover {
+  color: var(--c-ink);
+}
+.actions {
+  display: flex;
+  gap: 0.5rem;
+}
+
+main {
+  display: grid;
+  gap: 1rem;
+  padding: 1rem;
+}
+
+/* The rounded panels of the layout, in the colour of a card. */
+.panel {
+  border: 1px solid var(--c-line);
+  border-radius: 1rem;
+  background: var(--c-card);
+}
+.center {
+  display: grid;
+  justify-items: center;
+  gap: 1rem;
+  padding: 5rem 1.5rem;
+  text-align: center;
+}
+.lead {
+  margin: 0;
+  max-width: 40rem;
+  color: var(--c-muted-ink);
+  font-size: 1.0625rem;
+}
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.75rem;
+}
+
+.hero {
+  display: grid;
+  justify-items: center;
+  gap: 1.25rem;
+  padding: 6rem 1.5rem 0;
+  text-align: center;
+  overflow: hidden;
+  background:
+    radial-gradient(ellipse at top, var(--c-tile), transparent 60%),
+    var(--c-card);
+}
+.hero h1 {
+  max-width: 48rem;
+}
+.frame {
+  position: relative;
+  width: min(100%, 64rem);
+  margin-top: 2.5rem;
+  padding-bottom: 4rem;
+}
+.shot {
+  display: block;
+  width: 100%;
+  height: auto;
+  border: 1px solid var(--c-line);
+  border-radius: 0.625rem;
+}
+.frame .shot[hidden] {
+  display: none;
+}
+/* The top of the hub, as a window cut off at the bottom of the panel. */
+.frame .shot {
+  max-height: 36rem;
+  object-fit: cover;
+  object-position: top;
+  border-radius: 0.625rem 0.625rem 0 0;
+  box-shadow: 0 -1rem 4rem rgb(0 0 0 / 0.35);
+}
+.tabs {
+  position: absolute;
+  left: 50%;
+  bottom: 2rem;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 0.25rem;
+  padding: 0.25rem;
+  border: 1px solid var(--c-line);
+  border-radius: 0.625rem;
+  background: var(--c-bg);
+}
+.tabs button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375rem;
+  height: 2rem;
+  padding: 0 0.75rem;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--c-muted-ink);
+  font: 500 0.8125rem/1 inherit;
+  cursor: pointer;
+}
+.tabs button[aria-selected='true'] {
+  background: var(--c-muted);
+  color: var(--c-ink);
+}
+
+/* The sections hang on a line at the left, as on railway.com. */
+.rail {
+  display: grid;
+  gap: 1rem;
+  position: relative;
+}
+.rail::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 2.5rem;
+  width: 1px;
+  background: var(--c-line);
+}
+.step {
+  position: relative;
+  display: grid;
+  gap: 1.25rem;
+  padding: 5rem 1.5rem 5rem 5rem;
+}
+.step.panel {
+  margin: 0 -1px;
+}
+.node {
+  position: absolute;
+  left: calc(2.5rem - 0.4375rem);
+  top: 5.3rem;
+  width: 0.875rem;
+  height: 0.875rem;
+  border: 2px solid var(--c-muted-ink);
+  border-radius: 50%;
+  background: var(--c-bg);
+}
+.chip {
+  justify-self: start;
+  padding: 0.25rem 0.625rem;
+  border-radius: 0.5rem;
+  background: var(--c-muted);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+.split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+  gap: 3rem;
+  align-items: start;
+  max-width: 72rem;
+}
+.split h2 {
+  margin-bottom: 1rem;
+}
+.features {
+  margin: 2rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+.features li {
+  display: flex;
+  gap: 0.875rem;
+  padding: 1rem 0;
+  border-top: 1px solid var(--c-line);
+}
+.features li > svg {
+  flex: none;
+  margin-top: 0.125rem;
+  color: var(--c-ok);
+}
+.features div {
+  display: grid;
+  gap: 0.125rem;
+}
+.features span {
+  color: var(--c-muted-ink);
+}
+
+.numbers {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 1rem;
+  width: min(100%, 56rem);
+  margin-top: 1.5rem;
+}
+.card {
+  display: grid;
+  gap: 0.375rem;
+  padding: 1.5rem;
+  border: 1px solid var(--c-line);
+  border-radius: 0.625rem;
+  background: var(--c-bg);
+  text-align: left;
+}
+.card strong {
+  font-size: 2.25rem;
+  line-height: 1;
+  letter-spacing: -0.03em;
+}
+.card span,
+.muted {
+  color: var(--c-muted-ink);
+}
+
+.code {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  max-width: 100%;
+  margin-top: 0.5rem;
+  padding: 0.5rem 0.5rem 0.5rem 1rem;
+  border: 1px solid var(--c-line);
+  border-radius: 0.625rem;
+  background: var(--c-card);
+}
+.code code {
+  overflow-x: auto;
+  font: 0.8125rem/1.6 'Geist Mono', ui-monospace, monospace;
+  white-space: nowrap;
+}
+.more {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+.more:hover {
+  text-decoration: underline;
+}
+
+.foot {
+  display: grid;
+  justify-items: center;
+  gap: 0.25rem;
+  padding: 3rem 1.5rem 4rem;
+  border-top: 1px solid var(--c-line);
+  text-align: center;
+}
+.foot p {
+  margin: 0;
+}
+
+@media (max-width: 50rem) {
+  .links,
+  .actions .ghost {
+    display: none;
+  }
+  .actions {
+    margin-left: auto;
+  }
+  .split,
+  .numbers {
+    grid-template-columns: 1fr;
+  }
+  .rail::before,
+  .node {
+    left: 1.25rem;
+  }
+  .node {
+    left: calc(1.25rem - 0.4375rem);
+  }
+  .step {
+    padding: 4rem 1.25rem 4rem 2.75rem;
+  }
+  .hero {
+    padding-top: 4rem;
+  }
+  .tabs {
+    bottom: 1rem;
+  }
+}

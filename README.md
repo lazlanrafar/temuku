@@ -170,4 +170,6 @@ Run `scripts/check.sh` before a push: it lints, tests and builds everything. It 
 
 For the UI, in `web`: `bun install`, then `PORT=8099 bun mock.ts` for made-up data and `bun run dev` in a second terminal. The API is in [docs/contract.md](docs/contract.md).
 
+The website, in `site`: `bun install`, then `bun run dev`. Its Guide comes from this README and its Reference from `docs/`; the texts of the landing page are in `site/src/content/i18n/en.json`, one file per language.
+
 MIT licensed.
