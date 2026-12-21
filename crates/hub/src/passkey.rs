@@ -14,7 +14,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
 use hmac::{Hmac, Mac};
-use ring::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ED25519};
+use aws_lc_rs::signature::{UnparsedPublicKey, ECDSA_P256_SHA256_ASN1, ED25519};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -226,11 +226,11 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Ass
         })
         .await?;
     let account = found.as_ref().and_then(|(account, _)| account.clone());
-    let (token, hash) = auth::attempt(&app, &parts, account.as_ref(), move |app| {
+    let (token, hash) = auth::attempt(&app, &parts, account.as_ref(), true, move |app| {
         let (Some(account), (passkey, user, key, alg, count)) = found.ok_or_else(denied)? else { return Err(denied()) };
         let random = checked(app, &client_data, &auth_data, "webauthn.get", "")?;
         let signed = [&auth_data[..], &Sha256::digest(&client_data)[..]].concat();
-        let kind: &dyn ring::signature::VerificationAlgorithm = if alg == ES256 { &ECDSA_P256_SHA256_ASN1 } else { &ED25519 };
+        let kind: &dyn aws_lc_rs::signature::VerificationAlgorithm = if alg == ES256 { &ECDSA_P256_SHA256_ASN1 } else { &ED25519 };
         UnparsedPublicKey::new(kind, &key).verify(&signed, &signature).map_err(|_| denied())?;
         // Synced passkeys always count 0. A count that goes back means a copied device key.
         let now_count = auth_data.get(33..37).map_or(0, |c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])) as i64;

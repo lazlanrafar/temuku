@@ -772,13 +772,14 @@ struct Settings {
 }
 
 fn load_settings(app: &App) -> Result<Json<Settings>, ApiError> {
-    Ok(Json(app.conn().query_row("SELECT telegram_token <> '', telegram_chat_id, ping_url, webhook_url <> '', muted_until FROM settings", [], |r| {
+    let ping_url = notify::secret(app, "ping_url")?;
+    Ok(Json(app.conn().query_row("SELECT telegram_token <> '', telegram_chat_id, webhook_url <> '', muted_until FROM settings", [], |r| {
         Ok(Settings {
             telegram_token_set: r.get(0)?,
             telegram_chat_id: r.get(1)?,
-            ping_url: r.get(2)?,
-            webhook_set: r.get(3)?,
-            muted_until: Some(r.get(4)?).filter(|t| *t > app.now()),
+            ping_url,
+            webhook_set: r.get(2)?,
+            muted_until: Some(r.get(3)?).filter(|t| *t > app.now()),
         })
     })?))
 }
@@ -819,10 +820,14 @@ async fn put_settings(State(app): State<Shared>, Body(body): Body<NewSettings>) 
         return Err(ApiError::bad("invalid_webhook_url", "Use a webhook URL that starts with http:// or https://."));
     }
     app.blocking(move |app| {
-        app.conn().execute(
+        let conn = app.conn();
+        let seal = |column, plain: Option<String>| plain.map(|plain| notify::sealed(app, &conn, column, &plain)).transpose();
+        let (token, webhook_url, ping_url) = (seal("telegram_token", token)?, seal("webhook_url", webhook_url)?, seal("ping_url", Some(ping_url))?);
+        conn.execute(
             "UPDATE settings SET telegram_token = coalesce(?, telegram_token), webhook_url = coalesce(?, webhook_url), telegram_chat_id = ?, ping_url = ?",
             params![token, webhook_url, chat_id, ping_url],
         )?;
+        drop(conn);
         load_settings(app)
     })
     .await
@@ -883,7 +888,7 @@ async fn events(
     let mut recheck = tokio::time::interval(Duration::from_secs(60));
     recheck.reset();
     let chosen: Option<String> = query.ok().and_then(|q| q.0.server);
-    let viewer = Viewer::new(&app);
+    let viewer = Viewer::new(&app, chosen.clone());
     let mut queue: VecDeque<(&str, Arc<str>)> = VecDeque::new();
     let mut doubt = false;
     let next = async move || loop {

@@ -1026,7 +1026,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "temuku-age"
-version = "1.1.3"
+version = "1.2.0"
 dependencies = [
  "aws-lc-rs",
  "data-encoding",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "temuku-agent"
-version = "1.1.3"
+version = "1.2.0"
 dependencies = [
  "flate2",
  "libc",
@@ -1049,7 +1049,7 @@ dependencies = [
 
 [[package]]
 name = "temuku-deployer"
-version = "1.1.3"
+version = "1.2.0"
 dependencies = [
  "data-encoding",
  "libc",
@@ -1064,16 +1064,16 @@ dependencies = [
 
 [[package]]
 name = "temuku-hub"
-version = "1.1.3"
+version = "1.2.0"
 dependencies = [
  "argon2",
+ "aws-lc-rs",
  "axum",
  "base64 0.22.1",
  "flate2",
  "futures-util",
  "getrandom 0.3.4",
  "hmac",
- "ring",
  "rusqlite",
  "rust-embed",
  "serde",
@@ -1090,7 +1090,7 @@ dependencies = [
 
 [[package]]
 name = "temuku-link"
-version = "1.1.3"
+version = "1.2.0"
 dependencies = [
  "rustls",
  "tungstenite",
@@ -1099,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "temuku-proto"
-version = "1.1.3"
+version = "1.2.0"
 dependencies = [
  "serde",
  "serde_json",

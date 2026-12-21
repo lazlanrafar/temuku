@@ -14,7 +14,7 @@ use temuku_proto::{Report, LIVE_FAST, LIVE_NORMAL};
 use serde::Serialize;
 use std::{sync::Arc, time::Duration};
 use tokio::{
-    sync::{oneshot, watch},
+    sync::oneshot,
     time::{interval, sleep_until, timeout, Instant},
 };
 
@@ -62,19 +62,29 @@ struct Live<'a> {
     report: Option<&'a Report>,
 }
 
-/// One open event stream. Agents are fast while at least one exists.
-pub struct Viewer(watch::Sender<usize>);
+/// One open event stream, with the server whose page it shows. Agents are fast while at least one exists.
+pub struct Viewer(Shared, Option<String>);
 
 impl Viewer {
-    pub fn new(app: &App) -> Self {
+    pub fn new(app: &Shared, chosen: Option<String>) -> Self {
         app.viewers.send_modify(|n| *n += 1);
-        Self(app.viewers.clone())
+        if let Some(id) = &chosen {
+            *lock(&app.chosen).entry(id.clone()).or_default() += 1;
+        }
+        Self(app.clone(), chosen)
     }
 }
 
 impl Drop for Viewer {
     fn drop(&mut self) {
-        self.0.send_modify(|n| *n -= 1);
+        self.0.viewers.send_modify(|n| *n -= 1);
+        if let Some(id) = &self.1 {
+            let mut chosen = lock(&self.0.chosen);
+            match chosen.get_mut(id) {
+                Some(n) if *n > 1 => *n -= 1,
+                _ => drop(chosen.remove(id)),
+            }
+        }
     }
 }
 
@@ -188,10 +198,16 @@ fn publish(app: &App, id: &str, mut report: Report) -> Result<(), ApiError> {
         report: None,
     };
     let brief: Arc<str> = monitor::to_json(&live)?.into();
-    live.report = Some(&report);
-    let full = monitor::to_json(&live)?;
-    // Without a live report the page shows the stored one.
-    let full = if full.len() > MAX_LIVE { brief.clone() } else { full.into() };
+    // The whole report only for a server whose page is open somewhere.
+    let full = match lock(&app.chosen).contains_key(id) {
+        true => {
+            live.report = Some(&report);
+            let full = monitor::to_json(&live)?;
+            // Without a live report the page shows the stored one.
+            if full.len() > MAX_LIVE { brief.clone() } else { full.into() }
+        }
+        false => brief.clone(),
+    };
     // An error only means that no browser is listening.
     let _ = app.events.send(Event::Live { id: id.into(), brief, full });
     Ok(())

@@ -66,7 +66,8 @@ enum Who {
 }
 
 /// Counts failed attempts in fixed windows. The global cap covers unknown browsers only and also
-/// bounds the size of the map. Restarting the hub clears the counts.
+/// bounds the size of the map. It leaves out checks that a guessed password cannot pass (a passkey, or an
+/// account with two-step login), so a flood of guesses never locks those out. Restarting the hub clears the counts.
 #[derive(Default)]
 pub struct Limiter {
     window: i64,
@@ -93,12 +94,12 @@ pub enum Queue {
 
 impl Limiter {
     /// Counts the attempt before it runs, so parallel guesses cannot pass the limit.
-    fn take(&mut self, who: &Who, now: i64) -> Result<(), ApiError> {
+    fn take(&mut self, who: &Who, now: i64, capped: bool) -> Result<(), ApiError> {
         if self.window != now / WINDOW {
             *self = Limiter { window: now / WINDOW, waiting: std::mem::take(&mut self.waiting), ..Default::default() };
         }
         let unknown = matches!(who, Who::Ip(_));
-        if (unknown && self.total >= GLOBAL) || self.failed.get(who).is_some_and(|n| *n >= PER_IP) {
+        if (unknown && capped && self.total >= GLOBAL) || self.failed.get(who).is_some_and(|n| *n >= PER_IP) {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_attempts",
@@ -194,18 +195,20 @@ pub fn caller_ip(headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
 }
 
 /// Runs one password or code check: counted against the limits, one at a time (argon2 takes 19 MB each).
-/// `account` is the one the check is about, if there is one.
+/// `account` is the one the check is about, if there is one. `passkey` says that a signature is checked, not a password.
 pub async fn attempt<T: Send + 'static>(
     app: &Shared,
     parts: &Parts,
     account: Option<&Account>,
+    passkey: bool,
     f: impl FnOnce(&App) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     let device = account.and_then(|account| known_device(app, account, &parts.headers));
     // Only for a browser the user logged in with: strangers could fill the places of others.
     let _place = account.filter(|_| device.is_some()).map(|account| Place::take(app, Queue::User(account.id.clone()))).transpose()?;
     let who = device.map_or_else(|| Who::Ip(caller_ip(&parts.headers, &parts.extensions)), Who::Device);
-    crate::lock(&app.limiter).take(&who, app.now())?;
+    let unguessable = account.is_some_and(|a| passkey || a.totp_secret.is_some());
+    crate::lock(&app.limiter).take(&who, app.now(), !unguessable)?;
     let _one = app.hashing.acquire().await.map_err(|e| ApiError::internal("hashing queue", e))?;
     let result = app.blocking(f).await;
     if !matches!(&result, Err(e) if e.counts_as_failed_attempt()) {
@@ -462,7 +465,7 @@ pub struct Setup {
 /// The first visitor with the setup code becomes the admin. After that this path only says no.
 pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Setup>) -> Result<impl IntoResponse, ApiError> {
     let done = || ApiError::conflict("already_set_up", "Temuku is already set up. Log in instead.");
-    let (token, hash) = attempt(&app, &parts, None, move |app| {
+    let (token, hash) = attempt(&app, &parts, None, false, move |app| {
         if !no_user_yet(&app.conn())? {
             return Err(done());
         }
@@ -510,7 +513,7 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Log
         })
         .await?;
     let found = account.clone();
-    let (token, hash) = attempt(&app, &parts, account.as_ref(), move |app| {
+    let (token, hash) = attempt(&app, &parts, account.as_ref(), false, move |app| {
         let wrong = || ApiError::unauthorized("invalid_login", "The username or the password is wrong. Try again.");
         let fits = password_fits(found.as_ref().and_then(|a| a.password_hash.as_deref()), &body.password)?;
         let (Some(Account { id, password_hash: Some(hash), totp_secret, .. }), true) = (found, fits) else { return Err(wrong()) };
@@ -559,7 +562,7 @@ pub async fn change_password(
 ) -> Result<impl IntoResponse, ApiError> {
     let account = own_account(&app, &user).await?;
     let own = account.clone();
-    let hash = attempt(&app, &parts, Some(&account), move |app| {
+    let hash = attempt(&app, &parts, Some(&account), false, move |app| {
         check_password(&own, &body.current)?;
         let hash = hash_password(&body.password)?;
         let mut conn = app.conn();
@@ -710,7 +713,7 @@ pub async fn totp_enable(
 ) -> Result<StatusCode, ApiError> {
     let account = own_account(&app, &user).await?;
     let own = account.clone();
-    attempt(&app, &parts, Some(&account), move |app| {
+    attempt(&app, &parts, Some(&account), false, move |app| {
         if own.totp_secret.is_some() {
             return Err(already_enabled());
         }
@@ -747,7 +750,7 @@ pub async fn totp_disable(
 ) -> Result<StatusCode, ApiError> {
     let account = own_account(&app, &user).await?;
     let own = account.clone();
-    attempt(&app, &parts, Some(&account), move |app| {
+    attempt(&app, &parts, Some(&account), false, move |app| {
         let Some(secret) = &own.totp_secret else {
             return Err(ApiError::conflict("totp_not_enabled", "Two-factor login is already off."));
         };
@@ -805,6 +808,21 @@ mod tests {
         assert_eq!(cost(NO_PASSWORD), cost(&real));
         assert_eq!(NO_PASSWORD.len(), real.len());
         assert!(!password_fits(None, "long enough").ok().unwrap());
+    }
+
+    #[test]
+    fn a_flood_of_guesses_does_not_lock_out_passkeys_and_two_step_logins() {
+        let mut limiter = Limiter::default();
+        let ip = |n: u32| Who::Ip(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n)));
+        for n in 0..GLOBAL {
+            limiter.take(&ip(n), 0, true).ok().unwrap();
+        }
+        assert!(limiter.take(&ip(GLOBAL), 0, true).is_err(), "the global cap holds for a password alone");
+        assert!(limiter.take(&ip(GLOBAL), 0, false).is_ok());
+        for _ in 0..PER_IP {
+            limiter.take(&ip(GLOBAL + 1), 0, false).ok().unwrap();
+        }
+        assert!(limiter.take(&ip(GLOBAL + 1), 0, false).is_err(), "the limit per address still holds");
     }
 
     #[test]

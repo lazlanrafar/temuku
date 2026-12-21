@@ -12,7 +12,7 @@ use crate::{
     deploy, lock, oauth, vault, App, Shared,
 };
 use axum::{extract::State, http::StatusCode, Extension, Json};
-use ring::{
+use aws_lc_rs::{
     rand::SystemRandom,
     signature::{RsaKeyPair, RSA_PKCS1_SHA256},
 };
@@ -301,7 +301,7 @@ fn jwt(pem: &str, id: i64, now: i64) -> Result<String, String> {
     let key = signer(pem)?;
     let claims = json!({ "iat": now - 60, "exp": now + 540, "iss": id.to_string() });
     let signed = format!("{}.{}", oauth::base64(br#"{"alg":"RS256","typ":"JWT"}"#), oauth::base64(claims.to_string().as_bytes()));
-    let mut signature = vec![0; key.public().modulus_len()];
+    let mut signature = vec![0; key.public_modulus_len()];
     key.sign(&RSA_PKCS1_SHA256, &SystemRandom::new(), signed.as_bytes(), &mut signature).map_err(|_| "The hub could not sign with the key of the GitHub App.".to_string())?;
     Ok(format!("{signed}.{}", oauth::base64(&signature)))
 }
@@ -309,7 +309,7 @@ fn jwt(pem: &str, id: i64, now: i64) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ring::signature::{KeyPair, UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
+    use aws_lc_rs::signature::{KeyPair, UnparsedPublicKey, RSA_PKCS1_2048_8192_SHA256};
 
     /// Made for these tests only (openssl genrsa 2048); it opens nothing.
     const TEST_KEY: &str = include_str!("tests/github_app_key.pem");
