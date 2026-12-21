@@ -1,0 +1,109 @@
+---
+// The top bar of the landing page and of the docs: one bar, so both stay the same.
+import { Icon } from '@astrojs/starlight/components'
+
+interface Props {
+  t: (key: string) => string
+  base: string
+  /** The section the docs page is in, to mark its link. */
+  current?: 'guide' | 'reference'
+}
+const { t, base, current } = Astro.props
+const github = 'https://github.com/lazlanrafar/temuku'
+const links = [
+  { href: `${base}/#features`, label: t('nav.features') },
+  { href: `${base}/guide/install-the-hub/`, label: t('nav.guide'), id: 'guide' },
+  { href: `${base}/reference/contract/`, label: t('nav.reference'), id: 'reference' },
+]
+---
+
+<div class="bar">
+  <a class="brand" href={`${base}/`}><img src="/favicon.svg" alt="" width="20" height="20" />Temuku</a>
+  <nav class="links">
+    {links.map((l) => <a href={l.href} aria-current={l.id && l.id === current ? 'page' : undefined}>{l.label}</a>)}
+  </nav>
+  <div class="actions">
+    <button type="button" class="icon-btn" data-theme-toggle aria-label={t('nav.theme')} title={t('nav.theme')}>
+      <Icon name="sun" class="sun" size="1rem" /><Icon name="moon" class="moon" size="1rem" />
+    </button>
+    <a class="btn ghost" href={github}><Icon name="github" size="1rem" /><span class="wide">{t('nav.github')}</span></a>
+    <a class="btn primary" href={`${base}/guide/install-the-hub/`}>{t('nav.start')}</a>
+  </div>
+</div>
+
+<!-- Saved under the key the docs read, so the choice holds on every page. -->
+<script>
+  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-theme-toggle]')) {
+    button.addEventListener('click', () => {
+      const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light'
+      document.documentElement.dataset.theme = next
+      localStorage.setItem('starlight-theme', next)
+    })
+  }
+</script>
+
+<style>
+  .bar {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 1.5rem;
+    height: 100%;
+    font-size: 0.875rem;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--c-ink);
+    font-size: 1rem;
+    font-weight: 600;
+    text-decoration: none;
+  }
+  .links {
+    display: flex;
+    gap: 1.25rem;
+    margin: 0 auto;
+  }
+  .links a {
+    color: var(--c-muted-ink);
+    text-decoration: none;
+  }
+  .links a:hover,
+  .links a[aria-current='page'] {
+    color: var(--c-ink);
+  }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+  /* .icon-btn of the hub: 32 px, 8 px corners. */
+  .icon-btn {
+    display: grid;
+    place-items: center;
+    width: 2rem;
+    height: 2rem;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--c-ink);
+    cursor: pointer;
+  }
+  .icon-btn:hover {
+    background: var(--c-muted);
+  }
+  :global([data-theme='light']) .sun,
+  :global([data-theme='dark']) .moon {
+    display: none;
+  }
+  @media (max-width: 50rem) {
+    .links,
+    .wide {
+      display: none;
+    }
+    .actions {
+      margin-left: auto;
+    }
+  }
+</style>

@@ -2,6 +2,7 @@
 // The landing page of each language. Layout after railway.com, look of the hub (web/DESIGN.md).
 // Texts come from src/content/i18n/<lang>.json, English for what a language leaves out.
 import { Icon } from '@astrojs/starlight/components'
+import Nav from './Nav.astro'
 import '../styles/landing.css'
 
 const files = import.meta.glob<Record<string, string>>('../content/i18n/*.json', { eager: true, import: 'default' })
@@ -39,18 +40,7 @@ const sections = [
     </script>
   </head>
   <body>
-    <header class="nav">
-      <a class="brand" href={`${base}/`}><img src="/favicon.svg" alt="" width="20" height="20" />Temuku</a>
-      <nav class="links">
-        <a href="#features">{t('nav.features')}</a>
-        <a href={`${base}/guide/install-the-hub/`}>{t('nav.guide')}</a>
-        <a href={`${base}/reference/contract/`}>{t('nav.reference')}</a>
-      </nav>
-      <div class="actions">
-        <a class="btn ghost" href={github}><Icon name="github" size="1rem" />{t('nav.github')}</a>
-        <a class="btn primary" href={`${base}/guide/install-the-hub/`}>{t('nav.start')}</a>
-      </div>
-    </header>
+    <header class="nav"><Nav t={t} base={base} /></header>
 
     <main>
       <section class="panel hero">

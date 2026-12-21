@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { link, slug } from './sync'
+import { link, sections, slug } from './sync'
 
 test('links of the README and docs/ become links of the site', () => {
   const pages = new Map([['alerts', 'alerts']])
@@ -12,4 +12,9 @@ test('links of the README and docs/ become links of the site', () => {
   expect(link('../README.md#alerts', 'docs/mcp.md', pages)).toBe('/guide/alerts/')
   expect(link('docker-compose.yml', 'README.md', pages)).toBe('https://github.com/lazlanrafar/temuku/blob/main/docker-compose.yml')
   expect(link('https://example.com/x', 'README.md', pages)).toBe('https://example.com/x')
+})
+
+test('sections skips headings inside code blocks', () => {
+  expect(sections('# T\n## One\n```md\n## Not\n```\n## Two_b\n')).toEqual(['One', 'Two_b'])
+  expect(slug('Two_b')).toBe('two_b')
 })

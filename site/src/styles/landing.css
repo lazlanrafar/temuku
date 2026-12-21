@@ -37,52 +37,6 @@ h2 {
   outline-offset: 2px;
 }
 
-/* Buttons of the hub (.btn in web/src/app.css): 32 px, 14 px medium, 8 px corners; .sm is the 28 px button in a row. */
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 0.5rem;
-  min-height: 2rem;
-  padding: 0 0.75rem;
-  border: 1px solid var(--c-field);
-  border-radius: 8px;
-  background: var(--c-bg);
-  color: var(--c-ink);
-  font-family: inherit;
-  font-size: 0.875rem;
-  font-weight: 500;
-  line-height: 1;
-  text-decoration: none;
-  white-space: nowrap;
-  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
-  cursor: pointer;
-}
-.btn:hover {
-  background: var(--c-muted);
-}
-.btn.primary {
-  border-color: transparent;
-  background: var(--c-primary);
-  color: var(--c-on-primary);
-}
-.btn.primary:hover {
-  background: color-mix(in srgb, var(--c-primary) 85%, var(--c-bg));
-}
-.btn.ghost {
-  border-color: transparent;
-  background: transparent;
-  box-shadow: none;
-}
-.btn.ghost:hover {
-  background: var(--c-muted);
-}
-.btn.sm {
-  min-height: 1.75rem;
-  padding: 0 0.625rem;
-  font-size: 0.6875rem;
-}
-
 .nav {
   position: sticky;
   top: 0;
@@ -96,31 +50,6 @@ h2 {
   backdrop-filter: blur(8px);
   border-bottom: 1px solid var(--c-line);
 }
-.brand {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  font-weight: 600;
-  font-size: 1rem;
-  text-decoration: none;
-}
-.links {
-  display: flex;
-  gap: 1.25rem;
-  margin: 0 auto;
-}
-.links a {
-  color: var(--c-muted-ink);
-  text-decoration: none;
-}
-.links a:hover {
-  color: var(--c-ink);
-}
-.actions {
-  display: flex;
-  gap: 0.5rem;
-}
-
 main {
   display: grid;
   gap: 1rem;
@@ -363,13 +292,6 @@ main {
 }
 
 @media (max-width: 50rem) {
-  .links,
-  .actions .ghost {
-    display: none;
-  }
-  .actions {
-    margin-left: auto;
-  }
   .split,
   .numbers {
     grid-template-columns: 1fr;

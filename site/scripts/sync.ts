@@ -10,9 +10,20 @@ const GITHUB = 'https://github.com/lazlanrafar/temuku/blob/main/'
 export const slug = (heading: string) =>
   heading
     .toLowerCase()
-    .replace(/[^\p{L}\p{N} -]/gu, '')
+    .replace(/[^\p{L}\p{N} _-]/gu, '')
     .trim()
     .replace(/ /g, '-')
+
+/** The `##` headings of a markdown text, outside code blocks. */
+export function sections(text: string): string[] {
+  let code = false
+  const found: string[] = []
+  for (const line of text.split('\n')) {
+    if (line.startsWith('```')) code = !code
+    else if (!code && line.startsWith('## ')) found.push(line.slice(3).trim())
+  }
+  return found
+}
 
 /** Pages of the guide, by the anchor of their README heading. */
 const guide = new Map<string, string>()

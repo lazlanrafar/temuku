@@ -47,7 +47,6 @@
   "landing.install.more": "Other ways to install",
   "landing.name": "The name comes from Bali: a temuku divides the water of an irrigation channel over the rice fields.",
   "landing.license": "MIT licensed.",
-  "nav.docs": "Docs",
   "site.language": "English",
   "sidebar.guide": "Guide",
   "sidebar.reference": "Reference",
@@ -55,5 +54,7 @@
   "nav.guide": "Guide",
   "nav.reference": "Reference",
   "nav.github": "GitHub",
-  "nav.start": "Get started"
+  "nav.start": "Get started",
+  "nav.theme": "Light or dark",
+  "sidebar.overview": "Overview"
 }

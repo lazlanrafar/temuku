@@ -1,4 +1,4 @@
-/* Copied from web/src/app.css: the fonts and colour tokens of the hub. Change them there first. */
+/* Copied from web/src/app.css: the fonts, colour tokens and .btn of the hub. Change them there first. */
 @font-face {
   font-family: 'Geist';
   font-weight: 100 900;
@@ -62,4 +62,50 @@
   --c-s4: #56c7bb;
   --c-glow: rgb(229 229 229 / 0.16);
   --c-scroll: #3f3f3f;
+}
+
+/* Buttons of the hub (.btn in web/src/app.css): 32 px, 14 px medium, 8 px corners; .sm is the 28 px button in a row. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 2rem;
+  padding: 0 0.75rem;
+  border: 1px solid var(--c-field);
+  border-radius: 8px;
+  background: var(--c-bg);
+  color: var(--c-ink);
+  font-family: inherit;
+  font-size: 0.875rem;
+  font-weight: 500;
+  line-height: 1;
+  text-decoration: none;
+  white-space: nowrap;
+  box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
+  cursor: pointer;
+}
+.btn:hover {
+  background: var(--c-muted);
+}
+.btn.primary {
+  border-color: transparent;
+  background: var(--c-primary);
+  color: var(--c-on-primary);
+}
+.btn.primary:hover {
+  background: color-mix(in srgb, var(--c-primary) 85%, var(--c-bg));
+}
+.btn.ghost {
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
+}
+.btn.ghost:hover {
+  background: var(--c-muted);
+}
+.btn.sm {
+  min-height: 1.75rem;
+  padding: 0 0.625rem;
+  font-size: 0.6875rem;
 }
