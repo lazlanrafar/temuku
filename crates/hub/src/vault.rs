@@ -1,7 +1,7 @@
 //! Encrypts env values and files at rest. The key is a file beside the database, so a copy of the database alone tells nothing.
 use crate::{api::ApiError, App};
 use hmac::{Hmac, Mac};
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use rusqlite::Connection;
 use sha2::Sha256;
 use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::PathBuf};

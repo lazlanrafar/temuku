@@ -1,7 +1,7 @@
 //! Passkeys from adding one to logging in with it, with a real P-256 key.
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use ring::{rand::SystemRandom, signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING}};
+use aws_lc_rs::{rand::SystemRandom, signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING}};
 use sha2::{Digest, Sha256};
 
 const CRED: &[u8] = b"credential-1";
@@ -40,7 +40,7 @@ async fn a_passkey_logs_in_once_per_challenge_and_goes_with_a_reset() {
     hub.keep_cookie(&hub.call("POST", "/api/setup", json!({ "code": hub.setup_code(), "username": "admin", "password": PASSWORD })).await);
     let rng = SystemRandom::new();
     let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
-    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let key = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref()).unwrap();
     let spki = [&crate::passkey::P256_SPKI[..], key.public_key().as_ref()].concat();
 
     let c = challenge(&hub, "/api/passkeys/challenge").await;
@@ -70,7 +70,7 @@ async fn a_passkey_logs_in_once_per_challenge_and_goes_with_a_reset() {
     assert_eq!(hub.call("GET", "/api/servers", Value::Null).await.status(), 200);
     assert_eq!(code(hub.call("POST", "/api/passkey/login", right).await).await, "invalid_passkey", "used twice");
 
-    let other = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap().as_ref(), &rng).unwrap();
+    let other = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap().as_ref()).unwrap();
     let c = challenge(&hub, "/api/passkey/challenge").await;
     assert_eq!(code(hub.call("POST", "/api/passkey/login", assertion(&other, &c, "https://temuku.test", 0)).await).await, "invalid_passkey", "another key");
 
