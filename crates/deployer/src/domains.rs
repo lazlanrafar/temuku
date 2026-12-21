@@ -69,6 +69,7 @@ impl Deployer {
                 changed |= lock(&self.domains.known).remove(&app).is_some();
                 continue;
             };
+            self.cover(&app, &version);
             let known = self.domain_states(&app);
             let due: Vec<&String> = version.domains.iter().filter(|d| asked.contains(&app) || due(known.iter().find(|k| k.domain == **d), now)).collect();
             let looked: Vec<DomainState> = due.chunks(AT_ONCE).flat_map(|some| self.look_at(some, &version.job, now)).collect();
@@ -95,6 +96,19 @@ impl Deployer {
             let asked: Vec<_> = domains.iter().map(|d| (d, thread::Builder::new().spawn_scoped(s, move || look(d, job, now, secured)))).collect();
             asked.into_iter().map(|(d, t)| t.ok().and_then(|t| t.join().ok()).unwrap_or_else(|| waiting(d, now))).collect()
         })
+    }
+
+    /// A route from before 1.3.0 gets a proof for every domain. Left for the next round while a job of the app runs.
+    fn cover(&self, app: &str, version: &Version) {
+        let Ok(Some(folder)) = Folder::try_lock(&self.cfg.state, app) else { return };
+        match folder.load() {
+            Ok(state) if state.current.as_ref().map(|c| &c.job) == Some(&version.job) && state.next.is_none() => {
+                if let Err(e) = route::cover(&self.cfg, app, &version.domains, &version.job) {
+                    eprintln!("{app}: the proof of its other domains cannot be added ({e})");
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Writes down the domains that lead here by now, and lets their routes ask for a certificate. Left for the next round

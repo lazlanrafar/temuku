@@ -101,9 +101,7 @@ pub fn render(cfg: &Config, app: &str, job: &str, single: bool, port: u16, spec:
             add(name.into(), &format!("({}) && ({paths})", hosts.join(" || ")), main, "noop@internal", priority, &[], tls.then(|| json!({})));
         }
     }
-    // Every domain answers the proof, so that each one can be seen to lead here, not only the first.
-    let hosts: Vec<String> = spec.domains.iter().map(|d| format!("Host(`{}`)", proof_host(d))).collect();
-    let proof = format!("({}) && Path(`{}`)", hosts.join(" || "), proof_path(job));
+    let proof = proof_rule(&spec.domains, job);
     add("proof".into(), &proof, main, "noop@internal", 1_000_000, &[], tls.then(|| json!({})));
     if let Some(plain) = plain {
         add("proof-http".into(), &proof, plain, "noop@internal", 1_000_000, &[], None);
@@ -199,6 +197,29 @@ pub fn gone(cfg: &Config, domain: &str, job: &str) -> bool {
 pub fn reaches_us(domain: &str, job: &str) -> bool {
     let host = proof_host(domain);
     [(80, false), (443, true)].iter().any(|(port, tls)| web::get(&format!("{host}:{port}"), *tls, &host, &proof_path(job), OUTSIDE) == Ok(418))
+}
+
+/// Every domain answers the proof, so that each one can be seen to lead here, not only the first.
+fn proof_rule(domains: &[String], job: &str) -> String {
+    let hosts: Vec<String> = domains.iter().map(|d| format!("Host(`{}`)", proof_host(d))).collect();
+    format!("({}) && Path(`{}`)", hosts.join(" || "), proof_path(job))
+}
+
+/// Makes the proof of a route that a deployer before 1.3.0 wrote, which only the first domain answered, cover every
+/// domain, so that the others can be seen to lead here without a deploy. Changes nothing when it already does.
+pub fn cover(cfg: &Config, app: &str, domains: &[String], job: &str) -> io::Result<()> {
+    let Some(text) = read(cfg, app)? else { return Ok(()) };
+    let mut all: Value = serde_json::from_str(&text)?;
+    let (rule, path) = (proof_rule(domains, job), format!("Path(`{}`)", proof_path(job)));
+    let mut changed = false;
+    for router in all["http"]["routers"].as_object_mut().into_iter().flat_map(|r| r.values_mut()) {
+        let proof = router["service"] == "noop@internal" && router["rule"].as_str().is_some_and(|r| r.ends_with(&path));
+        if proof && router["rule"] != rule.as_str() {
+            router["rule"] = json!(rule);
+            changed = true;
+        }
+    }
+    if changed { write(cfg, app, Some(&format!("{all:#}\n"))) } else { Ok(()) }
 }
 
 /// Lets the route of `domain` ask for its certificate, once the domain was seen to lead here after the deploy.
@@ -336,6 +357,24 @@ mod tests {
         assert_eq!(after, render(&cfg, "shop", "12", false, 80, &spec(&["a.test", "b.test"]), &["b.test".into()]), "as a deploy would write it");
         grant(&cfg, "shop", "b.test").unwrap();
         assert_eq!(read(&cfg, "shop").unwrap().unwrap(), after);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_route_of_an_older_deployer_gets_a_proof_for_every_domain() {
+        let root = std::env::temp_dir().join(format!("temuku-cover-{}", std::process::id()));
+        fs::create_dir_all(root.join("dynamic")).unwrap();
+        let cfg = config(&[("TEMUKU_ROUTES", root.join("dynamic").to_str().unwrap()), ("TEMUKU_CERT_RESOLVER", "le")]).unwrap();
+        let domains = ["a.test".to_string(), "b.test".to_string()];
+        let now = render(&cfg, "shop", "12", false, 80, &spec(&["a.test", "b.test"]), &[]);
+        // What a deployer before 1.3.0 wrote: the proof answered only the first domain.
+        let old = now.replace("(Host(`a.test`) || Host(`b.test`)) && Path", "Host(`a.test`) && Path");
+        assert_ne!(old, now);
+        write(&cfg, "shop", Some(&old)).unwrap();
+        cover(&cfg, "shop", &domains, "12").unwrap();
+        assert_eq!(read(&cfg, "shop").unwrap().unwrap(), now, "as a deploy would write it");
+        cover(&cfg, "shop", &domains, "12").unwrap();
+        assert_eq!(read(&cfg, "shop").unwrap().unwrap(), now);
         fs::remove_dir_all(root).unwrap();
     }
 
