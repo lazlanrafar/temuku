@@ -1,8 +1,8 @@
 //! Outgoing calls: Telegram, the webhook and the ping URL. Blocking, so only ever on their own thread or the blocking pool.
 //! Each URL holds a secret, so errors here never include one.
-use crate::{api::ApiError, App};
+use crate::{api::ApiError, vault, App};
 use axum::http::Uri;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::Value as Sql, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -40,19 +40,51 @@ pub fn send_telegram(api: &str, token: &str, chat_id: &str, text: &str) -> Resul
     Err(format!("Telegram refused the message: {}", reason.replace(token, "***")))
 }
 
+/// Columns of `settings` that hold a secret. They are sealed like env values, so a copy of the database alone holds none.
+/// Not set is '', a sealed value is a blob, and text is a value from before 1.2.0 that `seal_settings` seals at the start.
+pub const SECRETS: [&str; 3] = ["telegram_token", "webhook_url", "ping_url"];
+
+/// The value of one of the `SECRETS` to store: '' stays '' so that `<> ''` still tells whether it is set.
+pub fn sealed(app: &App, conn: &Connection, column: &str, plain: &str) -> Result<Sql, ApiError> {
+    if plain.is_empty() {
+        return Ok(Sql::Text(String::new()));
+    }
+    Ok(Sql::Blob(vault::seal(app, conn, &format!("settings.{column}"), plain.as_bytes())?))
+}
+
+pub fn revealed(app: &App, conn: &Connection, column: &str, stored: Sql) -> Result<String, ApiError> {
+    match stored {
+        Sql::Blob(sealed) => String::from_utf8(vault::open(app, conn, &format!("settings.{column}"), &sealed)?).map_err(|e| ApiError::internal("decrypt", e)),
+        Sql::Text(plain) => Ok(plain),
+        _ => Ok(String::new()),
+    }
+}
+
+pub fn secret(app: &App, column: &str) -> Result<String, ApiError> {
+    let conn = app.conn();
+    let stored = conn.query_row(&format!("SELECT {column} FROM settings"), [], |r| r.get(0))?;
+    revealed(app, &conn, column, stored)
+}
+
+/// Seals what an older hub stored as text.
+pub fn seal_settings(app: &App) -> Result<(), ApiError> {
+    let conn = app.conn();
+    for column in SECRETS {
+        let plain: Option<String> = conn.query_row(&format!("SELECT {column} FROM settings WHERE typeof({column}) = 'text' AND {column} <> ''"), [], |r| r.get(0)).optional()?;
+        if let Some(plain) = plain {
+            conn.execute(&format!("UPDATE settings SET {column} = ?"), [sealed(app, &conn, column, &plain)?])?;
+        }
+    }
+    Ok(())
+}
+
 pub fn telegram_settings(app: &App) -> Result<Option<(String, String)>, ApiError> {
-    Ok(app
-        .conn()
-        .query_row(
-            "SELECT telegram_token, telegram_chat_id FROM settings WHERE telegram_token <> '' AND telegram_chat_id <> ''",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?)
+    let chat_id: Option<String> = app.conn().query_row("SELECT telegram_chat_id FROM settings WHERE telegram_token <> '' AND telegram_chat_id <> ''", [], |r| r.get(0)).optional()?;
+    chat_id.map(|chat_id| Ok((secret(app, "telegram_token")?, chat_id))).transpose()
 }
 
 pub fn webhook_url(app: &App) -> Result<Option<String>, ApiError> {
-    Ok(app.conn().query_row("SELECT webhook_url FROM settings WHERE webhook_url <> ''", [], |r| r.get(0)).optional()?)
+    Ok(Some(secret(app, "webhook_url")?).filter(|url| !url.is_empty()))
 }
 
 /// Messages of one source that wait on one channel. What is too much stands in the history only.
@@ -146,7 +178,7 @@ pub fn drain_outbox(app: &App, channel: &str, now: i64) -> Result<(), ApiError> 
 }
 
 pub fn ping(app: &App) -> Result<(), ApiError> {
-    let url: String = app.conn().query_row("SELECT ping_url FROM settings", [], |r| r.get(0))?;
+    let url = secret(app, "ping_url")?;
     if !url.is_empty() {
         match agent(3).get(url).call() {
             Ok(res) if res.status().is_success() => {}

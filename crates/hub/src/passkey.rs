@@ -226,7 +226,7 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Ass
         })
         .await?;
     let account = found.as_ref().and_then(|(account, _)| account.clone());
-    let (token, hash) = auth::attempt(&app, &parts, account.as_ref(), move |app| {
+    let (token, hash) = auth::attempt(&app, &parts, account.as_ref(), true, move |app| {
         let (Some(account), (passkey, user, key, alg, count)) = found.ok_or_else(denied)? else { return Err(denied()) };
         let random = checked(app, &client_data, &auth_data, "webauthn.get", "")?;
         let signed = [&auth_data[..], &Sha256::digest(&client_data)[..]].concat();

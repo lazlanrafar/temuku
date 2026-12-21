@@ -35,7 +35,8 @@ fn has_values(conn: &Connection) -> rusqlite::Result<bool> {
         "SELECT EXISTS (SELECT 1 FROM services WHERE secrets IS NOT NULL) OR EXISTS (SELECT 1 FROM projects WHERE secrets IS NOT NULL)
            OR EXISTS (SELECT 1 FROM deploys WHERE spec IS NOT NULL) OR EXISTS (SELECT 1 FROM proposals WHERE content IS NOT NULL)
            OR EXISTS (SELECT 1 FROM settings WHERE backup_token IS NOT NULL OR backup_identity IS NOT NULL OR backup_app_key IS NOT NULL)
-           OR EXISTS (SELECT 1 FROM tenants WHERE secrets IS NOT NULL)",
+           OR EXISTS (SELECT 1 FROM tenants WHERE secrets IS NOT NULL)
+           OR EXISTS (SELECT 1 FROM settings WHERE 'blob' IN (typeof(telegram_token), typeof(webhook_url), typeof(ping_url)))",
         [],
         |r| r.get(0),
     )

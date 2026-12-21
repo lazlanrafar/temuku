@@ -64,6 +64,8 @@ pub struct App {
     pub events: broadcast::Sender<live::Event>,
     /// Open event streams.
     pub viewers: watch::Sender<usize>,
+    /// Open event streams per server whose page asks for the whole report.
+    pub chosen: Mutex<HashMap<String, usize>>,
     /// The live connection of each server. Dropping the sender ends it.
     pub agents: Mutex<HashMap<String, oneshot::Sender<()>>>,
     pub deployers: Mutex<HashMap<String, deployer::Link>>,
@@ -102,6 +104,7 @@ impl App {
             config,
             events: broadcast::channel(256).0,
             viewers: watch::channel(0).0,
+            chosen: Mutex::default(),
             agents: Mutex::default(),
             deployers: Mutex::default(),
             deployed: watch::channel(()).0,
@@ -253,7 +256,7 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if app.config.public_url.is_empty() {
         eprintln!("TEMUKU_PUBLIC_URL is not set: servers cannot be added until it is.");
     }
-    if let Err(e) = vault::check(&app) {
+    if let Err(e) = vault::check(&app).and_then(|()| notify::seal_settings(&app)) {
         eprintln!("{}", e.message);
     }
     spawn_background(&app)?;

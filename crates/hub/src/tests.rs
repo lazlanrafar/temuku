@@ -453,6 +453,13 @@ async fn settings_and_telegram() {
     for url in ["file:///etc/passwd", "javascript:alert(1)", "hc.test/x"] {
         assert_eq!(code(put(json!({ "telegram_chat_id": "6", "ping_url": url })).await).await, "invalid_ping_url");
     }
+    // Sealed at rest, shown as before; a value an older hub stored as text gets sealed at the start.
+    assert_eq!(kept["ping_url"], "https://hc.test/x");
+    let raw = || hub.app.conn().query_row("SELECT typeof(telegram_token), typeof(ping_url), CAST(telegram_token AS TEXT) LIKE '%123:abc%' FROM settings", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, bool>(2)?))).unwrap();
+    assert_eq!(raw(), ("blob".into(), "blob".into(), false));
+    hub.app.conn().execute("UPDATE settings SET telegram_token = '123:abc'", []).unwrap();
+    notify::seal_settings(&hub.app).unwrap();
+    assert_eq!(raw(), ("blob".into(), "blob".into(), false));
 
     // A stand-in for Telegram: refuses the first message, takes the second.
     let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1085,7 +1092,7 @@ async fn live_channel_refuses_abuse() {
     let hub = Hub::ready().await;
     let (_, token) = hub.enroll().await;
     let addr = listen(&hub).await;
-    let _viewer = live::Viewer::new(&hub.app);
+    let _viewer = live::Viewer::new(&hub.app, None);
     let newer = serde_json::to_string(&sample(1.0, 1, 1)).unwrap().replace(r#""v":1"#, r#""v":99"#);
     for (what, messages) in [
         ("text", vec![Message::text("{}")]),
