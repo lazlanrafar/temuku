@@ -42,7 +42,7 @@ pub fn send_telegram(api: &str, token: &str, chat_id: &str, text: &str) -> Resul
 
 /// Columns of `settings` that hold a secret. They are sealed like env values, so a copy of the database alone holds none.
 /// Not set is '', a sealed value is a blob, and text is a value from before 1.2.0 that `seal_settings` seals at the start.
-pub const SECRETS: [&str; 3] = ["telegram_token", "webhook_url", "ping_url"];
+pub const SECRETS: [&str; 4] = ["telegram_token", "webhook_url", "ping_url", "cloudflare_token"];
 
 /// The value of one of the `SECRETS` to store: '' stays '' so that `<> ''` still tells whether it is set.
 pub fn sealed(app: &App, conn: &Connection, column: &str, plain: &str) -> Result<Sql, ApiError> {

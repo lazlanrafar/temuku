@@ -2,7 +2,7 @@
 use crate::{
     alerts, apps, backup_runs, backups,
     auth::{self, User},
-    connections, cron, db, deploy, deploy_api, deployer, disk, github_app,
+    cloudflare, connections, cron, db, deploy, deploy_api, deployer, disk, github_app,
     live::{self, Viewer},
     mcp, monitor, notify, oauth, passkey, projects, projects_api, proposals, users, App, Shared, VERSION,
 };
@@ -240,6 +240,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/mute", post(mute_all))
         .route("/api/settings", get(get_settings).put(put_settings))
         .route("/api/settings/test-telegram", post(test_telegram))
+        .route("/api/settings/cloudflare", put(cloudflare::save))
+        .route("/api/deploy/apps/{app}/domains/cloudflare", post(cloudflare::add))
         .route("/api/settings/test-webhook", post(test_webhook))
         .route("/api/settings/backups", get(backups::get).put(backups::save))
         .route("/api/settings/backups/key", post(backups::key))
@@ -778,17 +780,19 @@ struct Settings {
     ping_url: String,
     webhook_set: bool,
     muted_until: Option<i64>,
+    cloudflare_set: bool,
 }
 
 fn load_settings(app: &App) -> Result<Json<Settings>, ApiError> {
     let ping_url = notify::secret(app, "ping_url")?;
-    Ok(Json(app.conn().query_row("SELECT telegram_token <> '', telegram_chat_id, webhook_url <> '', muted_until FROM settings", [], |r| {
+    Ok(Json(app.conn().query_row("SELECT telegram_token <> '', telegram_chat_id, webhook_url <> '', muted_until, cloudflare_token <> '' FROM settings", [], |r| {
         Ok(Settings {
             telegram_token_set: r.get(0)?,
             telegram_chat_id: r.get(1)?,
             ping_url,
             webhook_set: r.get(2)?,
             muted_until: Some(r.get(3)?).filter(|t| *t > app.now()),
+            cloudflare_set: r.get(4)?,
         })
     })?))
 }

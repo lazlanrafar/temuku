@@ -61,6 +61,7 @@ The response carries no instructions.
 | `GET /api/settings` (admin) | | `Settings` |
 | `PUT /api/settings` (admin) | `{telegram_token?, webhook_url?, telegram_chat_id, ping_url}`; an omitted token or webhook is kept, an empty one clears it | `Settings` |
 | `POST /api/settings/test-telegram`, `POST /api/settings/test-webhook` (admin) | | 204 |
+| `PUT /api/settings/cloudflare` (admin) | `{token}`, '' forgets it | 204 once Cloudflare showed the token a zone, sealed like the other secrets; 400 `invalid_cloudflare_token`, `cloudflare_token_refused`, `cloudflare_no_zone`. `GET /api/settings` has `cloudflare_set` |
 | `GET /api/settings/backups` (admin) | | `BackupSettings` |
 | `PUT /api/settings/backups` (admin) | `{repository, token}`: `owner/name` and a fine-grained token (`github_pat_...`) of that repository with Contents read and write | `BackupSettings`. 400 `invalid_repository`, `invalid_token`, `github_token_refused`, `repository_not_found`, `public_repository`, `missing_rights`, `repository_moved`; 502 `github_unreachable`, `github_busy`, `github_failed`. Nothing is saved on an error |
 | `POST /api/settings/backups/key` (admin) | | `{identity}`: the private key as an age identity file (`AGE-SECRET-KEY-1...`). Recorded as the last download and told on Telegram and the webhook; 409 `backups_not_set` |

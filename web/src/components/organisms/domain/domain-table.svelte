@@ -18,7 +18,7 @@
   const rows = $derived(
     apps.flatMap((app) => app.domains.map((domain) => ({ app, domain, state: stateOf(app, domain) }))).sort((a, b) => a.domain.localeCompare(b.domain)),
   )
-  let open = $state<{ domain: string; server_id: string } | null>(null)
+  let open = $state<{ domain: string; server_id: string; app: string } | null>(null)
   let failed = $state('')
   async function check(app: DeployApp) {
     failed = ''
@@ -39,7 +39,7 @@
           <a class="truncate font-medium hover:underline" href="https://{row.domain.replace(/^\*\./, '')}" target="_blank" rel="noopener noreferrer" title={row.domain}>{row.domain}</a>
           <a class="text-muted-ink truncate text-xs hover:underline" href={serviceHref(row.app.project_id, row.app.id)}>{names[row.app.id] ?? row.app.name}</a>
         </div>
-        <div class="min-w-0 basis-72"><DomainStatus state={row.state} records={() => (open = { domain: row.domain, server_id: row.app.server_id })} /></div>
+        <div class="min-w-0 basis-72"><DomainStatus state={row.state} records={() => (open = { domain: row.domain, server_id: row.app.server_id, app: row.app.id })} /></div>
         <Button size="sm" type="button" onclick={() => check(row.app)}>Check again</Button>
       </li>
     {/each}

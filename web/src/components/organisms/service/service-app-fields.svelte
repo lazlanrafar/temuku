@@ -45,7 +45,7 @@
   <SettingBlock title="Public domains" note="Point each one at this server first, then the certificate comes by itself.">
     <ListField bind:value={draft.domains} icon="network" add="Custom domain" label="New domain" placeholder="shop.example.com" detail={app && domain} />
   </SettingBlock>
-  {#if app && records}<DomainRecords domain={records} server_id={app.server_id} onclose={() => (records = '')} />{/if}
+  {#if app && records}<DomainRecords domain={records} server_id={app.server_id} app={app.id} onclose={() => (records = '')} />{/if}
   <SettingBlock title="Port" note="The port the app listens on inside the container. None for a worker that serves nothing.">
     <RevealField add="Port" filled={!!draft.port}>
       <Input type="number" class="w-32" min="1" max="65535" step="1" placeholder="3000" aria-label="Port inside the container" bind:value={draft.port} />

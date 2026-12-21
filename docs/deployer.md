@@ -165,6 +165,7 @@ Env values and files are encrypted with ChaCha20-Poly1305 (`aws-lc-rs`), bound t
 | `DELETE /api/deploy/apps/{id}/token` (admin) | | 204 |
 | `GET /api/deploy/apps/{id}/logs` (admin) | | SSE: `log` with `string[]`, `end` with a reason |
 | `GET /api/deploy/apps/{id}/cron` (admin) | | `CronRuns[]`, one for each saved job |
+| `POST /api/deploy/apps/{id}/domains/cloudflare` (admin) | `{domain}` | 200 `{added}`: the A and AAAA records of the server's addresses in the zone with the longest matching name, DNS only, then a check; records already there count. 409 `dns_record_exists` (another A, AAAA or CNAME, named in the message, left as it is), `cloudflare_not_set`, `no_address`, `cloudflare_no_zone`; 400 `unknown_domain`, `cloudflare_token_refused` |
 | `POST /api/deploy/apps/{id}/domains/check` | | 202, the deployer looks at its domains now; 400 `no_domains`; 409 `deployer_outdated` before 1.3.0, `deployer_offline` |
 | `POST /api/deploy/apps/{id}/cron/{name}/run` (admin) | | 202, the deployer runs it in the version that serves; 409 `cron_running` while a run of the job goes on, `deployer_offline`. Noted in the history |
 | `GET /api/deploy/apps/{id}/backups` (admin) | | `Backups` of a Postgres that Temuku runs; 404 for another app |

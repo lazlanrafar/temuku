@@ -5,6 +5,7 @@ mod apps;
 mod auth;
 mod backup_runs;
 mod backups;
+mod cloudflare;
 mod connections;
 mod cron;
 mod db;
@@ -88,6 +89,8 @@ pub struct App {
     pub check_repository: fn(&str, &str) -> Result<(), ApiError>,
     /// `backups::call_github`; the tests put in a GitHub of their own.
     pub github: backups::GitHub,
+    /// `cloudflare::call`; the tests put in a Cloudflare of their own.
+    pub cloudflare: cloudflare::Cloudflare,
     /// The GitHub Apps for the backups that admins started to make.
     pub github_states: Mutex<github_app::States>,
     pub passkeys: passkey::Challenges,
@@ -121,6 +124,7 @@ impl App {
             telegram_api: "https://api.telegram.org".into(),
             check_repository: backups::check_github,
             github: Box::new(backups::call_github),
+            cloudflare: Box::new(cloudflare::call),
             github_states: Mutex::default(),
             passkeys: Default::default(),
             #[cfg(test)]

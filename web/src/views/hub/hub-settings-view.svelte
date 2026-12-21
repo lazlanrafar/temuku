@@ -5,6 +5,7 @@
   import AlertMute from '../../components/organisms/alert/alert-mute.svelte'
   import HubBackups from '../../components/organisms/hub/hub-backups.svelte'
   import HubDomains from '../../components/organisms/hub/hub-domains.svelte'
+  import DomainCloudflare from '../../components/organisms/domain/domain-cloudflare.svelte'
   import SecretField from '../../components/molecules/secret-field.svelte'
   import SettingsTabs from '../../components/molecules/settings-tabs.svelte'
   import { HUB_SETTINGS } from '../../nav'
@@ -91,7 +92,10 @@
 {/snippet}
 {#snippet quiet()}<AlertMute until={saved!.muted_until} who="every server" run={mute} />{/snippet}
 {#snippet backups()}<HubBackups />{/snippet}
-{#snippet domains()}<HubDomains />{/snippet}
+{#snippet domains()}
+  <DomainCloudflare set={!!saved!.cloudflare_set} onsaved={() => api<Settings>('GET', '/settings').then((s) => (saved = s))} />
+  <div class="mt-8"><HubDomains /></div>
+{/snippet}
 
 {#if saved}
   <SettingsTabs
