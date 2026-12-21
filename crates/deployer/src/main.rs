@@ -1,8 +1,10 @@
 mod backup;
+mod cert;
 mod clean;
 mod config;
 mod cron;
 mod docker;
+mod domains;
 #[cfg(test)]
 mod fake;
 mod job;
@@ -32,6 +34,7 @@ fn start() -> Result<(), String> {
     let deployer = Arc::new(job::Deployer::new(cfg, hub));
     deployer.recover();
     deployer.schedule();
+    deployer.watch_domains();
     temuku_link::stay(&url, &token, &live::DOOR, "connection to the hub", |ws, tcp| live::follow(ws, tcp, &deployer))
 }
 

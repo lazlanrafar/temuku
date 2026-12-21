@@ -447,6 +447,24 @@ pub struct Regenerated {
     users: Vec<String>,
 }
 
+/// "Check again": the deployer looks at the domains of the app now. Anybody who sees the app may ask; it changes nothing.
+pub async fn check_domains(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+    app.blocking(move |app| {
+        let conn = app.conn();
+        let row = deploy::find(&conn, &user, &id)?;
+        if row.config.domains.is_empty() {
+            return Err(ApiError::bad("no_domains", "This app has no domain."));
+        }
+        if deploy::older_than(&conn, &row.server_id, deploy::DOMAINS_SINCE)? {
+            return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old to check domains. Update it with its install command."));
+        }
+        drop(conn);
+        deployer::check_domains(app, &row.server_id, row.slug)
+    })
+    .await?;
+    Ok(StatusCode::ACCEPTED)
+}
+
 /// A new password for a database that Temuku runs, kept in the vault. It is deployed at once (Postgres sets it after the
 /// start, Redis reads it from its new config file), so the apps that use it only wait to be applied.
 pub async fn regenerate(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Regenerated>, ApiError> {

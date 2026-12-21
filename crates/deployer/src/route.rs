@@ -101,7 +101,9 @@ pub fn render(cfg: &Config, app: &str, job: &str, single: bool, port: u16, spec:
             add(name.into(), &format!("({}) && ({paths})", hosts.join(" || ")), main, "noop@internal", priority, &[], tls.then(|| json!({})));
         }
     }
-    let proof = format!("Host(`{}`) && Path(`{}`)", proof_host(&spec.domains[0]), proof_path(job));
+    // Every domain answers the proof, so that each one can be seen to lead here, not only the first.
+    let hosts: Vec<String> = spec.domains.iter().map(|d| format!("Host(`{}`)", proof_host(d))).collect();
+    let proof = format!("({}) && Path(`{}`)", hosts.join(" || "), proof_path(job));
     add("proof".into(), &proof, main, "noop@internal", 1_000_000, &[], tls.then(|| json!({})));
     if let Some(plain) = plain {
         add("proof-http".into(), &proof, plain, "noop@internal", 1_000_000, &[], None);
@@ -195,7 +197,24 @@ pub fn gone(cfg: &Config, domain: &str, job: &str) -> bool {
 /// Does the name lead here from outside? Only then may Traefik ask for a certificate: every failed try counts
 /// against the limit of Let's Encrypt. Works behind a proxy like Cloudflare too, where the address would differ.
 pub fn reaches_us(domain: &str, job: &str) -> bool {
-    [(80, false), (443, true)].iter().any(|(port, tls)| web::get(&format!("{domain}:{port}"), *tls, domain, &proof_path(job), OUTSIDE) == Ok(418))
+    let host = proof_host(domain);
+    [(80, false), (443, true)].iter().any(|(port, tls)| web::get(&format!("{host}:{port}"), *tls, &host, &proof_path(job), OUTSIDE) == Ok(418))
+}
+
+/// Lets the route of `domain` ask for its certificate, once the domain was seen to lead here after the deploy.
+/// Changes nothing when the route is not there or already asks.
+pub fn grant(cfg: &Config, app: &str, domain: &str) -> io::Result<()> {
+    let Some(text) = read(cfg, app)? else { return Ok(()) };
+    let mut all: Value = serde_json::from_str(&text)?;
+    let rule = format!("Host(`{domain}`)");
+    let mut changed = false;
+    for router in all["http"]["routers"].as_object_mut().into_iter().flat_map(|r| r.values_mut()) {
+        if router["rule"] == rule.as_str() && router["tls"] == json!({}) && !cfg.cert_resolver.is_empty() {
+            router["tls"] = json!({ "certResolver": cfg.cert_resolver });
+            changed = true;
+        }
+    }
+    if changed { write(cfg, app, Some(&format!("{all:#}\n"))) } else { Ok(()) }
 }
 
 /// Who serves one of these domains already, in words.
@@ -267,7 +286,7 @@ mod tests {
         assert_eq!(r["temuku-shop-2"]["rule"], "HostRegexp(`^[a-z0-9-]+\\.c\\.test$`)");
         assert_eq!(r["temuku-shop-2"]["tls"]["certResolver"], "dns");
         assert_eq!(r["temuku-shop-0-http"]["entryPoints"], json!(["http"]));
-        assert_eq!(r["temuku-shop-proof"]["rule"], "Host(`a.test`) && Path(`/.well-known/temuku/12`)");
+        assert_eq!(r["temuku-shop-proof"]["rule"], "(Host(`a.test`) || Host(`b.test`) || Host(`temuku.c.test`)) && Path(`/.well-known/temuku/12`)");
         let rule = |name: &str| r[name]["rule"].as_str().unwrap().to_string();
         assert!(rule("temuku-shop-blocked").starts_with("(Host(`a.test`) || Host(`b.test`)) && (PathRegexp(`(?i)^/internal("));
         assert!(rule("temuku-shop-blocked-wild").starts_with("(HostRegexp(") && !rule("temuku-shop-blocked-wild").contains("a.test"));
@@ -301,6 +320,23 @@ mod tests {
         }
         assert_eq!(m["temuku-shop-noindex"]["headers"]["customResponseHeaders"], json!({ "X-Robots-Tag": "noindex, nofollow, noarchive" }));
         assert_eq!(r["temuku-shop-0-http"]["middlewares"], json!(["temuku-shop-https"]));
+    }
+
+    #[test]
+    fn a_domain_that_leads_here_later_gets_its_certificate_without_a_deploy() {
+        let root = std::env::temp_dir().join(format!("temuku-grant-{}", std::process::id()));
+        fs::create_dir_all(root.join("dynamic")).unwrap();
+        let cfg = config(&[("TEMUKU_ROUTES", root.join("dynamic").to_str().unwrap()), ("TEMUKU_CERT_RESOLVER", "le")]).unwrap();
+        grant(&cfg, "shop", "a.test").unwrap();
+        assert!(read(&cfg, "shop").unwrap().is_none(), "no route, nothing to change");
+        let before = render(&cfg, "shop", "12", false, 80, &spec(&["a.test", "b.test"]), &[]);
+        write(&cfg, "shop", Some(&before)).unwrap();
+        grant(&cfg, "shop", "b.test").unwrap();
+        let after = read(&cfg, "shop").unwrap().unwrap();
+        assert_eq!(after, render(&cfg, "shop", "12", false, 80, &spec(&["a.test", "b.test"]), &["b.test".into()]), "as a deploy would write it");
+        grant(&cfg, "shop", "b.test").unwrap();
+        assert_eq!(read(&cfg, "shop").unwrap().unwrap(), after);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

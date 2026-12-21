@@ -39,6 +39,8 @@ export type ServerSummary = {
   disk_full_days: number | null // at the recent pace; null when not growing or too little history
   muted_until: number | null // this server's own mute, or the hub's when that ends later
   thresholds: Thresholds
+  addresses?: string[] // where DNS records of its domains point: public_address, else what its deployer found; older hubs do not say
+  public_address?: string // set by an admin, '' when the found ones count
 }
 export type ServerDetail = { server: ServerSummary; report: Report | null; disk_usage: DiskUsage | null }
 /** Every second while the agent's live channel is open. The report comes only for the server named in /events?server=. */
@@ -103,10 +105,13 @@ export type DeployerDocker = {
   unused: { images: number; containers: number; bytes: number; untagged: number; untagged_bytes: number; build_cache_bytes: number } | null
   entrypoints: string[]; cert_resolver: string; wildcard_resolver: string; weekly_cleanup: boolean
 }
+/** waiting: no DNS record leads here yet. issuing: it does, the certificate is not there yet. ready: served with a valid certificate until `expires`. */
+export type DomainState = { domain: string; state: 'waiting' | 'issuing' | 'ready'; expires?: number; checked: number }
 export type DeployApp = {
   id: string; server_id: string; name: string; image: string; domains: string[]
   status: 'new' | 'running' | 'failing' | 'stopped' | 'unknown'
   exit_code: number | null // how its container ended, while it is stopped
+  domain_states?: DomainState[] // what the deployer last saw of each domain; older hubs do not say
   runtime?: string | null // what the serving image runs (bun, node, python...), as the deployer read it; older deployers do not say
   current: Deploy | null // the good deploy that serves now
   latest: Deploy | null // may be waiting, running or failed

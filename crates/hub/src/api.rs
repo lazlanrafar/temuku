@@ -187,6 +187,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/projects", get(projects_api::list))
         .route("/api/projects/{project}", get(projects_api::get))
         .route("/api/deploy/apps/{app}", get(deploy_api::get))
+        .route("/api/deploy/apps/{app}/domains/check", post(deploy_api::check_domains))
         .route("/api/deploy/apps/{app}/deploys", get(deploy_api::deploys))
         .route("/api/alerts", get(alert_log))
         .route("/api/connections", get(connections::list).post(connections::create))
@@ -484,6 +485,8 @@ async fn get_server(State(app): State<Shared>, Extension(user): Extension<User>,
 struct ServerPatch {
     name: Option<String>,
     thresholds: Option<monitor::Thresholds>,
+    /// '' clears it.
+    public_address: Option<String>,
 }
 
 async fn update_server(
@@ -513,10 +516,16 @@ async fn update_server(
                 alerts::announce(&tx, app.now())?;
             }
         }
+        if let Some(address) = body.public_address.as_deref().map(str::trim) {
+            if !address.is_empty() && !address.parse::<std::net::IpAddr>().is_ok_and(|ip| !ip.is_loopback() && !ip.is_unspecified()) {
+                return Err(ApiError::bad("invalid_address", "Use the public IPv4 or IPv6 address of the server, like 203.0.113.7."));
+            }
+            server.public_address = address.to_string();
+        }
         let t = &server.thresholds;
         tx.execute(
-            "UPDATE servers SET name = ?, cpu_limit = ?, mem_limit = ?, disk_limit = ?, offline_secs = ? WHERE id = ?",
-            params![server.name, t.cpu, t.mem, t.disk, t.offline_secs, id],
+            "UPDATE servers SET name = ?, cpu_limit = ?, mem_limit = ?, disk_limit = ?, offline_secs = ?, public_address = ? WHERE id = ?",
+            params![server.name, t.cpu, t.mem, t.disk, t.offline_secs, server.public_address, id],
         )?;
         let summary = monitor::summary(&tx, server, report.as_ref(), app.now())?;
         tx.commit()?;

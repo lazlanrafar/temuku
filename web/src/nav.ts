@@ -52,10 +52,12 @@ export const HUB_SETTINGS: [string, string, IconName][] = [
   ['alerts', 'Alerts', 'bell'],
   ['mute', 'Mute every server', 'mute'],
   ['backups', 'Backups', 'disk'],
+  ['domains', 'Domains', 'network'],
 ]
 /** The sections of the project settings, in the second side bar. The first one needs no ?section= in the address. */
 export const PROJECT_SETTINGS: [string, string, IconName][] = [
   ['general', 'General', 'settings'],
+  ['domains', 'Domains', 'network'],
   ['shared', 'Shared variables', 'braces'],
   ['server', 'Server', 'server'],
   ['danger', 'Danger', 'alert'],

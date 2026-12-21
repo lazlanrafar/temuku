@@ -4,6 +4,7 @@
   import Form from '../../components/molecules/form.svelte'
   import AlertMute from '../../components/organisms/alert/alert-mute.svelte'
   import HubBackups from '../../components/organisms/hub/hub-backups.svelte'
+  import HubDomains from '../../components/organisms/hub/hub-domains.svelte'
   import SecretField from '../../components/molecules/secret-field.svelte'
   import SettingsTabs from '../../components/molecules/settings-tabs.svelte'
   import { HUB_SETTINGS } from '../../nav'
@@ -54,6 +55,7 @@
     alerts: 'One message when an alert opens, one when it ends. Save, then send a test.',
     mute: 'Holds all messages back, for example during maintenance. The alert log goes on.',
     backups: 'Backups go encrypted with age to releases of a private GitHub repository.',
+    domains: 'Each domain of every service, whether it leads to its server and has its certificate.',
   }
 </script>
 
@@ -89,10 +91,11 @@
 {/snippet}
 {#snippet quiet()}<AlertMute until={saved!.muted_until} who="every server" run={mute} />{/snippet}
 {#snippet backups()}<HubBackups />{/snippet}
+{#snippet domains()}<HubDomains />{/snippet}
 
 {#if saved}
   <SettingsTabs
-    sections={HUB_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { alerts: messages, mute: quiet, backups }[id]! }))}
+    sections={HUB_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { alerts: messages, mute: quiet, backups, domains }[id]! }))}
   />
 {:else if !error}
   <p class="text-muted-ink" role="status">Loading settings.</p>

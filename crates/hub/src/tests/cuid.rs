@@ -7,6 +7,9 @@ use std::collections::BTreeMap;
 
 /// Every row of every table that holds an id, with each id written as the rowid of the row it names. The same before and
 /// after means the same rows, the same values and the same links.
+/// Columns that migrations after the new ids add, which a hub of 1.0 never had.
+const LATER: &[&str] = &["domain_states", "addresses", "public_address"];
+
 fn rows(conn: &Connection) -> BTreeMap<String, Vec<String>> {
     let mut tables: Vec<&str> = db::INTEGER_IDS.iter().map(|(table, _, _)| *table).collect();
     tables.dedup();
@@ -15,7 +18,7 @@ fn rows(conn: &Connection) -> BTreeMap<String, Vec<String>> {
         let columns: Vec<String> = conn.prepare(&format!("SELECT name FROM pragma_table_info('{table}')")).unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         let shown: Vec<String> = columns
             .iter()
-            .filter(|c| *c != "old_id")
+            .filter(|c| *c != "old_id" && !LATER.contains(&c.as_str()))
             .map(|c| match db::INTEGER_IDS.iter().find(|(t, column, _)| *t == table && column == c) {
                 Some((_, _, target)) => format!("quote((SELECT rowid FROM {target} WHERE id = t.{c}))"),
                 None => format!("quote(t.{c})"),

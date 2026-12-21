@@ -21,7 +21,7 @@ use futures_util::stream::{self, Stream};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use std::{collections::HashMap, convert::Infallible, time::Duration};
-use temuku_proto::deploy::{Backup, Docker, Dumped, FromDeployer, Restore, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
+use temuku_proto::deploy::{check, Backup, Docker, Dumped, FromDeployer, Restore, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
 use tokio::{
     sync::{
         mpsc::{self, error::TrySendError},
@@ -64,6 +64,7 @@ enum Tell {
     Wake,
     Logs { app: String, to: mpsc::Sender<Lines> },
     Cron { app: String, name: String },
+    Domains { app: String },
     /// A question that gets the number of its answer.
     Ask { ask: Box<dyn FnOnce(u32) -> ToDeployer + Send>, to: oneshot::Sender<FromDeployer> },
 }
@@ -170,13 +171,16 @@ async fn greet(app: &Shared, hash: [u8; 32], server: String, ws: &mut WebSocket,
 
 /// Takes in what happened while there was no connection.
 fn welcome(app: &App, server: &str, text: &str) -> Result<(), ApiError> {
-    let Ok(FromDeployer::Hello { mut images, mut apps, mut results, mut cron, .. }) = serde_json::from_str(text) else {
+    let Ok(FromDeployer::Hello { mut images, mut apps, mut results, mut cron, addresses, .. }) = serde_json::from_str(text) else {
         return Err(ApiError::bad("invalid_hello", "not a hello"));
     };
     images.retain(|i| i.len() <= 210 && !i.contains(char::is_control));
     images.truncate(200);
     let images = serde_json::to_string(&images).map_err(|e| ApiError::internal("images", e))?;
-    app.conn().execute("UPDATE deployers SET images = ? WHERE server_id = ?", params![images, server])?;
+    // Only public addresses, as the deployer should have sent: they are shown as the value of DNS records.
+    let addresses: Vec<String> = addresses.iter().filter_map(|a| a.parse::<std::net::IpAddr>().ok()).filter(check::public).take(4).map(|ip| ip.to_string()).collect();
+    let addresses = serde_json::to_string(&addresses).map_err(|e| ApiError::internal("addresses", e))?;
+    app.conn().execute("UPDATE deployers SET images = ?, addresses = ? WHERE server_id = ?", params![images, addresses, server])?;
     results.truncate(2 * deploy::MAX_APPS);
     apps.truncate(2 * deploy::MAX_APPS);
     for result in results {
@@ -281,6 +285,11 @@ async fn follow(app: &Shared, server: &str, ws: &mut WebSocket, ended: &mut ones
                     }
                     Some(Tell::Cron { app, name }) => {
                         if !say(ws, &ToDeployer::RunCron { app, name }).await {
+                            return;
+                        }
+                    }
+                    Some(Tell::Domains { app }) => {
+                        if !say(ws, &ToDeployer::CheckDomains { app }).await {
                             return;
                         }
                     }
@@ -427,6 +436,12 @@ impl Drop for Window {
 pub fn run_cron(app: &App, server: &str, slug: String, name: String) -> Result<(), ApiError> {
     let tell = lock(&app.deployers).get(server).map(|link| link.tell.clone()).ok_or_else(offline)?;
     tell.try_send(Tell::Cron { app: slug, name }).map_err(|_| offline())
+}
+
+/// Has the deployer look at the domains of one app now. It reports them with the app states.
+pub fn check_domains(app: &App, server: &str, slug: String) -> Result<(), ApiError> {
+    let tell = lock(&app.deployers).get(server).map(|link| link.tell.clone()).ok_or_else(offline)?;
+    tell.try_send(Tell::Domains { app: slug }).map_err(|_| offline())
 }
 
 /// Asks the deployer what it keeps, its logins and settings, after a cleanup when `clean`, and waits for the answer.

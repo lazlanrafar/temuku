@@ -34,11 +34,23 @@ pub struct Server {
     pub disk_mount: Option<String>,
     pub disk_since: i64,
     pub disk_full_days: Option<f64>,
+    /// Set by the owner; '' when not.
+    pub public_address: String,
+    /// What the deployer found.
+    found_addresses: Vec<String>,
+}
+
+impl Server {
+    /// Where its DNS records point: the address the owner set, else those the deployer found.
+    pub fn addresses(&self) -> Vec<String> {
+        if self.public_address.is_empty() { self.found_addresses.clone() } else { vec![self.public_address.clone()] }
+    }
 }
 
 const SERVER_COLUMNS: &str =
     "SELECT id, name, created_at, last_seen, groups_at, cpu_limit, mem_limit, disk_limit, offline_secs,
-       max(muted_until, (SELECT muted_until FROM settings)), disk_mount, disk_since, disk_full_days FROM servers";
+       max(muted_until, (SELECT muted_until FROM settings)), disk_mount, disk_since, disk_full_days, public_address,
+       coalesce((SELECT addresses FROM deployers d WHERE d.server_id = servers.id), '[]') FROM servers";
 
 fn server_row(r: &Row) -> rusqlite::Result<Server> {
     Ok(Server {
@@ -52,6 +64,8 @@ fn server_row(r: &Row) -> rusqlite::Result<Server> {
         disk_mount: r.get(10)?,
         disk_since: r.get(11)?,
         disk_full_days: r.get(12)?,
+        public_address: r.get(13)?,
+        found_addresses: serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or_default(),
     })
 }
 
@@ -130,6 +144,10 @@ pub struct Summary {
     disk_full_days: Option<f64>,
     muted_until: Option<i64>,
     pub thresholds: Thresholds,
+    /// Where DNS records of its domains point.
+    addresses: Vec<String>,
+    /// The address the owner set, '' when the found ones count.
+    public_address: String,
 }
 
 pub fn summary(conn: &Connection, server: Server, report: Option<&Report>, now: i64) -> Result<Summary, ApiError> {
@@ -148,6 +166,7 @@ pub fn summary(conn: &Connection, server: Server, report: Option<&Report>, now: 
         Some(_) => "online",
     };
     let disk = report.and_then(fullest_disk);
+    let addresses = server.addresses();
     Ok(Summary {
         id: server.id.to_string(),
         name: server.name,
@@ -166,7 +185,9 @@ pub fn summary(conn: &Connection, server: Server, report: Option<&Report>, now: 
         apps_down,
         disk_full_days: server.disk_full_days,
         muted_until: Some(server.muted_until).filter(|t| *t > now),
+        addresses,
         thresholds: server.thresholds,
+        public_address: server.public_address,
     })
 }
 

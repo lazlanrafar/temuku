@@ -71,16 +71,27 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
 impl Folder {
     /// Waits while another job of the app runs. The kernel frees the lock when a process dies.
     pub fn lock(root: &Path, app: &str) -> io::Result<Self> {
+        Self::open(root, app, libc::LOCK_EX).map(|f| f.expect("a waiting lock always comes"))
+    }
+
+    /// None while another job of the app runs.
+    pub fn try_lock(root: &Path, app: &str) -> io::Result<Option<Self>> {
+        Self::open(root, app, libc::LOCK_EX | libc::LOCK_NB)
+    }
+
+    fn open(root: &Path, app: &str, how: libc::c_int) -> io::Result<Option<Self>> {
         let path = root.join("apps").join(app);
         private_dir(&path)?;
         let lock = OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(path.join("lock"))?;
         loop {
-            if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Ok(Self { path, _lock: lock });
+            if unsafe { libc::flock(lock.as_raw_fd(), how) } == 0 {
+                return Ok(Some(Self { path, _lock: lock }));
             }
             let e = io::Error::last_os_error();
-            if e.kind() != io::ErrorKind::Interrupted {
-                return Err(e);
+            match e.kind() {
+                io::ErrorKind::Interrupted => {}
+                io::ErrorKind::WouldBlock => return Ok(None),
+                _ => return Err(e),
             }
         }
     }

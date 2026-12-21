@@ -18,7 +18,8 @@ export async function api<T = void>(method: string, path: string, body?: unknown
   }).catch(() => {
     throw new ApiFailure('network', 'The hub does not answer. Check that it runs, then try again.')
   })
-  if (res.ok) return res.status === 204 ? (undefined as T) : res.json()
+  // 202 and 204 come without a body.
+  if (res.ok) return res.text().then((text) => (text ? JSON.parse(text) : undefined) as T)
   if (res.status === 401 && path !== '/login' && path !== '/setup') onUnauthorized()
   const failure: ApiError | null = await res.json().catch(() => null)
   throw new ApiFailure(failure?.error?.code ?? 'http', failure?.error?.message ?? `The hub answered with status ${res.status}.`)

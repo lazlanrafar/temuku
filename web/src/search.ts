@@ -21,6 +21,7 @@ export function places({ servers, projects, agents, admin }: Known): Place[] {
           page('/groups', 'Groups', 'project'),
           page('/settings', 'Hub settings', 'settings', 'telegram webhook discord slack ping alerts test messages'),
           { ...page('/settings?section=mute', 'Mute every server', 'mute', 'quiet maintenance'), note: 'Hub settings', deep: true },
+          { ...page('/settings?section=domains', 'Domains', 'network', 'dns records certificate ssl'), note: 'Hub settings', deep: true },
         ]
       : []),
     page('/account', 'Your account', 'user', 'password two-step login'),
@@ -37,6 +38,7 @@ export function places({ servers, projects, agents, admin }: Known): Place[] {
       PROJECT_PAGES.filter((page) => page === 'metrics' || (page !== 'canvas' && admin)).map((page) => ({ href: projectHref(p.id, page), title: PROJECT_TITLES[page], note: p.name, icon: PROJECT_ICONS[page], deep: true })),
     ),
     ...(admin ? (projects ?? []).map((p) => ({ href: `${projectHref(p.id, 'settings')}?section=shared`, title: 'Shared variables', note: p.name, icon: 'braces' as const, deep: true })) : []),
+    ...(admin ? (projects ?? []).map((p) => ({ href: `${projectHref(p.id, 'settings')}?section=domains`, title: 'Domains', note: p.name, icon: 'network' as const, deep: true })) : []),
   ]
 }
 

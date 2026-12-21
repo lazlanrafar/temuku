@@ -48,7 +48,7 @@ The response carries no instructions.
 | `GET /api/servers` | | `ServerSummary[]` |
 | `POST /api/servers` (admin) | `{name}` | `Enrolled` (the token is shown once, inside the command) |
 | `GET /api/servers/{id}` | | `ServerDetail` |
-| `PATCH /api/servers/{id}` (admin) | `{name?, thresholds?}` | `ServerSummary` |
+| `PATCH /api/servers/{id}` (admin) | `{name?, thresholds?, public_address?}`; `public_address` is a public IPv4 or IPv6 that wins over the found ones (behind NAT), '' clears it; 400 `invalid_address` | `ServerSummary`, with `addresses` (where DNS records point) and `public_address` |
 | `DELETE /api/servers/{id}` (admin) | | 204 |
 | `POST /api/servers/{id}/rotate` (admin) | | `Enrolled`; the old token stops working |
 | `GET /api/servers/{id}/history?range=24h` | | `Point[]` |

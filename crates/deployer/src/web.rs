@@ -73,6 +73,20 @@ pub fn get(address: &str, tls: bool, host: &str, path: &str, timeout: Duration) 
     }
 }
 
+/// The certificate that `domain` shows on port 443, as DER, from outside like a visitor (also through a proxy such as
+/// Cloudflare). Not verified: the caller only reads when it ends and who signed it.
+pub fn certificate(domain: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    let end = Instant::now() + timeout;
+    let to = format!("{domain}:443").to_socket_addrs().map_err(|e| e.to_string())?.next().ok_or("no address")?;
+    let tcp = TcpStream::connect_timeout(&to, timeout).map_err(|e| e.to_string())?;
+    let name = ServerName::try_from(domain.to_string()).map_err(|e| e.to_string())?;
+    let mut s = StreamOwned::new(ClientConnection::new(unverified(), name).map_err(|e| e.to_string())?, Timed { tcp, end });
+    while s.conn.is_handshaking() {
+        s.conn.complete_io(&mut s.sock).map_err(|e| e.to_string())?;
+    }
+    s.conn.peer_certificates().and_then(|c| c.first()).map(|c| c.to_vec()).ok_or_else(|| "no certificate".into())
+}
+
 fn ask(mut s: impl Read + Write, host: &str, path: &str) -> std::io::Result<u16> {
     s.write_all(format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: temuku-deployer\r\nAccept: */*\r\nConnection: close\r\n\r\n").as_bytes())?;
     s.flush()?;

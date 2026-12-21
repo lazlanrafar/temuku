@@ -16,7 +16,7 @@ How the components are layered and which tokens they use. Change this file in th
 
 Files are in kebab-case, components in PascalCase: `import ServerCard from '../server/server-card.svelte'`.
 
-Modules: agent, alert, auth, hub, project, server, service, storage, user.
+Modules: agent, alert, auth, domain, hub, project, server, service, storage, user.
 
 ## Rules
 
@@ -28,6 +28,7 @@ Modules: agent, alert, auth, hub, project, server, service, storage, user.
 - The search in the top bar (Cmd+K or Ctrl+K) leads to every place. A new page joins the list in `src/search.ts`.
 - Settings with a few short sections scroll as one page (`settings-sections`). The settings of a project, a server, the hub and the own account show one section at a time (`settings-tabs`), with the section in the address. On wide screens a second side bar beside the first, below the top bar, picks it (`settings-nav`, passed to the shell as `second`); on small screens it is a line that scrolls above the section.
 - A setting shows its value, a switch or a button, not an empty field: `setting-block` gives title and note, `reveal-field` opens a field only when asked for or filled, `list-field` shows one row per item and opens a field to add one. Forms that make something new keep their fields.
+- A domain shows what the deployer last saw with `domain-status` (waiting, issuing, ready, not checked yet) and, until it works, a button to its DNS records (`domain/domain-records`). The settings of a service show it under each domain; the Domains sections of the hub and a project list them all (`domain/domain-table`).
 - A service shows the logo of what it runs (`service-logo`): found by words of its image name in `src/logos.ts` (Simple Icons, CC0), Docker for any other image. Logos load with the views that show them, never with the first load.
 - What cannot be undone is said in a `.caution` box before its button.
 - Every chart is the `plot` molecule (through `chart` or directly). It shows one tooltip beside the point under the pointer, a tap or the arrow keys (the chart is a slider: Home, End, Escape), with the time and each line with its swatch, and the limit when there is one. It flips at the edges and never covers the point. Synced charts move their point but show no tooltip.

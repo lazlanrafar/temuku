@@ -143,7 +143,7 @@
 {/snippet}
 {#snippet network()}
   {#snippet fields()}
-    <ServiceAppFields bind:draft part="network" />
+    <ServiceAppFields bind:draft part="network" {app} />
     <SettingBlock title="Private address" note="Other containers on this server reach it here, without leaving the server.">
       <div class="flex min-h-10 items-center gap-2.5 rounded-lg border px-3 py-2">
         <span class="text-ok"><Icon name="check" /></span>

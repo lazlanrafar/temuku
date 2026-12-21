@@ -9,13 +9,22 @@
   import ListField from '../../molecules/list-field.svelte'
   import RevealField from '../../molecules/reveal-field.svelte'
   import SettingBlock from '../../molecules/setting-block.svelte'
+  import DomainStatus from '../../molecules/domain-status.svelte'
+  import DomainRecords from '../domain/domain-records.svelte'
+  import type { DeployApp } from '../../../types'
 
   /** basic: what a new app needs. The rest belongs to one section of the settings each, where a field opens only when asked for. */
-  let { draft = $bindable(), part }: { draft: Draft; part: 'basic' | 'network' | 'paths' | 'deploy' | 'scale' | 'volumes' | 'schedule' } = $props()
+  /** `app`: the saved app, whose domains show what the deployer saw. */
+  let { draft = $bindable(), part, app }: { draft: Draft; part: 'basic' | 'network' | 'paths' | 'deploy' | 'scale' | 'volumes' | 'schedule'; app?: DeployApp } = $props()
+  let records = $state('')
   let timing = $state(false)
   const RESTART = { always: 'Always', on_failure: 'On failure', never: 'Never' }
 </script>
 
+{#snippet domain(name: string)}
+  <!-- Only a saved domain has been looked at. -->
+  {#if app?.domains.includes(name)}<DomainStatus state={app.domain_states?.find((d) => d.domain === name)} records={() => (records = name)} />{/if}
+{/snippet}
 {#snippet note(text: string)}<span class="text-muted-ink text-xs">{text}</span>{/snippet}
 
 {#if part === 'basic'}
@@ -34,8 +43,9 @@
   </SettingBlock>
 {:else if part === 'network'}
   <SettingBlock title="Public domains" note="Point each one at this server first, then the certificate comes by itself.">
-    <ListField bind:value={draft.domains} icon="network" add="Custom domain" label="New domain" placeholder="shop.example.com" />
+    <ListField bind:value={draft.domains} icon="network" add="Custom domain" label="New domain" placeholder="shop.example.com" detail={app && domain} />
   </SettingBlock>
+  {#if app && records}<DomainRecords domain={records} server_id={app.server_id} onclose={() => (records = '')} />{/if}
   <SettingBlock title="Port" note="The port the app listens on inside the container. None for a worker that serves nothing.">
     <RevealField add="Port" filled={!!draft.port}>
       <Input type="number" class="w-32" min="1" max="65535" step="1" placeholder="3000" aria-label="Port inside the container" bind:value={draft.port} />

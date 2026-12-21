@@ -39,7 +39,9 @@ export function ago(t: number, now: number): string {
 const full = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 const day = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' })
 const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' })
+const dated = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
 export const dateTime = (t: number) => full.format(t * 1000)
+export const date = (t: number) => dated.format(t * 1000)
 export const axisTime = (t: number, span: number) => (span > 86400 ? day : clock).format(t * 1000)
 
 const sameDay = (a: number, b: number) => new Date(a * 1000).toDateString() === new Date(b * 1000).toDateString()

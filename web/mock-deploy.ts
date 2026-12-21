@@ -5,7 +5,7 @@
 // GitHub Actions: POST /api/ci/deploy with "Authorization: Bearer tmd_mock" deploys api.
 import { DEFAULTS } from './src/deploy'
 import { refsIn } from './src/projects'
-import type { AppConfig, AppSettings, Change, Deploy, DeployApp, DeployOverview, External, ExternalIcon, Managed, Project, ProjectSummary, Proposal, Ref } from './src/types'
+import type { AppConfig, AppSettings, Change, Deploy, DeployApp, DeployOverview, DomainState, External, ExternalIcon, Managed, Project, ProjectSummary, Proposal, Ref } from './src/types'
 
 const now = () => Math.floor(Date.now() / 1000)
 const wait = (ms: number) => new Promise((done) => setTimeout(done, ms))
@@ -41,7 +41,7 @@ type Ext = Omit<External, 'env_keys' | 'refs' | 'uses' | 'status'> & { env: Env 
 type Proj = { id: string; server_id: string; name: string; shared: Env }
 
 const deployers = new Map<string, NonNullable<DeployOverview['deployer']>>([
-  ['srv_a', { connected: true, version: process.env.DEPLOYER === 'outdated' ? '0.5.0' : '1.2.0', outdated: process.env.DEPLOYER === 'outdated', last_seen: now(), images: process.env.DEPLOYER === 'locked' ? [] : ['ghcr.io/acme/*', 'ghcr.io/example/tools'] }],
+  ['srv_a', { connected: true, version: process.env.DEPLOYER === 'outdated' ? '0.5.0' : '1.3.0', outdated: process.env.DEPLOYER === 'outdated', last_seen: now(), images: process.env.DEPLOYER === 'locked' ? [] : ['ghcr.io/acme/*', 'ghcr.io/example/tools'] }],
   ['srv_c', { connected: false, version: '0.6.0', outdated: false, last_seen: now() - 5400, images: ['ghcr.io/acme/*'] }],
 ])
 let projects: Proj[] = [
@@ -136,6 +136,17 @@ serve(site, { tag: '4c1d22e' })
 serve(api, { tag: 'v1.8.0', env: { ...api.env, REDIS_URL: 'redis://old:6379', OLD_FLAG: '1' } })
 serve(worker, { env: { DATABASE_URL: '${postgres.DATABASE_URL}' } })
 
+// One domain in each state. A domain added in the mock stays not checked yet.
+const DAY = 86400
+const domainStates: Record<string, DomainState> = Object.fromEntries(
+  ([
+    ['api.example.com', 'ready', 64 * DAY],
+    ['shop.example.com', 'ready', 9 * DAY],
+    ['*.shop.example.com', 'issuing'],
+    ['blog.example.com', 'waiting'],
+  ] as const).map(([domain, state, left]) => [domain, { domain, state, ...(left && { expires: now() + left }), checked: now() - 40 }]),
+)
+
 type Hooks = { emit: (server: string, event: string, data: unknown) => void; admin: () => boolean; user: () => string; sees: (server: string) => boolean }
 
 const usesOf = (refs: Ref[]) => [...new Set(refs.flatMap((r) => r.service_id ?? []))]
@@ -144,7 +155,7 @@ function shown(a: App, full: boolean): DeployApp {
   const refs = refsOf(a.project_id, a.env)
   const { id, server_id, project_id, name, slug, image, status, current, latest, x, y } = a
   return {
-    id, server_id, project_id, name, slug, image, status, exit_code: null, current, latest, x, y, domains: a.settings.domains, volumes: a.settings.volumes.map((v) => v.name), uses: usesOf(refs),
+    id, server_id, project_id, name, slug, image, status, exit_code: null, current, latest, x, y, domains: a.settings.domains, domain_states: a.settings.domains.flatMap((d) => domainStates[d] ?? []), volumes: a.settings.volumes.map((v) => v.name), uses: usesOf(refs),
     managed: a.managed ?? null,
     config: full
       ? { ...a.settings, tag: a.tag, env_keys: Object.keys(a.env).sort(), file_paths: Object.keys(a.files).sort(), token: a.token, refs, changes, pending: changes.length > 0, address: status === 'running' ? `172.18.0.${apps.indexOf(a) + 2}` : null }
@@ -389,6 +400,14 @@ export function deployMock(hooks: Hooks) {
     }
     const project = await projectRoute(req, url, body)
     if (project) return project
+    const [, checkOf] = url.pathname.match(/^\/api\/deploy\/apps\/([^/]+)\/domains\/check$/) ?? []
+    if (checkOf && req.method === 'POST') {
+      const a = apps.find((x) => x.id === checkOf && hooks.sees(x.server_id))
+      if (!a) return fail(404, 'not_found', 'This app does not exist. It may have been deleted.')
+      // As a deployer would: a moment later, the domains come back looked at.
+      setTimeout(() => (a.settings.domains.forEach((d) => domainStates[d] && (domainStates[d].checked = now())), changed(a)), 1500)
+      return new Response(null, { status: 202 })
+    }
     const [, cronOf, runNow] = url.pathname.match(/^\/api\/deploy\/apps\/([^/]+)\/cron(?:\/([^/]+)\/run)?$/) ?? []
     if (cronOf) {
       const a = apps.find((x) => x.id === cronOf && hooks.sees(x.server_id))

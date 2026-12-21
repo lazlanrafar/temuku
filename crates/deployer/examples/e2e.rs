@@ -16,7 +16,7 @@ use std::{
     thread::{self, sleep},
     time::{Duration, Instant},
 };
-use temuku_proto::deploy::{CronOutcome, CronRun, Docker, FromDeployer, Job, JobResult, LoginState, Unused};
+use temuku_proto::deploy::{CronOutcome, CronRun, Docker, DomainCheck, FromDeployer, Job, JobResult, LoginState, Unused};
 use tungstenite::{accept, Error, Message};
 
 #[path = "../src/web.rs"]
@@ -458,6 +458,28 @@ fn main() {
     assert!(head.contains("X-Robots-Tag: noindex, nofollow, noarchive"), "hidden from search engines: {head}");
     let r = t.good("shop", first);
     assert!(r.message.contains("already runs"), "{}", r.message);
+
+    if want("domains") {
+        title("a domain that leads here later gets its certificate without a deploy");
+        let state = |what: &str, want: DomainCheck| {
+            let from = t.hub.mark();
+            t.hub.send(json!({ "type": "check_domains", "app": "shop" }));
+            t.hub.wait(what, from, 30, |m| match m {
+                FromDeployer::Apps { apps } => apps.iter().find(|a| a.app == "shop").and_then(|a| a.domains.first()).filter(|d| d.state == want).cloned(),
+                _ => None,
+            })
+        };
+        state("shop.test waiting for its DNS record", DomainCheck::Waiting);
+        assert!(!fs::read_to_string(format!("{ROUTES}/temuku-shop.yml")).unwrap().contains("certResolver"));
+        // As if its record was set: the name leads to this server now.
+        fs::OpenOptions::new().append(true).open("/etc/hosts").unwrap().write_all(b"127.0.0.1 shop.test\n").unwrap();
+        // Traefik shows its own certificate, because the test has no Let's Encrypt.
+        state("shop.test issuing", DomainCheck::Issuing);
+        let route: Value = serde_json::from_str(&fs::read_to_string(format!("{ROUTES}/temuku-shop.yml")).unwrap()).unwrap();
+        assert_eq!(route["http"]["routers"]["temuku-shop-0"]["tls"], json!({ "certResolver": "letsencrypt" }), "asked for without a deploy");
+        assert_eq!(t.one("shop", "shop.test", &[201]), 201, "and it still serves");
+        println!("     waiting, then issuing with the certificate asked for, without a deploy");
+    }
 
     if want("legacy") {
         title("a container and state of a deployer before 1.1.0, with a numeric job");

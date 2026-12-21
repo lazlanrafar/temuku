@@ -1139,6 +1139,7 @@ const EVERYONE: &[(&str, &str)] = &[
     ("GET", "/api/projects/{project}"),
     ("GET", "/api/deploy/apps/{app}"),
     ("GET", "/api/deploy/apps/{app}/deploys"),
+    ("POST", "/api/deploy/apps/{app}/domains/check"),
     ("GET", "/api/alerts"),
     ("GET", "/api/connections"),
     ("POST", "/api/connections"),
