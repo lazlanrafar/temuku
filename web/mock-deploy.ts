@@ -41,7 +41,7 @@ type Ext = Omit<External, 'env_keys' | 'refs' | 'uses' | 'status'> & { env: Env 
 type Proj = { id: string; server_id: string; name: string; shared: Env }
 
 const deployers = new Map<string, NonNullable<DeployOverview['deployer']>>([
-  ['srv_a', { connected: true, version: process.env.DEPLOYER === 'outdated' ? '0.5.0' : '1.3.2', outdated: process.env.DEPLOYER === 'outdated', last_seen: now(), images: process.env.DEPLOYER === 'locked' ? [] : ['ghcr.io/acme/*', 'ghcr.io/example/tools'] }],
+  ['srv_a', { connected: true, version: process.env.DEPLOYER === 'outdated' ? '0.5.0' : '1.3.3', outdated: process.env.DEPLOYER === 'outdated', last_seen: now(), images: process.env.DEPLOYER === 'locked' ? [] : ['ghcr.io/acme/*', 'ghcr.io/example/tools'] }],
   ['srv_c', { connected: false, version: '0.6.0', outdated: false, last_seen: now() - 5400, images: ['ghcr.io/acme/*'] }],
 ])
 let projects: Proj[] = [
@@ -407,6 +407,12 @@ export function deployMock(hooks: Hooks) {
       // As a deployer would: a moment later, the domains come back looked at.
       setTimeout(() => (a.settings.domains.forEach((d) => domainStates[d] && (domainStates[d].checked = now())), changed(a)), 1500)
       return new Response(null, { status: 202 })
+    }
+    const [, cloudflareOf] = url.pathname.match(/^\/api\/deploy\/apps\/([^/]+)\/domains\/cloudflare$/) ?? []
+    if (cloudflareOf && req.method === 'POST') {
+      // The blog stands for a name that already has another record.
+      if (String(body.domain).startsWith('blog.')) return fail(409, 'dns_record_exists', `${body.domain} already has CNAME elsewhere.example.net in Cloudflare. Temuku leaves it as it is: change it there.`)
+      return Response.json({ added: 1 })
     }
     const [, cronOf, runNow] = url.pathname.match(/^\/api\/deploy\/apps\/([^/]+)\/cron(?:\/([^/]+)\/run)?$/) ?? []
     if (cronOf) {

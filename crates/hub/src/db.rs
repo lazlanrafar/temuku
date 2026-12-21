@@ -554,6 +554,9 @@ ALTER TABLE servers ADD COLUMN public_address TEXT NOT NULL DEFAULT '';
 ","
 -- Each domain of an app that worked once, with the time it started to fail or 0, for the alerts of domains.
 ALTER TABLE deploy_apps ADD COLUMN domain_watch TEXT NOT NULL DEFAULT '{}';
+","
+-- The Cloudflare API token that adds DNS records, sealed like the other secrets of the settings; '' is none.
+ALTER TABLE settings ADD COLUMN cloudflare_token TEXT NOT NULL DEFAULT '';
 "];
 
 /// The migration after which `cuid_ids` runs.

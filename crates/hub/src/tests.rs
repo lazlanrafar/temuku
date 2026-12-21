@@ -17,6 +17,7 @@ use std::{
 use tower::ServiceExt;
 
 mod backups;
+mod cloudflare;
 mod cuid;
 mod deploy;
 mod mcp;
@@ -447,7 +448,7 @@ async fn settings_and_telegram() {
     let hub = Hub::ready().await;
     let put = |body: Value| hub.call("PUT", "/api/settings", body);
     let res = put(json!({ "telegram_token": "123:abc", "telegram_chat_id": "5", "ping_url": "" })).await;
-    assert_eq!(read(res).await, json!({ "telegram_token_set": true, "telegram_chat_id": "5", "ping_url": "", "webhook_set": false, "muted_until": null }));
+    assert_eq!(read(res).await, json!({ "telegram_token_set": true, "telegram_chat_id": "5", "ping_url": "", "webhook_set": false, "muted_until": null, "cloudflare_set": false }));
     let kept = read(put(json!({ "telegram_chat_id": "6", "ping_url": "https://hc.test/x" })).await).await;
     assert_eq!(kept["telegram_token_set"], true);
     for url in ["file:///etc/passwd", "javascript:alert(1)", "hc.test/x"] {
@@ -1204,6 +1205,8 @@ const ADMINS: &[(&str, &str)] = &[
     ("GET", "/api/settings"),
     ("PUT", "/api/settings"),
     ("POST", "/api/settings/test-telegram"),
+    ("PUT", "/api/settings/cloudflare"),
+    ("POST", "/api/deploy/apps/{app}/domains/cloudflare"),
     ("POST", "/api/settings/test-webhook"),
     ("GET", "/api/settings/backups"),
     ("PUT", "/api/settings/backups"),

@@ -34,7 +34,7 @@ const me = () => users.find((u) => u.id === meId)
 const groupList = (): ServerGroup[] => serverGroups.map((x) => ({ ...x, user_ids: users.filter((u) => u.group_ids.includes(x.id)).map((u) => u.id) })).sort((a, b) => a.name.localeCompare(b.name))
 const sees = (id: string) => me()?.role === 'admin' || (!!me() && visible(me()!, groupList()).has(id))
 const randomId = (prefix: string) => `${prefix}_${Math.random().toString(36).slice(2, 8)}`
-let settings: Settings = { telegram_token_set: false, telegram_chat_id: '', ping_url: '', webhook_set: false, muted_until: null }
+let settings: Settings = { telegram_token_set: false, telegram_chat_id: '', ping_url: '', webhook_set: false, muted_until: null, cloudflare_set: false }
 let backups: BackupSettings = { set: false, repository: null, public_key: null, key_downloaded_at: null, key_downloaded_by: null, app: null, via_app: false }
 
 const g = (kind: Group['kind'], name: string, cpu_pct: number, mb: number, project?: string, app?: string): Group =>
@@ -54,7 +54,7 @@ const items = [
   d('build_cache', 'build cache', 24.8, true), d('log', '/var/log/journal', 3.9), d('container', 'api-k8s0c4w', 0.3), d('folder', '/data/coolify/backups', 18.4), d('folder', '/home', 2.2),
 ]
 const summary = (id: string, name: string, over: Partial<ServerSummary>): ServerSummary => ({
-  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '1.3.2', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
+  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '1.3.3', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
   disk_used: 74 * GB, disk_total: 193 * GB, top: { name: 'Shop / api', cpu_pct: 12.4, mem_bytes: 1420 * MB }, alerts: [], apps_down: [], disk_full_days: null, muted_until: null, thresholds: { ...thresholds }, ...over,
 })
 const empty = { cpu_pct: null, mem_used: null, mem_total: null, disk_used: null, disk_total: null, top: null, agent_version: null, last_seen: null }
@@ -283,6 +283,11 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
   if (key === 'PUT /settings') {
     settings = { ...settings, webhook_set: body.webhook_url === undefined ? settings.webhook_set : !!body.webhook_url, telegram_token_set: body.telegram_token === undefined ? settings.telegram_token_set : !!body.telegram_token, telegram_chat_id: body.telegram_chat_id, ping_url: body.ping_url }
     return Response.json(settings)
+  }
+  if (key === 'PUT /settings/cloudflare') {
+    if (body.token === 'bad') return fail(400, 'cloudflare_token_refused', 'Cloudflare refused this token. It needs Zone Read and DNS Edit on the zones of your domains.')
+    settings = { ...settings, cloudflare_set: !!body.token }
+    return none()
   }
   if (key === 'POST /settings/test-telegram') return fail(502, 'telegram', 'Telegram refused the message: chat not found. Check the chat id.')
   if (key === 'POST /settings/test-webhook') return none()

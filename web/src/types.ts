@@ -64,6 +64,7 @@ export type Invited = { user: User; link: string } // the link is shown once
 export type ServerGroup = { id: string; name: string; server_ids: string[]; user_ids: string[] }
 export type Settings = {
   telegram_token_set: boolean; telegram_chat_id: string; ping_url: string
+  cloudflare_set?: boolean
   webhook_set: boolean // the address holds a secret, so it is never sent back
   muted_until: number | null // every server
 }
