@@ -10,6 +10,7 @@
   import SettingsTabs from '../../components/molecules/settings-tabs.svelte'
   import Icon from '../../components/atoms/icon.svelte'
   import ServiceVariables from '../../components/organisms/service/service-variables.svelte'
+  import DomainTable from '../../components/organisms/domain/domain-table.svelte'
   import { PROJECT_SETTINGS, serverHref, serviceHref } from '../../nav'
   import { appIcon, EXTERNALS, offers } from '../../projects'
   import { go } from '../../router.svelte'
@@ -53,10 +54,11 @@
     go('/projects')
   }
   const NOTES: Record<string, string> = {
+    domains: 'Each domain of its services, whether it leads here and has its certificate.',
     shared: 'Every service of this project can use them, as ${shared.KEY}.',
     server: 'A project stays on its server. Other containers there can reach its services. A shared project lends them to the other projects there.',
   }
-  const BODIES: Record<string, Snippet> = { general, shared, server: place, danger }
+  const BODIES: Record<string, Snippet> = { general, domains, shared, server: place, danger }
 </script>
 
 {#snippet general()}
@@ -77,6 +79,7 @@
     <CopyLine text={project.id} label="Project ID" />
   </SettingBlock>
 {/snippet}
+{#snippet domains()}<DomainTable apps={project.apps} />{/snippet}
 {#snippet shared()}
   <ServiceVariables of="shared" name="shared" keys={project.shared?.keys ?? []} refs={project.shared?.refs ?? []} offers={offers(project, 'shared')} save={async (set, remove) => replace(await api<Project>('PUT', `${path}/shared`, { set, remove }))} load={() => api<{ env: Record<string, string> }>('GET', `${path}/shared/env`).then((r) => r.env)} />
 {/snippet}

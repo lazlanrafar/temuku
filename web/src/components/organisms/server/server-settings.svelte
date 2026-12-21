@@ -18,6 +18,9 @@
   const path = $derived(`/servers/${encodeURIComponent(server.id)}`)
   // Copies, so a live update does not overwrite what is being typed.
   let name = $state(untrack(() => server.name))
+  let address = $state(untrack(() => server.public_address ?? ''))
+  // What the deployer found, shown while nothing is set.
+  const found = $derived(server.public_address ? [] : (server.addresses ?? []))
   let limits = $state(untrack(() => ({ ...server.thresholds })))
   let dialog = $state<'rotate' | 'delete' | null>(null)
   let command = $state('')
@@ -64,6 +67,17 @@
       <Input bind:value={name} required maxlength={64} autocomplete="off" />
     </label>
   </Form>
+  {#if server.addresses}
+    <Form run={() => save({ public_address: address.trim() })} action="Save address" done="Saved." disabled={address.trim() === (server.public_address ?? '')}>
+      <label class="grid gap-1">
+        <span>Public address</span>
+        <Input bind:value={address} maxlength={45} placeholder={found[0] ?? '203.0.113.7'} autocomplete="off" autocapitalize="off" spellcheck="false" />
+        <span class="text-muted-ink text-xs">
+          {found.length ? `Found by the deployer: ${found.join(', ')}. ` : ''}DNS records of domains point here. Set it only when the server is behind NAT; leave it empty to use what the deployer finds.
+        </span>
+      </label>
+    </Form>
+  {/if}
 {/snippet}
 {#snippet alerts()}
   <Form run={() => save({ thresholds: limits })} action="Save limits" done="Saved.">

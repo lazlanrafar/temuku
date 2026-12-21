@@ -58,9 +58,10 @@ const summary = (id: string, name: string, over: Partial<ServerSummary>): Server
   disk_used: 74 * GB, disk_total: 193 * GB, top: { name: 'Shop / api', cpu_pct: 12.4, mem_bytes: 1420 * MB }, alerts: [], apps_down: [], disk_full_days: null, muted_until: null, thresholds: { ...thresholds }, ...over,
 })
 const empty = { cpu_pct: null, mem_used: null, mem_total: null, disk_used: null, disk_total: null, top: null, agent_version: null, last_seen: null }
+const found: Record<string, string[]> = {}
 let servers = [
-  summary('srv_a', 'coolify-main', { disk_used: 171 * GB, alerts: ['disk', 'app'], apps_down: ['Shop / worker', 'nightly-report'], disk_full_days: 5.2 }),
-  summary('srv_b', 'web-1', { outdated: true, agent_version: '0.0.9', cpu_pct: 92, disk_full_days: 18.4, created_at: now() - 86400, muted_until: now() + 5400 }),
+  summary('srv_a', 'coolify-main', { addresses: ['203.0.113.7', '2001:db8::7'], public_address: '', disk_used: 171 * GB, alerts: ['disk', 'app'], apps_down: ['Shop / worker', 'nightly-report'], disk_full_days: 5.2 }),
+  summary('srv_b', 'web-1', { addresses: [], public_address: '', outdated: true, agent_version: '0.0.9', cpu_pct: 92, disk_full_days: 18.4, created_at: now() - 86400, muted_until: now() + 5400 }),
   summary('srv_c', 'backup-sg', { status: 'offline', last_seen: now() - 5400, alerts: ['offline'], cpu_pct: 3 }),
 ]
 if (process.env.EMPTY) servers = []
@@ -345,7 +346,12 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
   if (sub === 'growth') return Response.json(s.id === 'srv_b' ? { since: null, items: [] } : growth(Number(url.searchParams.get('days'))))
   if (sub === 'mute') return Response.json(Object.assign(s, { muted_until: body.minutes ? now() + body.minutes * 60 : null }))
   if (sub === 'rotate') return Response.json(enrolled(s))
-  if (req.method === 'PATCH') return Response.json(Object.assign(s, body))
+  if (req.method === 'PATCH') {
+    // The hub shows the address set, or again what the deployer found once it is cleared.
+    if (body.public_address !== undefined) found[s.id] ??= s.addresses ?? []
+    const addresses = body.public_address === undefined ? s.addresses : body.public_address ? [body.public_address] : found[s.id]
+    return Response.json(Object.assign(s, body, { addresses }))
+  }
   if (req.method === 'DELETE') {
     servers = servers.filter((x) => x !== s)
     for (const x of [...users, ...serverGroups]) x.server_ids = x.server_ids.filter((i) => i !== id)

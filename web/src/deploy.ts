@@ -1,4 +1,4 @@
-import type { AppConfig, AppSettings, BackupRun, CronRun, Deploy, DeployApp, DeployerDocker, Restart } from './types'
+import type { AppConfig, AppSettings, BackupRun, CronRun, Deploy, DeployApp, DeployerDocker, DomainState, Restart } from './types'
 
 type Look = [text: string, tone: '' | 'ok' | 'warn' | 'bad']
 
@@ -9,6 +9,27 @@ export const APP_STATUS: Record<DeployApp['status'], Look> = {
   stopped: ['Stopped', 'warn'],
   unknown: ['Unknown', 'warn'],
 }
+/** `unchecked`: the deployer has not looked yet, or is older than 1.3.0. */
+export const DOMAIN_STATE: Record<DomainState['state'] | 'unchecked', Look> = {
+  waiting: ['Waiting for DNS update', 'warn'],
+  issuing: ['Issuing certificate', 'warn'],
+  ready: ['Ready', 'ok'],
+  unchecked: ['Not checked yet', ''],
+}
+/** A certificate that ends within this many days is shown as a warning: renewal starts 30 days before the end. */
+export const EXPIRES_SOON_DAYS = 14
+
+export type DnsRecord = { type: 'A' | 'AAAA'; name: string; value: string }
+/**
+ * The records that point `domain` at the server. The name is relative to the zone, as most DNS providers ask for it.
+ * shortcut: the zone is taken as the last two labels, wrong for zones like example.co.uk; the dialog shows the full name too.
+ */
+export function dnsRecords(domain: string, addresses: string[]): DnsRecord[] {
+  const labels = domain.split('.')
+  const name = labels.length > 2 ? labels.slice(0, -2).join('.') : '@'
+  return addresses.map((value) => ({ type: value.includes(':') ? 'AAAA' : 'A', name, value }))
+}
+
 export const DEPLOY_STATUS: Record<Deploy['status'], Look> = {
   queued: ['Waiting', ''],
   running: ['Running', ''],

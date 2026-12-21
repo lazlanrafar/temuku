@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { allowed, changes, DEFAULTS, fromDraft, loginCommand, merge, setting, steps, toDraft, tooBig, widened, withEvent, workflow, rebase } from './deploy'
+import { allowed, changes, DEFAULTS, dnsRecords, fromDraft, loginCommand, merge, setting, steps, toDraft, tooBig, widened, withEvent, workflow, rebase } from './deploy'
 import { formatEnv, parseEnv, parseJson } from './dotenv'
 import type { Deploy, DeployApp } from './types'
 
@@ -127,4 +127,12 @@ test('server commands: only plain values end up in a shell', () => {
   const apps = [{ image: 'ghcr.io/acme/shop' }, { image: 'ghcr.io/other/blog' }, { image: 'ghcr.io/other/blog' }]
   expect(widened(['ghcr.io/acme/*', "x'; id"], apps)).toBe('ghcr.io/acme/*,ghcr.io/other/blog')
   expect(widened(['ghcr.io/acme/*'], apps.slice(0, 1))).toBe('ghcr.io/acme/*')
+})
+
+test('DNS records: the name is relative to the zone, an IPv6 address gets AAAA', () => {
+  const both = ['203.0.113.7', '2001:db8::1']
+  expect(dnsRecords('shop.example.com', both)).toEqual([{ type: 'A', name: 'shop', value: '203.0.113.7' }, { type: 'AAAA', name: 'shop', value: '2001:db8::1' }])
+  expect(dnsRecords('example.com', both.slice(0, 1))).toEqual([{ type: 'A', name: '@', value: '203.0.113.7' }])
+  expect(dnsRecords('*.kado.example.com', both.slice(0, 1))[0]?.name).toBe('*.kado')
+  expect(dnsRecords('shop.example.com', [])).toEqual([])
 })

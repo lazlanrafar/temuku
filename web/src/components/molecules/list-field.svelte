@@ -2,10 +2,11 @@
   import Button from '../atoms/button.svelte'
   import Icon, { type IconName } from '../atoms/icon.svelte'
   import Input from '../atoms/input.svelte'
+  import type { Snippet } from 'svelte'
 
-  /** Items kept one per line in `value`, shown as rows; a field opens only to add one. */
-  type Props = { value: string; icon: IconName; add: string; label: string; placeholder: string; pattern?: string; title?: string }
-  let { value = $bindable(), icon, add, label, placeholder, pattern, title }: Props = $props()
+  /** Items kept one per line in `value`, shown as rows; a field opens only to add one. `detail` shows more of an item under it. */
+  type Props = { value: string; icon: IconName; add: string; label: string; placeholder: string; pattern?: string; title?: string; detail?: Snippet<[string]> }
+  let { value = $bindable(), icon, add, label, placeholder, pattern, title, detail }: Props = $props()
   const items = $derived(value.split('\n').map((s) => s.trim()).filter(Boolean))
   let adding = $state(false)
   let text = $state('')
@@ -28,7 +29,11 @@
       {#each items as item (item)}
         <li class="flex min-h-10 items-center gap-2.5 py-1 pr-1 pl-3">
           <span class="text-muted-ink"><Icon name={icon} /></span>
-          <span class="min-w-0 flex-1 truncate" title={item}>{item}</span>
+          {#if detail}
+            <div class="grid min-w-0 flex-1 gap-1"><span class="truncate" title={item}>{item}</span>{@render detail(item)}</div>
+          {:else}
+            <span class="min-w-0 flex-1 truncate" title={item}>{item}</span>
+          {/if}
           <Button size="sm" variant="ghost" type="button" aria-label="Remove {item}" onclick={() => remove(item)}>Remove</Button>
         </li>
       {/each}
