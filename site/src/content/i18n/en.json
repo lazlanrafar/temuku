@@ -1,12 +1,4 @@
 {
-  "site.language": "English",
-  "sidebar.guide": "Guide",
-  "sidebar.reference": "Reference",
-  "nav.features": "Features",
-  "nav.guide": "Guide",
-  "nav.reference": "Reference",
-  "nav.github": "GitHub",
-  "nav.start": "Get started",
   "landing.title": "Watch and deploy your servers with one light app",
   "landing.description": "Temuku is a light monitor and deployer for your Linux servers: what CPU, RAM and SSD is left on each VPS, what uses the rest, and your container apps with domains, databases and backups.",
   "landing.tagline": "See what is left on each VPS and what uses the rest, then run your container apps there with domains, databases and backups.",
@@ -54,5 +46,14 @@
   "landing.install.copied": "Copied",
   "landing.install.more": "Other ways to install",
   "landing.name": "The name comes from Bali: a temuku divides the water of an irrigation channel over the rice fields.",
-  "landing.license": "MIT licensed."
+  "landing.license": "MIT licensed.",
+  "nav.docs": "Docs",
+  "site.language": "English",
+  "sidebar.guide": "Guide",
+  "sidebar.reference": "Reference",
+  "nav.features": "Features",
+  "nav.guide": "Guide",
+  "nav.reference": "Reference",
+  "nav.github": "GitHub",
+  "nav.start": "Get started"
 }

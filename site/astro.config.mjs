@@ -24,6 +24,21 @@ export default defineConfig({
       locales,
       social: [{ icon: 'github', label: 'GitHub', href: 'https://github.com/lazlanrafar/temuku' }],
       customCss: ['./src/styles/theme.css'],
+      components: { Header: './src/components/Header.astro', Sidebar: './src/components/Sidebar.astro' },
+      expressiveCode: {
+        themes: ['github-dark', 'github-light'],
+        // The look of a framed box in the hub: 8 px, line border, card fill, Geist Mono at 13 px.
+        styleOverrides: {
+          borderRadius: '8px',
+          borderColor: 'var(--c-line)',
+          codeBackground: 'var(--c-card)',
+          codeFontFamily: "'Geist Mono', ui-monospace, monospace",
+          codeFontSize: '0.8125rem',
+          uiFontFamily: "'Geist', system-ui, sans-serif",
+          uiFontSize: '0.8125rem',
+          frames: { frameBoxShadowCssValue: 'none', editorTabBarBackground: 'var(--c-card)', terminalTitlebarBackground: 'var(--c-card)', terminalBackground: 'var(--c-card)' },
+        },
+      },
       sidebar: [
         { ...label('sidebar.guide'), items: [{ autogenerate: { directory: 'guide' } }] },
         { ...label('sidebar.reference'), items: [{ autogenerate: { directory: 'reference' } }] },

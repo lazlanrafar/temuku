@@ -4,14 +4,9 @@
 import { Icon } from '@astrojs/starlight/components'
 import '../styles/landing.css'
 
-export function getStaticPaths() {
-  const langs = Object.keys(import.meta.glob('../content/i18n/*.json')).map((path) => path.split('/').pop()!.slice(0, -5))
-  return langs.map((lang) => ({ params: { lang: lang === 'en' ? undefined : lang } }))
-}
-
 const files = import.meta.glob<Record<string, string>>('../content/i18n/*.json', { eager: true, import: 'default' })
 const all = Object.fromEntries(Object.entries(files).map(([path, t]) => [path.split('/').pop()!.slice(0, -5), t]))
-const lang = Astro.params.lang ?? 'en'
+const { lang } = Astro.props as { lang: string }
 const t = (key: string) => all[lang]?.[key] ?? all.en![key]!
 const base = lang === 'en' ? '' : `/${lang}`
 const github = 'https://github.com/lazlanrafar/temuku'
@@ -53,7 +48,7 @@ const sections = [
       </nav>
       <div class="actions">
         <a class="btn ghost" href={github}><Icon name="github" size="1rem" />{t('nav.github')}</a>
-        <a class="btn" href={`${base}/guide/install-the-hub/`}>{t('nav.start')}</a>
+        <a class="btn primary" href={`${base}/guide/install-the-hub/`}>{t('nav.start')}</a>
       </div>
     </header>
 
@@ -62,8 +57,8 @@ const sections = [
         <h1>{t('landing.title')}</h1>
         <p class="lead">{t('landing.tagline')}</p>
         <div class="row">
-          <a class="btn lg" href={`${base}/guide/install-the-hub/`}>{t('landing.start')}<Icon name="right-arrow" size="1rem" /></a>
-          <a class="btn lg outline" href={github}><Icon name="github" size="1rem" />{t('landing.github')}</a>
+          <a class="btn primary" href={`${base}/guide/install-the-hub/`}>{t('landing.start')}<Icon name="right-arrow" size="1rem" /></a>
+          <a class="btn" href={github}><Icon name="github" size="1rem" />{t('landing.github')}</a>
         </div>
         <div class="frame">
           {tabs.map((tab, i) => <img class="shot" data-tab={tab.id} src={tab.image} alt={t(`landing.shot.${tab.id}`)} hidden={i > 0} />)}
