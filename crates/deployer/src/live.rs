@@ -140,6 +140,7 @@ fn take(d: &Arc<Deployer>, streams: &mut Streams, text: &str) {
         Ok(ToDeployer::Tenant { ask, app, tenant }) => d.tenant(ask, app, tenant),
         Ok(ToDeployer::Backup { ask, app, backup }) => d.backup(ask, app, backup),
         Ok(ToDeployer::Restore { ask, app, restore }) => d.restore(ask, app, restore),
+        Ok(ToDeployer::CheckDomains { app }) => d.check_domains(&app),
         // Without the reason of the parser, which can hold a value.
         Err(_) => {
             eprintln!("the hub sent a message that this version does not know");

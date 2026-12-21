@@ -14,7 +14,7 @@ use rusqlite::{params, types::Type, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
-use temuku_proto::deploy::{check, Action, AppState, AppStatus, CronJob, Job, JobResult, MountedFile, Restart, Spec, Step, ToDeployer, Volume};
+use temuku_proto::deploy::{check, Action, AppState, AppStatus, CronJob, DomainState, Job, JobResult, MountedFile, Restart, Spec, Step, ToDeployer, Volume};
 
 /// Waiting this long without a deployer, or running this long, ends in `failed`.
 const MAX_WAIT: i64 = 15 * 60;
@@ -187,6 +187,7 @@ pub struct Row {
     /// The old number of an app from before the ids were CUID2s, or its id: names made outside the hub, such as backup
     /// tags, keep it.
     pub named_as: String,
+    pub domain_states: Vec<DomainState>,
 }
 
 impl Row {
@@ -202,7 +203,7 @@ impl Row {
 
 const APPS: &str = "SELECT a.id, s.project_id, a.server_id, p.name, s.name, a.slug, a.image, a.tag, a.config, s.env_keys, s.refs, a.file_paths, a.changes,
     a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision, a.exit_code, a.managed, a.address, a.runtime,
-    coalesce(CAST(s.old_id AS TEXT), s.id)
+    coalesce(CAST(s.old_id AS TEXT), s.id), a.domain_states
     FROM deploy_apps a JOIN services s ON s.id = a.id JOIN projects p ON p.id = s.project_id";
 
 pub fn parsed<T: DeserializeOwned>(r: &rusqlite::Row, column: usize) -> rusqlite::Result<T> {
@@ -238,6 +239,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         address: r.get(23)?,
         runtime: r.get(24)?,
         named_as: r.get(25)?,
+        domain_states: parsed(r, 26)?,
     })
 }
 
@@ -302,6 +304,8 @@ pub struct DeployApp {
     exit_code: Option<i64>,
     managed: Option<String>,
     runtime: Option<String>,
+    /// What the deployer last saw of each domain, in the order of `domains`.
+    domain_states: Vec<DomainState>,
     current: Option<Deploy>,
     latest: Option<Deploy>,
     config: Option<AppConfig>,
@@ -343,6 +347,7 @@ pub fn view(conn: &Connection, app: Row, admin: bool, names: &Names) -> Result<D
         name: app.name,
         slug: app.slug,
         image: app.image,
+        domain_states: app.domain_states.into_iter().filter(|d| app.config.domains.contains(&d.domain)).collect(),
         domains: app.config.domains.clone(),
         status: app.status,
         exit_code: app.exit_code,
@@ -432,6 +437,8 @@ const NOINDEX_SINCE: &str = "1.0.1";
 
 /// The first version of the deployer that takes a CUID2 as the job. An older one refuses every job with one.
 const CUID_JOBS_SINCE: &str = "1.1.0";
+/// Deployers that look at domains on their own and report them.
+pub const DOMAINS_SINCE: &str = "1.3.0";
 
 fn takes_cuid_jobs(conn: &Connection, server: &str) -> Result<(), ApiError> {
     match older_than(conn, server, CUID_JOBS_SINCE)? {
@@ -1169,8 +1176,11 @@ pub fn states(app: &App, server: &str, states: &[AppState], all: bool) -> Result
         let exit_code = state.and_then(|s| s.exit_code).filter(|_| status == "stopped");
         // Shown in a command for the owner's shell, so only an address passes.
         let address = state.and_then(|s| s.address.clone()).filter(|a| a.parse::<std::net::IpAddr>().is_ok());
-        if row.status != status || row.current_id != current || row.exit_code != exit_code || row.address != address {
-            conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ?, exit_code = ?, address = ? WHERE id = ?")?.execute(params![status, current, exit_code, address, row.id])?;
+        // Only domains of the app, so that a deployer cannot put words on the page of another.
+        let domains: Vec<DomainState> = state.map_or(vec![], |s| s.domains.iter().filter(|d| row.config.domains.contains(&d.domain)).cloned().collect());
+        if row.status != status || row.current_id != current || row.exit_code != exit_code || row.address != address || row.domain_states != domains {
+            conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ?, exit_code = ?, address = ?, domain_states = ? WHERE id = ?")?
+                .execute(params![status, current, exit_code, address, monitor::to_json(&domains)?, row.id])?;
             if row.current_id != current {
                 // Only what the page shows as waiting depends on it.
                 let _ = projects::refresh(app, &conn, &row.project_id);

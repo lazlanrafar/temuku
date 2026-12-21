@@ -115,6 +115,8 @@ The same answer carries what the page shows of the server, read only: the allowe
 - Compressed (gzip, Brotli or zstd, as the browser asks), except `text/event-stream`: server-sent events must reach the browser at once. An answer the app compressed itself stays as it is.
 - `noindex` (off by default) adds `X-Robots-Tag: noindex, nofollow, noarchive` to every answer of the app. A hand-written file router cannot do it, because a domain that a Temuku app serves cannot be served by another file.
 - http redirects to https. The certificate resolver is set only when the proof of the domain was once seen through its public name (which also works behind a proxy like Cloudflare), so that a missing DNS record does not use up the limit of Let's Encrypt.
+- Domain states: one thread looks at each domain of every app, a waiting one every minute and a working one every 10 minutes, and at once after a job or a `check_domains`. `waiting`: the proof does not come back through its public name (no DNS record, or it leads elsewhere). `issuing`: it leads here, but `:443` shows no valid certificate yet (Traefik's own, or an expired one). `ready`: a valid certificate, whose end goes along as `expires`. A domain that leads here later gets its certificate resolver then, without a deploy. They go to the hub in `domains` of each app state.
+- `hello` carries `addresses`, the public IPv4 and IPv6 of the server from `/proc/net/fib_trie` and `/proc/net/if_inet6` (none behind NAT), for the DNS records the hub shows.
 - A domain that another container or file already serves is refused, with its name. This reads `Host` rules with backticks or double quotes. A pattern of somebody else (`HostRegexp`) is not understood.
 - Closed paths answer 418, in any case of letters. Traefik passes `%2F` on while many apps read it as a slash, so a path with `%2F`, `%5C` or `;` is refused as soon as it also holds the last part of a closed path. Closed paths are a second lock: an app must still check who may use its internal pages.
 - On a wildcard domain they rank just above the wildcard's own route, so they close nothing on an exact name of another app.
@@ -126,6 +128,7 @@ The same answer carries what the page shows of the server, read only: the allowe
 
 - First message `hello`. Another protocol number: the hub answers by closing, and shows that the deployer needs an update.
 - `run` with a job id that is finished returns the stored result. One that runs goes on. A job id is a string of 1 to 32 of a-z and 0-9 (a CUID2 from a hub since 1.1.0); a number from an older hub is still taken, and the deployer always sends it back as a string. A hub since 1.1.0 refuses deploys to a deployer before 1.1.0, which would refuse a string.
+- `check_domains` with `{app}` has the deployer look at the domains of that app now (since 1.3.0).
 - `run_cron` asks for a run of a scheduled job now; the deployer answers with `cron` messages like for every run. A deployer only sends `cron` when it has jobs, which only a hub that knows them gives it.
 - `docker` with `{ask, registries, clean}` is answered with `docker` and the same `ask`, on a thread of the deployer, at most 4 at once. An older hub never asks, so it never gets the answer, which it could not read. The hub keeps at most 4 questions open per deployer and drops an answer that nobody waits for.
 - `tenant` with `{ask, app, tenant: {name, password, read_password?, mark, drop?}}` is answered with `tenant` and the same `ask`, and `error` when it did not work, on a thread like `docker` and counted with it. It runs `psql -X -q -v ON_ERROR_STOP=1 -U postgres -d postgres -f -` with the Docker exec API in the running container of the current version of `app`, under the lock of the app, so after a deploy of it that runs. The SQL comes on stdin and is made by the deployer from the name, which `check::tenant` allows only as an app name that Postgres does not keep for itself; the passwords (hex only) go into the env of the exec, which psql reads with `\getenv`; `mark` (hex only) goes into the comment of the roles. In the database of the project psql works only as its owner (`\connect NAME NAME`, which the image trusts on its socket), never as the superuser. Its output stays in the container, the answer says only the exit code. What the SQL does is in [projects.md](projects.md). A deployer before 0.6.1 does not know the message; the hub never sends it there. A dump of a restored copy has `owner`, the role it is dumped as.
@@ -139,7 +142,7 @@ The same answer carries what the page shows of the server, read only: the allowe
 
 Deploys: `queued`, `running`, `succeeded`, `failed`, `superseded`. A finished one never changes its status. One runs, one waits, a newer one replaces the waiting one. An order of an agent never replaces one of a person. CI does, except a stop and a rollback: until that is done, a deploy of CI gets 409 `stop_waiting` or `rollback_waiting` and its workflow fails. A stop of a person takes the place of a deploy that CI or an agent asked for, so neither can keep an app from being stopped. Otherwise a stop, start or restart is refused with `deploy_waiting` while a deploy or a rollback waits, except when an agent asked for that one and a person asks now. Who asks for the same deploy that already waits joins it, and it then belongs to the highest who asked: a person, then CI, then an agent. Waiting longer than 15 minutes for a deployer, or running longer than 30, ends in `failed`. The hub starts with what the database says and asks the deployer; a restart of the hub fails nothing.
 
-Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to their row, with the key in `temuku.key` beside the database (or `TEMUKU_KEY_FILE`). The key is made once, when the first value is stored. If values exist and the key does not, the hub says so and never makes a new one. A backup needs both files. Each deploy stores its own encrypted spec, so a rollback brings back env, domains and settings too. The last 20 are kept.
+Env values and files are encrypted with ChaCha20-Poly1305 (`aws-lc-rs`), bound to their row, with the key in `temuku.key` beside the database (or `TEMUKU_KEY_FILE`). The key is made once, when the first value is stored. If values exist and the key does not, the hub says so and never makes a new one. A backup needs both files. Each deploy stores its own encrypted spec, so a rollback brings back env, domains and settings too. The last 20 are kept.
 
 | Method and path | Body | Result |
 |---|---|---|
@@ -161,6 +164,7 @@ Env values and files are encrypted with ChaCha20-Poly1305 (`ring`), bound to the
 | `DELETE /api/deploy/apps/{id}/token` (admin) | | 204 |
 | `GET /api/deploy/apps/{id}/logs` (admin) | | SSE: `log` with `string[]`, `end` with a reason |
 | `GET /api/deploy/apps/{id}/cron` (admin) | | `CronRuns[]`, one for each saved job |
+| `POST /api/deploy/apps/{id}/domains/check` | | 202, the deployer looks at its domains now; 400 `no_domains`; 409 `deployer_outdated` before 1.3.0, `deployer_offline` |
 | `POST /api/deploy/apps/{id}/cron/{name}/run` (admin) | | 202, the deployer runs it in the version that serves; 409 `cron_running` while a run of the job goes on, `deployer_offline`. Noted in the history |
 | `GET /api/deploy/apps/{id}/backups` (admin) | | `Backups` of a Postgres that Temuku runs; 404 for another app |
 | `PATCH /api/deploy/apps/{id}/backups` (admin) | `{on?, keep?}`, keep 1 to 90 | `Backups`; 400 `invalid_keep`. Noted in the history |
@@ -184,6 +188,7 @@ type DeployOverview = { deployer: { connected: boolean; version: string | null; 
 type DeployApp = { id: string; server_id: string; name: string; image: string; domains: string[]
   status: 'new' | 'running' | 'failing' | 'stopped' | 'unknown'
   exit_code: number | null // how its container ended, while it is stopped
+  domain_states: { domain: string; state: 'waiting' | 'issuing' | 'ready'; expires?: number; checked: number }[] // what the deployer last saw
   runtime: string | null   // bun, deno, node, python, go, rust, java, php, ruby or dotnet: read from the config of the serving image
                            // (its command first, then variables such as NODE_VERSION), for the logo; null for a lone binary or an older deployer
   current: Deploy | null   // the good deploy that serves now

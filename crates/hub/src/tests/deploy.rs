@@ -200,10 +200,12 @@ async fn foreign_ids_look_like_missing_ones() {
     let (other, _) = server(&hub).await;
     let (my_app, other_app) = (app_on(&hub, &mine, "shop").await, app_on(&hub, &other, "bank").await);
     let (_, viewer) = hub.join("viewer", "viewer", &[], &[&mine]).await;
-    for (_, path) in EVERYONE.iter().filter(|(_, p)| p.contains("{app}")) {
-        assert_eq!(viewer.call("GET", &path.replace("{app}", &my_app), Value::Null).await.status(), 200, "{path}");
-        let hidden = viewer.call("GET", &path.replace("{app}", &other_app), Value::Null).await;
-        let missing = viewer.call("GET", &path.replace("{app}", "999"), Value::Null).await;
+    for (method, path) in EVERYONE.iter().filter(|(_, p)| p.contains("{app}")) {
+        let status = viewer.call(method, &path.replace("{app}", &my_app), Value::Null).await.status();
+        // A POST here may meet a deployer that is not connected, but it reaches the app.
+        assert!(if *method == "GET" { status == 200 } else { status != 403 && status != 404 }, "{path}: {status}");
+        let hidden = viewer.call(method, &path.replace("{app}", &other_app), Value::Null).await;
+        let missing = viewer.call(method, &path.replace("{app}", "999"), Value::Null).await;
         assert_eq!(hidden.status(), 404, "{path}");
         assert_eq!(read(hidden).await, read(missing).await, "{path}");
     }
@@ -592,6 +594,64 @@ async fn a_deploy_that_replaced_nothing_stays_current() {
     // A rollback is a newer deploy of its own, so the deployer naming it moves the current one as usual.
     say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "running", "job": again }] }));
     until(&hub, &id, "/status", "running").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn domains_show_what_the_deployer_saw_and_can_be_checked_again() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = server(&hub).await;
+    let id = app_on(&hub, &server, "shop").await;
+    let path = format!("/api/deploy/apps/{id}/domains/check");
+    let check = || hub.call("POST", &path, Value::Null);
+    let with_version = |version: &str, apps: Value| {
+        let mut h = hello(json!([]), apps);
+        h["version"] = json!(version);
+        h
+    };
+    {
+        let _old = dial_deployer(addr, &token, with_version("1.1.0", json!([{ "app": "p-shop", "status": "running" }])));
+        until(&hub, &id, "/status", "running").await;
+        assert_eq!(code(check().await).await, "deployer_outdated");
+    }
+    let seen = json!([
+        { "domain": "shop.example.com", "state": "ready", "expires": 2_000_000_000, "checked": 100 },
+        { "domain": "other.example.com", "state": "ready", "checked": 100 },
+    ]);
+    let mut ws = dial_deployer(addr, &token, with_version(deploy::DOMAINS_SINCE, json!([{ "app": "p-shop", "status": "running", "domains": seen }])));
+    let shown = until(&hub, &id, "/domain_states/0/state", "ready").await;
+    assert_eq!(shown["domain_states"], json!([{ "domain": "shop.example.com", "state": "ready", "expires": 2_000_000_000, "checked": 100 }]), "only domains of the app");
+    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "running", "domains": [{ "domain": "shop.example.com", "state": "waiting", "checked": 160 }] }] }));
+    until(&hub, &id, "/domain_states/0/state", "waiting").await;
+    assert_eq!(check().await.status(), 202);
+    assert_eq!(hear(&mut ws), json!({ "type": "check_domains", "app": "p-shop" }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_points_dns_at_the_addresses_its_deployer_found_or_the_one_set() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = server(&hub).await;
+    let mut h = hello(json!([]), json!([]));
+    h["addresses"] = json!(["93.184.216.34", "10.0.0.1", "2606:4700:4700::1111", "nonsense"]);
+    let _ws = dial_deployer(addr, &token, h);
+    let path = format!("/api/servers/{server}");
+    let mut shown = Value::Null;
+    for _ in 0..200 {
+        shown = hub.json("GET", &path, Value::Null).await;
+        if shown["server"]["addresses"] != json!([]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(shown["server"]["addresses"], json!(["93.184.216.34", "2606:4700:4700::1111"]), "only public ones: {shown}");
+    let set = hub.json("PATCH", &path, json!({ "public_address": " 198.18.0.9 " })).await;
+    assert_eq!((set["addresses"].clone(), set["public_address"].clone()), (json!(["198.18.0.9"]), json!("198.18.0.9")), "the one set wins");
+    for wrong in ["10.0.0.300", "127.0.0.1", "shop.example.com"] {
+        assert_eq!(code(hub.call("PATCH", &path, json!({ "public_address": wrong })).await).await, "invalid_address", "{wrong}");
+    }
+    let cleared = hub.json("PATCH", &path, json!({ "public_address": "" })).await;
+    assert_eq!(cleared["addresses"], json!(["93.184.216.34", "2606:4700:4700::1111"]));
 }
 
 #[tokio::test(flavor = "multi_thread")]

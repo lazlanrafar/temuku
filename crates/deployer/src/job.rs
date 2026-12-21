@@ -3,6 +3,7 @@
 use crate::{
     config::Config,
     cron::Cron,
+    domains::Domains,
     docker::{self, Create, Endpoint, HostConfig, LogConfig, LogLimits, Mount, Networking, RestartPolicy},
     live::Outbox,
     login, route,
@@ -53,6 +54,7 @@ pub struct Deployer {
     pub asks: AtomicUsize,
     /// One backup at a time.
     pub backing: Mutex<()>,
+    pub domains: Domains,
 }
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -82,7 +84,7 @@ fn text(e: docker::Error) -> String {
 
 impl Deployer {
     pub fn new(cfg: Config, hub: Outbox) -> Self {
-        Self { cfg, hub, running: Mutex::default(), pulls: Default::default(), switch: Mutex::default(), cron: Cron::default(), cleaning: Mutex::default(), asks: AtomicUsize::new(0), backing: Mutex::default() }
+        Self { cfg, hub, running: Mutex::default(), pulls: Default::default(), switch: Mutex::default(), cron: Cron::default(), cleaning: Mutex::default(), asks: AtomicUsize::new(0), backing: Mutex::default(), domains: Domains::default() }
     }
 
     /// Finishes or undoes what a crash or a reboot left, while the connection to the hub is already up.
@@ -134,6 +136,8 @@ impl Deployer {
             d.work(&mine, &app, action);
             lock(&d.running).remove(&mine);
             d.hub.wake();
+            // Now that the job let go of the app, a domain that leads here can get its certificate.
+            d.check_domains(&app);
         });
         if let Err(e) = spawned {
             lock(&self.running).remove(&job);
@@ -770,6 +774,7 @@ impl Deployer {
             running: lock(&self.running).iter().cloned().collect(),
             apps: self.apps(),
             cron: self.cron_results(),
+            addresses: crate::domains::addresses(),
         }
     }
 
@@ -792,9 +797,9 @@ impl Deployer {
             match loaded {
                 Ok(s) => s.current.map(|c| {
                     let (status, exit_code, address) = status(&app, &c.job);
-                    AppState { status, exit_code, job: Some(c.job.clone()), app, address }
+                    AppState { status, exit_code, job: Some(c.job.clone()), domains: self.domain_states(&app), app, address }
                 }),
-                Err(_) => Some(AppState { app, status: AppStatus::Unknown, job: None, exit_code: None, address: None }),
+                Err(_) => Some(AppState { app, status: AppStatus::Unknown, job: None, exit_code: None, address: None, domains: vec![] }),
             }
         });
         known.collect()
@@ -1226,7 +1231,7 @@ mod tests {
         let fake = Fake::start(vec![container("1", "temuku-shop-1", "exited", "Exited (1) 5 seconds ago")], |_| None);
         let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Never, cron: vec![] };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
-        assert_eq!(fake.deployer.apps(), [AppState { app: "shop".into(), status: AppStatus::Stopped, job: Some("1".into()), exit_code: Some(1), address: None }]);
+        assert_eq!(fake.deployer.apps(), [AppState { app: "shop".into(), status: AppStatus::Stopped, job: Some("1".into()), exit_code: Some(1), address: None, domains: vec![] }]);
     }
 
     #[test]

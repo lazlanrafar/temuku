@@ -544,6 +544,13 @@ DROP INDEX deploy_activity_by;
 CREATE INDEX deploy_activity_by ON deploy_activity (server_id, by, app, at);
 DROP VIEW visible;
 DROP VIEW granted;
+","
+-- What the deployer last saw of each domain of an app: waiting for its DNS record, issuing or ready, with the end of the
+-- certificate. A JSON list of DomainState.
+ALTER TABLE deploy_apps ADD COLUMN domain_states TEXT NOT NULL DEFAULT '[]';
+-- The public addresses the deployer found on its server, and one the owner set that wins over them (behind NAT).
+ALTER TABLE deployers ADD COLUMN addresses TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE servers ADD COLUMN public_address TEXT NOT NULL DEFAULT '';
 "];
 
 /// The migration after which `cuid_ids` runs.

@@ -30,6 +30,8 @@ pub enum ToDeployer {
     /// stays, or for the weekly test into a temporary one that is dropped at the end. Answered with `restore`. Only a hub
     /// that knows the answer asks.
     Restore { ask: u32, app: String, restore: Restore },
+    /// Checks the domains of one app now instead of at the next round. Only a hub that knows `domains` in app states asks.
+    CheckDomains { app: String },
 }
 
 /// The id of a job, part of container names, labels and routes: a CUID2 from a hub since 1.1.0, a number from an older
@@ -345,6 +347,9 @@ pub enum FromDeployer {
         /// The last run of every scheduled job that ended, in case the hub missed it.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cron: Vec<CronRun>,
+        /// The public addresses of its server, for the DNS records of domains.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        addresses: Vec<String>,
     },
     Step { job: Job, step: Step },
     Done(JobResult),
@@ -515,6 +520,32 @@ pub struct AppState {
     /// Its address on the shared network while it runs, so that the owner can reach a database through SSH.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub address: Option<String>,
+    /// What the domains of the version that serves look like from outside. Empty from a deployer before 1.3.0, and
+    /// until it checked them once.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<DomainState>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct DomainState {
+    pub domain: String,
+    pub state: DomainCheck,
+    /// When the certificate that the domain shows ends, in seconds since 1970. Only when it is ready.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires: Option<i64>,
+    /// When it was last checked, in seconds since 1970.
+    pub checked: i64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DomainCheck {
+    /// The name does not lead to this server yet.
+    Waiting,
+    /// It leads here, but shows no certificate from an authority yet.
+    Issuing,
+    /// It answers over HTTPS with a certificate from an authority that has not ended.
+    Ready,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -530,6 +561,24 @@ pub enum AppStatus {
 
 /// The rules for names that end up in container names, labels, file names and routes. Hub and deployer both use them.
 pub mod check {
+    use std::net::IpAddr;
+
+    /// Reachable from the internet, so fit for a DNS record: not private, loopback, link-local, shared (CGNAT) or
+    /// documentation space.
+    pub fn public(ip: &IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let [a, b, ..] = v4.octets();
+                !(v4.is_private() || v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() || v4.is_broadcast() || v4.is_documentation() || (a == 100 && (64..128).contains(&b)))
+            }
+            IpAddr::V6(v6) => {
+                let [first, second, ..] = v6.segments();
+                // Global unicast is 2000::/3; documentation is 2001:db8::/32.
+                (first & 0xe000) == 0x2000 && !(first == 0x2001 && second == 0x0db8)
+            }
+        }
+    }
+
     /// A job: a CUID2 (`k3x...`, 24 of a-z and 0-9) or the number of an older hub.
     pub fn job(s: &str) -> bool {
         (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
