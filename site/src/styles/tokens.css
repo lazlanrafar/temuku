@@ -35,6 +35,12 @@
   --c-glow: rgb(23 23 23 / 0.12);
   --c-scroll: #d4d4d4;
   --c-canvas: #f5f5f5;
+
+  /* Shared geometry from web/DESIGN.md: 10 px cards, 8 px boxes/buttons/fields, 6 px rows. */
+  --r-card: 10px;
+  --r-box: 8px;
+  --r-row: 6px;
+  --nav-height: 4rem;
 }
 
 /* theme.js sets data-theme before the first paint, from the saved choice or the system. */
@@ -64,7 +70,28 @@
   --c-scroll: #3f3f3f;
 }
 
-/* Buttons of the hub (.btn in web/src/app.css): 32 px, 14 px medium, 8 px corners; .sm is the 28 px button in a row. */
+html,
+body {
+  overscroll-behavior-y: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--c-scroll) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* Buttons of the hub (.btn in web/src/app.css): 32 px desktop, 40 px mobile, 14 px medium, 8 px corners; .sm is 28 px. */
 .btn {
   display: inline-flex;
   align-items: center;
@@ -73,7 +100,7 @@
   min-height: 2rem;
   padding: 0 0.75rem;
   border: 1px solid var(--c-field);
-  border-radius: 8px;
+  border-radius: var(--r-box);
   background: var(--c-bg);
   color: var(--c-ink);
   font-family: inherit;
@@ -84,6 +111,10 @@
   white-space: nowrap;
   box-shadow: 0 1px 2px 0 rgb(0 0 0 / 0.05);
   cursor: pointer;
+  transition:
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    color 0.15s ease;
 }
 .btn:hover {
   background: var(--c-muted);
@@ -108,4 +139,9 @@
   min-height: 1.75rem;
   padding: 0 0.625rem;
   font-size: 0.6875rem;
+}
+@media (max-width: 50rem) {
+  .btn:not(.sm) {
+    min-height: 2.5rem;
+  }
 }

@@ -1,0 +1,30 @@
+# Temuku
+
+> Lightweight, MIT-licensed, self-hosted Linux server monitor and Docker container deployer written in Rust (2 MB agent RAM, 13 MB hub RAM for 50 servers, 0.9 s zero-downtime deploy switch).
+
+## Key Facts
+
+- **License**: MIT (free, open source, self-hosted)
+- **Repository**: https://github.com/lazlanrafar/temuku
+- **Architecture**: Three Rust binaries (hub, read-only monitoring agent, optional container deployer) + SQLite + static Svelte web app
+- **Footprint**: 2 MB RAM per agent (0.1% of 1 core), 13 MB RAM hub watching 50 servers, 1.7 MB idle deployer
+- **Core Capabilities**: 1-second live CPU/RAM/SSD telemetry, disk-full forecast, zero-downtime Traefik HTTPS deploys, managed Postgres & Redis with age-encrypted GitHub Releases backups and weekly restore tests, and built-in MCP + OAuth for AI agents with log redaction and admin approval proposals.
+
+## Guides
+
+- [Getting Started](https://temuku.dev/guide/getting-started/): Overview of Temuku's hub, agent, and optional deployer architecture.
+- [Install the hub](https://temuku.dev/guide/install-the-hub/): Self-host the hub with Docker Compose, a container image, or Ubuntu/Debian behind an HTTPS proxy.
+- [Add a server](https://temuku.dev/guide/add-a-server/): Enroll Ubuntu or Debian (amd64/arm64) servers with a single outbound-only agent command.
+- [Deploy your first app](https://temuku.dev/guide/deploy-apps/): Set up the optional deployer, project canvas, Traefik HTTPS domains, and CI deploy tokens.
+- [Compare](https://temuku.dev/guide/compare/): Side-by-side comparison of Temuku vs Coolify, Dokploy, CapRover, and Beszel.
+- [Alerts & notifications](https://temuku.dev/guide/alerts/): Configure CPU, RAM, SSD, and app-downtime alerts for Telegram, Discord, Slack, or webhooks.
+- [AI agents (MCP)](https://temuku.dev/guide/ai-agents/): Connect Claude Code, Codex, or Claude web/mobile via MCP and OAuth with scoped permissions.
+- [Security model](https://temuku.dev/guide/security/): Trust boundaries, agent privileges, ChaCha20-Poly1305 encryption at rest, and signed release provenance.
+
+## Technical Reference
+
+- [Core API](https://temuku.dev/reference/contract/): Agent report protocol, live WebSocket stream, browser endpoints, and alert rules.
+- [Deployer](https://temuku.dev/reference/deployer/): Zero-downtime rollout steps, container security defaults, scheduled jobs, routing, and backups.
+- [Projects & databases](https://temuku.dev/reference/projects/): Service canvas model, variable references, managed Postgres/Redis, and tenant isolation.
+- [MCP protocol](https://temuku.dev/reference/mcp/): JSON-RPC transport, tool schemas, secret log redaction, and approval proposals.
+- [OAuth](https://temuku.dev/reference/oauth/): Stateless dynamic client registration, PKCE flow, token rotation, and consent UI.

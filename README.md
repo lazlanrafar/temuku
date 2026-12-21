@@ -1,66 +1,74 @@
 # Temuku
 
-A light monitor and deployer for your Linux servers. It shows how much CPU, RAM and SSD is left on each VPS and what uses the rest, and it runs your container apps there with domains, databases and backups. Think of it as a small replacement for Coolify: three Rust programs of 2 to 7 MB and a web app.
+A lightweight monitor and deployer for Linux servers. It tracks CPU, RAM, and SSD usage across your VPSs, shows what consumes the rest, and deploys container apps with HTTPS domains, managed databases, and encrypted backups. It ships as three Rust binaries (2 to 7 MB each) and a small web app.
 
-The name comes from Bali: a *temuku* divides the water of an irrigation channel over the rice fields.
+The name comes from Bali, where a *temuku* divides irrigation water across rice fields.
 
 ![All servers with their use over 24 hours](docs/images/servers.jpg)
 
-**Watch**
+### Monitoring
 
-- One hub, one small agent per server. Adding a server is one command.
-- Usage per project and app, container, systemd service and process, also for apps that Coolify runs.
-- What fills the SSD: images, volumes, build cache, logs and folders. Which of those grew this week, and when the SSD will be full at that pace.
-- Live numbers every second while you look, every 10 seconds otherwise. 30 days of history.
-- Alerts to Telegram, Discord, Slack or any webhook, also when an app stops.
+- One hub and one lightweight agent per server, installed with a single command.
+- Usage breakdown by project, app, container, systemd service, and process, including externally managed containers.
+- Disk breakdown across Docker images, volumes, build cache, logs, and folders, plus weekly growth and a disk-full forecast.
+- Live 1-second updates while you watch, 10-second polling in the background, and 30 days of history.
+- Alerts to Telegram, Discord, Slack, or any webhook when a threshold trips, a server goes offline, or an app stops.
 
-**Deploy** (optional, with the deployer on a server)
+### Deployment (optional)
 
-- Projects on a canvas: apps from container images, Postgres and Redis that Temuku runs for you, and the references between them.
-- Domains with https through Traefik, also the one Coolify already runs. A new version gets traffic only after its health check, and the last versions stay on the server for a rollback without the registry.
-- Deploys from GitHub Actions with a token per image, scheduled jobs, env values and files encrypted at rest.
-- Daily database backups, encrypted with age, to a private GitHub repository you connect with one button.
-- Docker cleanup from the page: it lists what goes and how much space that frees before anything is removed.
+- Visual project canvas for container apps, managed Postgres and Redis, and variable references between services.
+- Automatic HTTPS through Traefik (reusing an existing Traefik instance if present), health-checked cutovers, and instant rollbacks from local images.
+- GitHub Actions deploys with per-image tokens, scheduled cron jobs, and encrypted environment variables and config files.
+- Daily Postgres backups encrypted with age to a private GitHub repository, with automated weekly restore tests.
+- On-demand Docker cleanup that previews what will be removed and how much space it frees.
 
-**People and agents**
+### Access and AI agents
 
-- Invite people to look at chosen servers or groups of servers, read only.
-- Log in with a passkey, or a password with two-step login.
-- AI agents such as Claude connect through MCP to watch, read logs, deploy or propose changes that an admin approves.
+- Read-only viewer accounts scoped to specific servers or groups.
+- Passkey login or password with TOTP two-step verification.
+- MCP integration so Claude and other AI agents can inspect servers, read redacted logs, deploy tags, or submit proposals for admin approval.
 
 ![Projects with the services they run](docs/images/projects.jpg)
 
-**Measured.** The agent took about 2 MB of RAM and 0.1% of one core on arm64 with 10 containers, or 0.6% while somebody looked. A hub with 50 servers took 13 MB and 4% of one core with five pages open. The deployer idles at about 1.7 MB of RAM and no CPU. In our end-to-end test (Docker in Docker on a Mac, registry on the same machine), 10 deploys in a row under 50 requests a second took 0.9 s each from pull to switch, and not one request failed.
+### Footprint
+
+On arm64 with 10 containers, the agent uses about 2 MB of RAM and 0.1% of one core (0.6% during live viewing). A hub monitoring 50 servers uses 13 MB of RAM and 4% of one core with five open sessions. The deployer idles at 1.7 MB of RAM. In local end-to-end tests at 50 requests/second, 10 consecutive deploys averaged 0.9 s from pull to switch with zero dropped requests.
 
 ![A project on its canvas: an app and the shared Postgres and Redis it uses](docs/images/canvas.jpg)
 
 ## Install the hub
 
-The hub needs an https address. Pick one way. A proxy in front must allow WebSockets for the live numbers; Traefik (Coolify) and Caddy do by default.
+The hub requires an HTTPS URL and a reverse proxy that supports WebSockets (Traefik and Caddy both do by default). Pick one installation method:
 
-**Coolify.** Add a Docker image resource:
+### Docker container
+
+Run the hub image on any Docker host or container platform:
 
 | Setting | Value |
 |---|---|
 | Image | `ghcr.io/lazlanrafar/temuku:latest` |
 | Port | `8090` |
 | Volume | `/data` |
-| Domain | your address |
+| Domain | Your HTTPS domain |
 | Environment | `TEMUKU_PUBLIC_URL=https://temuku.example.com` |
 
-**Docker Compose.** With [docker-compose.yml](docker-compose.yml):
+### Docker Compose
+
+Using [docker-compose.yml](docker-compose.yml):
 
 ```sh
 TEMUKU_PUBLIC_URL=https://temuku.example.com docker compose up -d
 ```
 
-**Without Docker**, on Ubuntu or Debian:
+### Ubuntu or Debian (without Docker)
 
 ```sh
 curl -fsSL https://github.com/lazlanrafar/temuku/releases/latest/download/install-hub.sh | sudo sh -s -- --url https://temuku.example.com
 ```
 
-The last two listen on `127.0.0.1:8090` and need an https proxy in front. Never open that port to the internet itself: the hub does not cut off clients that never finish a request, the proxy does. With Caddy, this is the whole configuration:
+### Reverse proxy and first login
+
+Both Docker Compose and native installs listen on `127.0.0.1:8090`. Put an HTTPS proxy in front and do not expose port `8090` directly, since the hub relies on the proxy to enforce request timeouts. A minimal Caddy config:
 
 ```
 temuku.example.com {
@@ -69,83 +77,107 @@ temuku.example.com {
 }
 ```
 
-Then open the address and create your account with the setup code. While the hub has no user it prints that code in its log at every start, and keeps it in the file `setup-code` in its data folder until the first account exists. Find it with `docker logs CONTAINER` (Coolify shows the same log), or `journalctl -u temuku-hub` or `sudo cat /var/lib/temuku/setup-code` without Docker. Turn on two-step login under **Account** (your name at the bottom of the menu).
+Open your URL and create the first admin account using the setup code. Until a user exists, the hub prints the code on startup and stores it in `setup-code` inside its data directory:
+
+- Docker: `docker logs CONTAINER`
+- Native install: `journalctl -u temuku-hub` or `sudo cat /var/lib/temuku/setup-code`
+
+Once signed in, enable two-step login under **Account**.
 
 ## Add a server
 
-Open the server menu, choose **Add server** and run the command it shows on that server. The agent connects out to the hub, so the server opens no port. It supports Ubuntu and Debian on amd64 and arm64. Docker and Coolify are optional.
+Open the server menu, click **Add server**, and run the generated command on your server. The agent initiates an outbound connection to the hub, so you do not need to open any inbound ports.
+
+Supports Ubuntu and Debian on `amd64` and `arm64`. Docker is optional.
 
 ## Deploy apps
 
-1. On the server page, open **Deploy** and run the install command of the deployer on that server, with `--images` for the images that may run there, for example `--images 'ghcr.io/acme/*'`. That list stays on the server (`TEMUKU_IMAGES`): the hub can read it but never change it.
-2. Under **Projects**, make a project on that server and add services: an app from one of those images, or Postgres and Redis that Temuku runs. A project can share its databases with other projects on the same server.
-3. Give an app its domain, port and health check, and reference a database from its variables. Changes wait until you apply them, and each deploy keeps the values of its time for a rollback.
-4. To deploy from CI, make a deploy token for the image and call the hub from GitHub Actions after the push. The token can deploy tags of that one image and nothing else.
+1. Open the server page, go to **Deploy**, and run the deployer install command with `--images` to allowlist images (for example, `--images 'ghcr.io/acme/*'`). This list lives on the server in `TEMUKU_IMAGES`; the hub can read it but cannot modify it.
+2. Under **Projects**, create a project on that server and add container apps or managed Postgres and Redis. Shared projects can lend databases to other projects on the same server.
+3. Configure domains, ports, health checks, and database variable references. Edits stay pending until you apply them, and every deploy snapshots its config for rollback.
+4. For CI, generate a deploy token scoped to one image and call the hub from GitHub Actions after pushing a tag.
 
-The deployer talks to the Docker API only (no shell, no docker command), and changes only what it made itself. Details: [docs/deployer.md](docs/deployer.md) and [docs/projects.md](docs/projects.md).
+The deployer talks directly to the Docker socket API without shelling out, and only modifies resources it created. See [docs/deployer.md](docs/deployer.md) and [docs/projects.md](docs/projects.md) for details.
 
 ## Users
 
-An admin sees and changes everything. A viewer reads the servers you share with them, and nothing else. Share single servers, or put servers in a group under **Groups** and share that.
+- Admins have full read and write access across the hub.
+- Viewers have read-only access to the individual servers or groups (**Groups**) you assign them.
 
-Under **Users**, choose **Invite**, then send the link yourself: Temuku sends no email. The link works once, for 7 days. If somebody forgets their password, make a reset link there.
+To add someone, open **Users**, click **Invite**, and send them the link yourself (Temuku does not send email). Invite links work once and expire after 7 days. You can also generate password reset links from the same page.
 
-Alerts go to the one Telegram chat or webhook of the hub. Viewers see the alerts of their servers in Temuku.
+Alert notifications go to the hub's configured Telegram chat or webhook. Viewers see alerts for their assigned servers inside the web app.
 
 ## AI agents
 
-Claude Code, Codex and other programs with MCP can watch your servers and deploy your apps. Open **AI agents**, choose **New connection** and run the command it shows.
+Claude Code, Codex, and other MCP clients can inspect servers and deploy apps. Open **AI agents**, click **New connection**, and run the setup command it generates.
 
-Claude on the web and on your phone connects without a token: add `https://temuku.example.com/mcp` as a connector and answer the page that opens. This needs `TEMUKU_PUBLIC_URL` with https.
+For Claude on web or mobile, add `https://temuku.example.com/mcp` as a connector and approve the OAuth consent page. This requires `TEMUKU_PUBLIC_URL` to use HTTPS.
 
-A connection only reads, on the servers you choose. An admin can also let it read logs, deploy a tag of an app that exists, and propose changes. A proposal changes nothing until an admin approves it in Temuku. An agent never sees the values of env variables and files, and you can end a connection at any time.
+Connections start as read-only on your chosen servers. Admins can also grant:
 
-Logs are searched for those values before an agent gets them, but [not every form is found](docs/mcp.md#values-in-logs). And an app can write text into its logs to mislead an agent: Temuku marks such text, but give **deploy** only to an agent whose work you look at.
+- `logs`: read container logs with env values and files redacted.
+- `deploy`: deploy a tag, roll back, or restart existing apps.
+- `propose`: submit config changes that do nothing until an admin approves them.
+
+Agents never see raw environment values or file contents, and you can revoke any connection immediately.
+
+Log redaction catches most secrets, though [some formats cannot be matched](docs/mcp.md#values-in-logs). Because application logs can contain prompt injection text, Temuku wraps untrusted output in random delimiters, and you should only grant `deploy` to agents whose actions you review.
 
 ## Alerts
 
-Temuku sends one message when an alert opens and one when it ends. The limits are 90% CPU for 10 minutes, 90% RAM for 2 minutes, 85% SSD and 2 minutes offline. Change them per server under **Server settings**. It also warns when the SSD will be full within 7 days.
+Temuku sends one notification when an alert opens and another when it resolves. Default thresholds are 90% CPU for 10 minutes, 90% RAM for 2 minutes, 85% SSD, and 2 minutes offline. You can override these per server under **Server settings**. Temuku also alerts when the SSD is projected to fill within 7 days.
 
-**Apps that stop.** Coolify apps are watched by themselves after 30 minutes. Temuku tells you when one is gone for 5 minutes, so a normal deploy stays silent. Turn watching on or off per app, container or service under **Apps and processes**.
+### App downtime
 
-**Maintenance.** Mute one server or all of them for a while. Alerts are still logged, and those still open are sent when the mute ends.
+Labeled project apps are watched automatically after running for 30 minutes. An alert fires if a watched app disappears for 5 minutes, avoiding noise during normal deploys. Toggle watching per app, container, or service under **Apps and processes**.
 
-**Discord, Slack and others.** Enter a webhook address under **Hub settings**. Discord and Slack addresses work as they are, others get JSON ([format](docs/contract.md#rules)).
+### Maintenance
 
-**Telegram:**
+Mute a single server or all servers during maintenance. Alerts are still logged; any alert still open when the mute expires is sent then.
 
-1. In Telegram, send `/newbot` to @BotFather and copy the token.
+### Webhooks (Discord, Slack, and custom)
+
+Paste a webhook URL under **Hub settings**. Discord and Slack URLs are formatted automatically; other URLs receive JSON ([format](docs/contract.md#rules)).
+
+### Telegram
+
+1. Message `@BotFather` with `/newbot` and copy the bot token.
 2. Send any message to your new bot.
-3. Open `https://api.telegram.org/bot<TOKEN>/getUpdates` and copy the number at `chat`, `id`.
-4. Enter both under **Hub settings**, save, and send a test message.
+3. Open `https://api.telegram.org/bot<TOKEN>/getUpdates` and copy `chat.id`.
+4. Save both under **Hub settings** and send a test message.
 
-When the hub's own server goes down, its alerts stop too. Create a check at a service such as Healthchecks.io and enter its ping URL under **Hub settings**. That service then tells you.
+### Dead-man's switch
+
+If the hub's own host goes down, it cannot send alerts. Add a check at a service like Healthchecks.io and enter its ping URL under **Hub settings**.
 
 ## Update and remove
 
-| | Update | Remove |
+| Component | Update | Remove |
 |---|---|---|
-| Hub in Docker | pull the new image and start it again | remove the container and the volume |
-| Hub without Docker | run `install-hub.sh` again, without options | the same script with `--uninstall`; data stays in `/var/lib/temuku` |
-| Agent | run `install.sh` from the hub again, without options | the same script with `--uninstall`, then delete the server in the hub |
+| Hub (Docker) | Pull the new image and recreate the container | Remove the container and volume |
+| Hub (native) | Re-run `install-hub.sh` with no flags | Run with `--uninstall` (data remains in `/var/lib/temuku`) |
+| Agent | Re-run `install.sh` from the hub with no flags | Run with `--uninstall`, then delete the server in the hub |
 
-From 0.7 or older to 1.0 over https: the login cookie gets a new name, so everybody logs in once more.
+### Upgrade notes
 
-From 0.3 or older: your account is now called `admin`. Log in with that name and your old password, and change the name under **Account**.
-
-Back up the hub's data before you update it: an older hub cannot open the data of a newer one. Stop the hub, then copy the volume or `/var/lib/temuku`.
-
-The copy must hold `temuku.key`, which is beside the database once you deploy apps. Env values and files are encrypted with it. Without it they cannot be read again, and the hub never makes a second one. Whoever has both files can read every value, so keep the copy as safe as the server. To keep the key somewhere else, set `TEMUKU_KEY_FILE` to its path, for example on a mounted secret, and back it up on its own.
-
-Update the hub first. It marks agents that are behind. The agent script is at `https://temuku.example.com/install.sh`:
+- Upgrading from `0.7` or older to `1.0` over HTTPS renames the session cookie, so everyone signs in again once.
+- Upgrading from `0.3` or older renames the initial account to `admin` (same password). You can rename it under **Account**.
+- Always update the hub before updating agents. The hub flags outdated agents, and you can update them with:
 
 ```sh
 curl -fsSL https://temuku.example.com/install.sh | sudo sh
 ```
 
+### Backing up hub data
+
+Stop the hub and back up your data volume or `/var/lib/temuku` before upgrading, since older hub versions cannot read newer database schemas.
+
+If you deploy apps, include `temuku.key` alongside the database. Environment variables and files are encrypted with this key; without it they cannot be recovered, and the hub will never regenerate it. Anyone with both files can decrypt all secrets, so store backups securely. To store the key separately (for example, on a mounted secret), set `TEMUKU_KEY_FILE`.
+
 ## Forgot the password
 
-Ask an admin for a reset link. The only admin can do it on the hub's server. This sets a new password, turns two-step login off and ends your sessions. With several admins, add your username at the end.
+Ask another admin for a reset link. If you are the only admin, run `reset-password` on the hub host to set a new password, disable two-step login, and end active sessions (append your username if multiple admins exist):
 
 ```sh
 docker exec -i CONTAINER /temuku-hub reset-password
@@ -154,22 +186,20 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 
 ## Security
 
-- A server without the deployer runs nothing for the hub. Agents open a WebSocket to it for the live numbers, and the only words they accept there are "fast" and "normal". On anything else they hang up. The install command does trust the hub, because it downloads the program from it.
-- With the deployer, whoever controls the hub or an admin account can run code in containers on that server: the list of images limits which image starts, not what its env values and files make it do. The containers get no access to the server itself. So protect the hub like the servers behind it, and turn on two-step login for every admin.
-- A deploy token for GitHub Actions can deploy every tag of its one image, also an old one, at most 10 a minute.
-- The agent runs as root, because Docker access and folder sizes need it. Its systemd unit blocks direct writes to the file system, but access to the Docker socket still equals root. The agent only sends read requests to it.
-- Each server has its own token, which you can rotate. Processes are reported by name, never with arguments.
-- Passwords are stored as argon2id hashes, and session, invitation and agent tokens as SHA-256 hashes.
-- Over https the login cookies carry the `__Host-` prefix, so an app on a sibling subdomain cannot plant its own, and the hub sends HSTS.
-- Every release file is built by GitHub Actions with a signed provenance. The installers check a SHA-256 sum from the same place, which catches a broken download only; to prove where a file comes from, run `gh attestation verify FILE --repo lazlanrafar/temuku`.
-- Failed logins are limited. A browser you logged in with before keeps its own limit, so an attack does not lock you out of it. From a new browser, restart the hub to clear the limit.
+- **Monitoring-only servers**: Without the deployer installed, the hub cannot run anything on a server. Agents open an outbound WebSocket for live metrics and only accept `"fast"` or `"normal"`, disconnecting on anything else. The install script trusts the hub it downloads from.
+- **Deployer trust boundary**: Anyone who controls the hub or an admin account can run containers on deployer-enabled servers. `TEMUKU_IMAGES` restricts which images can start, while env values and files come from the hub. Containers do not get host access, though they share the Traefik Docker network. Protect the hub like production infrastructure and enable two-step login for every admin.
+- **CI tokens**: Scoped to one image, able to deploy any tag of that image (including older tags), rate-limited to 10 deploys per minute.
+- **Agent privileges**: Runs as root to read Docker stats and folder sizes. Its systemd unit blocks direct filesystem writes, though Docker socket access still implies root; the agent only sends read requests.
+- **Tokens and credentials**: Each server has a rotatable token. Processes are reported by name only, never with arguments. Passwords use argon2id; session, invite, and agent tokens are stored as SHA-256 hashes.
+- **Cookies and transport**: Over HTTPS, login cookies use the `__Host-` prefix (blocking sibling subdomain injection) and the hub sends HSTS.
+- **Release provenance**: Releases are built by GitHub Actions with signed provenance. Installers verify SHA-256 checksums for download integrity; verify provenance directly with `gh attestation verify FILE --repo lazlanrafar/temuku`.
+- **Login rate limiting**: Failed logins are capped, with a separate bucket for browsers that signed in before so brute-force attacks cannot lock you out. From a new browser, restart the hub to reset counters.
 
 ## Develop
 
-Run `scripts/check.sh` before a push: it lints, tests and builds everything. It needs Rust, bun and Docker.
+Run `scripts/check.sh` before pushing to lint, test, and build everything (requires Rust, bun, and Docker).
 
-For the UI, in `web`: `bun install`, then `PORT=8099 bun mock.ts` for made-up data and `bun run dev` in a second terminal. The API is in [docs/contract.md](docs/contract.md).
-
-The website, in `site`: `bun install`, then `bun run dev`. Its Guide comes from this README and its Reference from `docs/`; the texts of the landing page are in `site/src/content/i18n/en.json`, one file per language.
+- **Web app (`web/`)**: Run `bun install`, start mock data with `PORT=8099 bun mock.ts`, and run `bun run dev` in a second terminal. API reference: [docs/contract.md](docs/contract.md).
+- **Docs site (`site/`)**: Run `bun install` then `bun run dev`. Guide pages sync from this `README.md`, Reference pages sync from `docs/`, and landing copy lives in `site/src/content/i18n/en.json`.
 
 MIT licensed.

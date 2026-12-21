@@ -1,0 +1,224 @@
+---
+// Vercel Docs-style borderless Prev/Next pagination and minimal footer with 3-way theme switcher.
+import { Icon } from '@astrojs/starlight/components'
+
+const { dir, pagination, id } = Astro.locals.starlightRoute
+const { prev, next } = pagination
+const isRtl = dir === 'rtl'
+const t = Astro.locals.t as unknown as (key: string) => string
+
+// Map generated docs route back to its single-source file in the repo (README.md or docs/<name>.md).
+const repo = 'https://github.com/lazlanrafar/temuku/blob/main/'
+const refMatch = id.match(/(?:^|\/)reference\/([^/]+?)(?:\.mdx?)?$/)
+const editHref = refMatch ? `${repo}docs/${refMatch[1]}.md` : `${repo}README.md`
+---
+
+<footer class="docs-footer print:hidden" dir={dir}>
+  {
+    (prev || next) && (
+      <nav class="pager" aria-label="Pagination">
+        <div class="pager-slot">
+          {prev && (
+            <a class="pager-link prev" href={prev.href} rel="prev">
+              <span class="pager-label">{Astro.locals.t('page.previousLink')}</span>
+              <span class="pager-title">
+                <Icon name={isRtl ? 'right-caret' : 'left-caret'} size="1rem" />
+                <span>{prev.label}</span>
+              </span>
+            </a>
+          )}
+        </div>
+        <div class="pager-slot end">
+          {next && (
+            <a class="pager-link next" href={next.href} rel="next">
+              <span class="pager-label">{Astro.locals.t('page.nextLink')}</span>
+              <span class="pager-title">
+                <span>{next.label}</span>
+                <Icon name={isRtl ? 'left-caret' : 'right-caret'} size="1rem" />
+              </span>
+            </a>
+          )}
+        </div>
+      </nav>
+    )
+  }
+
+  <div class="foot-bar">
+    <a class="edit-link" href={editHref} target="_blank" rel="noopener noreferrer">
+      <Icon name="pencil" size="0.875rem" />
+      <span>{t('page.edit')}</span>
+    </a>
+
+    <div class="theme-pill" role="radiogroup" aria-label={t('nav.theme')} data-theme-pill>
+      <button type="button" role="radio" aria-checked="false" data-theme-value="auto" aria-label={t('theme.system')} title={t('theme.system')}>
+        <Icon name="laptop" size="0.875rem" />
+      </button>
+      <button type="button" role="radio" aria-checked="false" data-theme-value="light" aria-label={t('theme.light')} title={t('theme.light')}>
+        <Icon name="sun" size="0.875rem" />
+      </button>
+      <button type="button" role="radio" aria-checked="false" data-theme-value="dark" aria-label={t('theme.dark')} title={t('theme.dark')}>
+        <Icon name="moon" size="0.875rem" />
+      </button>
+    </div>
+  </div>
+</footer>
+
+<script>
+  const pills = document.querySelectorAll<HTMLElement>('[data-theme-pill]')
+  const systemLight = () => matchMedia('(prefers-color-scheme: light)').matches
+
+  const syncPill = () => {
+    const saved = localStorage.getItem('starlight-theme')
+    const mode = saved === 'light' || saved === 'dark' ? saved : 'auto'
+    for (const pill of pills) {
+      for (const btn of pill.querySelectorAll<HTMLButtonElement>('[data-theme-value]')) {
+        btn.setAttribute('aria-checked', String(btn.dataset.themeValue === mode))
+      }
+    }
+  }
+
+  for (const pill of pills) {
+    for (const btn of pill.querySelectorAll<HTMLButtonElement>('[data-theme-value]')) {
+      btn.addEventListener('click', () => {
+        const value = btn.dataset.themeValue ?? 'auto'
+        const resolved = value === 'auto' ? (systemLight() ? 'light' : 'dark') : value
+        document.documentElement.dataset.theme = resolved
+        localStorage.setItem('starlight-theme', value === 'auto' ? '' : value)
+        syncPill()
+      })
+    }
+  }
+
+  syncPill()
+  window.addEventListener('temuku-theme', syncPill)
+</script>
+
+<style>
+  .docs-footer {
+    margin-top: 3.5rem;
+  }
+  .pager {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1.5rem;
+    padding: 1.5rem 0;
+    border-top: 1px solid var(--c-line);
+  }
+  .pager-slot.end {
+    display: flex;
+    justify-content: flex-end;
+  }
+  .pager-link {
+    display: inline-flex;
+    flex-direction: column;
+    gap: 0.375rem;
+    max-width: 100%;
+    text-decoration: none;
+    color: var(--c-muted-ink);
+    transition: color 0.15s ease;
+  }
+  .pager-link.next {
+    align-items: flex-end;
+    text-align: end;
+  }
+  .pager-label {
+    font-size: 0.75rem;
+    font-weight: 400;
+    color: var(--c-muted-ink);
+  }
+  .pager-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    color: var(--c-ink);
+    font-size: 0.9375rem;
+    font-weight: 500;
+    letter-spacing: -0.01em;
+    line-height: 1.35;
+  }
+  .pager-title :global(svg) {
+    flex-shrink: 0;
+    color: var(--c-muted-ink);
+    transition:
+      transform 0.15s ease,
+      color 0.15s ease;
+  }
+  .pager-link:hover .pager-title :global(svg) {
+    color: var(--c-ink);
+  }
+  .pager-link.prev:hover .pager-title :global(svg) {
+    transform: translateX(-2px);
+  }
+  .pager-link.next:hover .pager-title :global(svg) {
+    transform: translateX(2px);
+  }
+
+  .foot-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    padding-top: 1.25rem;
+    border-top: 1px solid var(--c-line);
+  }
+  .edit-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    color: var(--c-muted-ink);
+    font-size: 0.8125rem;
+    text-decoration: none;
+    transition: color 0.15s ease;
+  }
+  .edit-link:hover {
+    color: var(--c-ink);
+  }
+
+  /* 3-way segmented theme pill matching Vercel Docs footer & hub tokens. */
+  .theme-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border: 1px solid var(--c-line);
+    border-radius: 9999px;
+    background: var(--c-bg);
+  }
+  .theme-pill button {
+    display: grid;
+    place-items: center;
+    width: 1.625rem;
+    height: 1.625rem;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 9999px;
+    background: transparent;
+    color: var(--c-muted-ink);
+    cursor: pointer;
+    transition:
+      background-color 0.15s ease,
+      color 0.15s ease,
+      border-color 0.15s ease;
+  }
+  .theme-pill button:hover {
+    color: var(--c-ink);
+  }
+  .theme-pill button[aria-checked='true'] {
+    border-color: var(--c-line);
+    background: var(--c-muted);
+    color: var(--c-ink);
+  }
+
+  @media (max-width: 36rem) {
+    .pager {
+      grid-template-columns: 1fr;
+    }
+    .pager-slot.end {
+      justify-content: flex-start;
+    }
+    .pager-link.next {
+      align-items: flex-start;
+      text-align: start;
+    }
+  }
+</style>

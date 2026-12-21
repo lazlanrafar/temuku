@@ -1,0 +1,100 @@
+---
+// Vercel Docs-style page header: crisp large H1 paired with a "Copy page" action button.
+import { Icon } from '@astrojs/starlight/components'
+
+const { entry } = Astro.locals.starlightRoute
+const t = Astro.locals.t as unknown as (key: string) => string
+const copyLabel = t('page.copy')
+const copiedLabel = t('page.copied')
+---
+
+<div class="page-header">
+  <div class="page-head">
+    <h1 id="_top">{entry.data.title}</h1>
+    <button
+      type="button"
+      class="btn copy-page"
+      data-copy-page
+      data-label={copyLabel}
+      data-done={copiedLabel}
+    >
+      <Icon name="document" class="icon-copy" size="0.875rem" />
+      <Icon name="approve-check" class="icon-done" size="0.875rem" />
+      <span data-copy-text>{copyLabel}</span>
+    </button>
+  </div>
+  {entry.data.description && <p class="page-lead">{entry.data.description}</p>}
+</div>
+
+<script>
+  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-copy-page]')) {
+    button.addEventListener('click', async () => {
+      const title = document.getElementById('_top')?.textContent?.trim() ?? ''
+      const content = document.querySelector<HTMLElement>('.sl-markdown-content')?.innerText?.trim() ?? ''
+      const text = title ? `# ${title}\n\n${content}` : content
+      if (!text) return
+      try {
+        await navigator.clipboard.writeText(text)
+        const label = button.querySelector<HTMLElement>('[data-copy-text]')
+        button.dataset.copied = 'true'
+        if (label) label.textContent = button.dataset.done ?? 'Copied'
+        window.setTimeout(() => {
+          delete button.dataset.copied
+          if (label) label.textContent = button.dataset.label ?? 'Copy page'
+        }, 1600)
+      } catch {
+        // Clipboard API may be unavailable on non-HTTPS origins; fail silently.
+      }
+    })
+  }
+</script>
+
+<style>
+  .page-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    margin-top: 0.25rem;
+  }
+  h1 {
+    margin: 0;
+    color: var(--c-ink);
+    font-size: clamp(1.75rem, 3vw, 2.5rem);
+    font-weight: 600;
+    line-height: 1.15;
+    letter-spacing: -0.04em;
+    text-wrap: balance;
+  }
+  .copy-page {
+    flex-shrink: 0;
+    margin-top: 0.25rem;
+    color: var(--c-muted-ink);
+    font-size: 0.8125rem;
+  }
+  .copy-page:hover {
+    color: var(--c-ink);
+  }
+  .copy-page :global(.icon-done) {
+    display: none;
+    color: var(--c-ok);
+  }
+  .copy-page[data-copied='true'] {
+    color: var(--c-ink);
+  }
+  .copy-page[data-copied='true'] :global(.icon-copy) {
+    display: none;
+  }
+  .copy-page[data-copied='true'] :global(.icon-done) {
+    display: inline-block;
+  }
+  @media (max-width: 40rem) {
+    .page-head {
+      flex-direction: column;
+      gap: 0.75rem;
+    }
+    .copy-page {
+      margin-top: 0;
+    }
+  }
+</style>

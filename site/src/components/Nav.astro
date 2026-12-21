@@ -7,38 +7,101 @@ interface Props {
   base: string
   /** The section the docs page is in, to mark its link. */
   current?: 'guide' | 'reference'
+  /** Optional pre-fetched GitHub star count. */
+  stars?: number | null
 }
-const { t, base, current } = Astro.props
+const { t, base, current, stars = null } = Astro.props
 const github = 'https://github.com/lazlanrafar/temuku'
 const links = [
-  { href: `${base}/#features`, label: t('nav.features') },
-  { href: `${base}/guide/install-the-hub/`, label: t('nav.guide'), id: 'guide' },
+  { href: `${base}/guide/getting-started/`, label: t('nav.guide'), id: 'guide' },
   { href: `${base}/reference/contract/`, label: t('nav.reference'), id: 'reference' },
 ]
+
+// Fetch star count once per build (cached on globalThis across pages); client script refreshes and caches it.
+const g = globalThis as { __temukuStars?: Promise<number | null> }
+const getStars = () =>
+  (g.__temukuStars ??= fetch('https://api.github.com/repos/lazlanrafar/temuku', {
+    headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'temuku-site' },
+    signal: AbortSignal.timeout(2500),
+  })
+    .then((r) => (r.ok ? (r.json() as Promise<{ stargazers_count?: number }>) : null))
+    .then((d) => (typeof d?.stargazers_count === 'number' ? d.stargazers_count : null))
+    .catch(() => null))
+
+const initialStars: number | null = stars ?? (await getStars())
+const formatStars = (n: number | null) => (n === null ? '' : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
 ---
 
 <div class="bar">
-  <a class="brand" href={`${base}/`}><img src="/favicon.svg" alt="" width="20" height="20" />Temuku</a>
-  <nav class="links">
+  <div class="brand-group">
+    <a class="brand" href={`${base}/`}>
+      <img src="/favicon.svg" alt="" width="20" height="20" />
+      <span>Temuku</span>
+    </a>
+  </div>
+  <nav class="links" aria-label="Main navigation">
     {links.map((l) => <a href={l.href} aria-current={l.id && l.id === current ? 'page' : undefined}>{l.label}</a>)}
   </nav>
   <div class="actions">
     <button type="button" class="icon-btn" data-theme-toggle aria-label={t('nav.theme')} title={t('nav.theme')}>
       <Icon name="sun" class="sun" size="1rem" /><Icon name="moon" class="moon" size="1rem" />
     </button>
-    <a class="btn ghost" href={github}><Icon name="github" size="1rem" /><span class="wide">{t('nav.github')}</span></a>
-    <a class="btn primary" href={`${base}/guide/install-the-hub/`}>{t('nav.start')}</a>
+    <a class="btn gh-btn" href={github} target="_blank" rel="noopener noreferrer">
+      <Icon name="github" size="0.9375rem" />
+      <span class="wide">{t('nav.github')}</span>
+      <span class="gh-stars" data-gh-stars hidden={initialStars === null}>
+        <Icon name="star" size="0.75rem" />
+        <span data-gh-stars-count>{formatStars(initialStars)}</span>
+      </span>
+    </a>
   </div>
 </div>
 
-<!-- Saved under the key the docs read, so the choice holds on every page. -->
+<!-- Synced theme toggle, header scroll state, and live GitHub star count (cached in sessionStorage). -->
 <script>
   for (const button of document.querySelectorAll<HTMLButtonElement>('[data-theme-toggle]')) {
     button.addEventListener('click', () => {
       const next = document.documentElement.dataset.theme === 'light' ? 'dark' : 'light'
       document.documentElement.dataset.theme = next
       localStorage.setItem('starlight-theme', next)
+      window.dispatchEvent(new CustomEvent('temuku-theme', { detail: next }))
     })
+  }
+
+  const header = document.querySelector<HTMLElement>('header.header')
+  if (header) {
+    const syncScroll = () => header.toggleAttribute('data-scrolled', window.scrollY > 4)
+    syncScroll()
+    window.addEventListener('scroll', syncScroll, { passive: true })
+  }
+
+  const formatStars = (n: number) => (n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
+  const applyStars = (count: number) => {
+    for (const badge of document.querySelectorAll<HTMLElement>('[data-gh-stars]')) {
+      const num = badge.querySelector<HTMLElement>('[data-gh-stars-count]')
+      if (num) num.textContent = formatStars(count)
+      badge.hidden = false
+    }
+  }
+
+  const cacheKey = 'temuku-gh-stars'
+  try {
+    const cached = JSON.parse(sessionStorage.getItem(cacheKey) || 'null') as { count: number; ts: number } | null
+    if (cached && Date.now() - cached.ts < 600_000) {
+      applyStars(cached.count)
+    } else {
+      fetch('https://api.github.com/repos/lazlanrafar/temuku', { headers: { Accept: 'application/vnd.github+json' } })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data: { stargazers_count?: number } | null) => {
+          if (typeof data?.stargazers_count === 'number') {
+            sessionStorage.setItem(cacheKey, JSON.stringify({ count: data.stargazers_count, ts: Date.now() }))
+            applyStars(data.stargazers_count)
+          }
+        })
+        .catch(() => {})
+    }
+  } catch {
+    // Ignore storage/network errors.
   }
 </script>
 
@@ -51,47 +114,86 @@ const links = [
     height: 100%;
     font-size: 0.875rem;
   }
-  .brand {
+  .brand-group {
     display: flex;
     align-items: center;
     gap: 0.5rem;
+    flex-shrink: 0;
+  }
+  .brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
     color: var(--c-ink);
-    font-size: 1rem;
+    font-size: 0.9375rem;
     font-weight: 600;
+    letter-spacing: -0.02em;
     text-decoration: none;
   }
   .links {
     display: flex;
+    align-items: center;
     gap: 1.25rem;
-    margin: 0 auto;
+    margin-left: 0.5rem;
   }
   .links a {
     color: var(--c-muted-ink);
+    font-size: 0.875rem;
+    font-weight: 400;
     text-decoration: none;
+    transition: color 0.15s ease;
   }
   .links a:hover,
   .links a[aria-current='page'] {
     color: var(--c-ink);
   }
+  .links a[aria-current='page'] {
+    font-weight: 500;
+  }
   .actions {
     display: flex;
     align-items: center;
     gap: 0.5rem;
+    margin-left: auto;
   }
-  /* .icon-btn of the hub: 32 px, 8 px corners. */
+  .gh-btn {
+    gap: 0.5rem;
+  }
+  .gh-stars {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    padding-left: 0.5rem;
+    border-left: 1px solid var(--c-line);
+    color: var(--c-muted-ink);
+    font-family: 'Geist Mono', ui-monospace, monospace;
+    font-size: 0.75rem;
+    font-variant-numeric: tabular-nums;
+  }
+  .gh-stars[hidden] {
+    display: none;
+  }
+  .gh-btn:hover .gh-stars {
+    color: var(--c-ink);
+  }
+  /* .icon-btn of the hub: 32 px desktop, 40 px mobile, 8 px corners. */
   .icon-btn {
     display: grid;
     place-items: center;
     width: 2rem;
     height: 2rem;
     border: 0;
-    border-radius: 8px;
+    border-radius: var(--r-box);
     background: transparent;
-    color: var(--c-ink);
+    color: var(--c-muted-ink);
     cursor: pointer;
+    transition:
+      background-color 0.15s ease,
+      color 0.15s ease;
   }
   .icon-btn:hover {
     background: var(--c-muted);
+    color: var(--c-ink);
   }
   :global([data-theme='light']) .sun,
   :global([data-theme='dark']) .moon {
@@ -102,8 +204,9 @@ const links = [
     .wide {
       display: none;
     }
-    .actions {
-      margin-left: auto;
+    .icon-btn {
+      width: 2.5rem;
+      height: 2.5rem;
     }
   }
 </style>

@@ -1,0 +1,11 @@
+*
+!README.md
+!docs
+!site
+!web/src/logos.ts
+site/node_modules
+site/dist
+site/.astro
+site/src/content/docs/guide
+site/src/content/docs/reference
+site/public/images
