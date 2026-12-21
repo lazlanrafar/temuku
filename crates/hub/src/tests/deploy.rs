@@ -570,6 +570,31 @@ async fn late_deploys_fail() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_deploy_that_replaced_nothing_stays_current() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = server(&hub).await;
+    let id = app_on(&hub, &server, "shop").await;
+    let mut ws = connect(addr, &token);
+    let first = ask(&hub, &id, json!({ "tag": "v1" })).await;
+    hear(&mut ws);
+    say(&mut ws, done(&first, true));
+    until(&hub, &id, "/current/id", first.clone()).await;
+    // The same spec again: the deployer keeps the container of the first one and answers that nothing was replaced.
+    let again = ask(&hub, &id, json!({ "tag": "v1" })).await;
+    hear(&mut ws);
+    say(&mut ws, done(&again, true));
+    until(&hub, &id, "/current/id", again.clone()).await;
+    // Its report still names the first job. That must not bring the first deploy back as what serves.
+    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "failing", "job": first }] }));
+    let seen = until(&hub, &id, "/status", "failing").await;
+    assert_eq!(seen["current"]["id"], json!(again), "{seen}");
+    // A rollback is a newer deploy of its own, so the deployer naming it moves the current one as usual.
+    say(&mut ws, json!({ "type": "apps", "apps": [{ "app": "p-shop", "status": "running", "job": again }] }));
+    until(&hub, &id, "/status", "running").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_hostile_deployer_reaches_only_its_own_server() {
     let hub = Hub::ready().await;
     let addr = listen(&hub).await;
