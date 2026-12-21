@@ -1130,6 +1130,15 @@ fn forget(conn: &Connection, app: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Whether deploy `ours` worked and came after deploy `named`.
+fn newer_success(conn: &Connection, ours: &str, named: &str) -> rusqlite::Result<bool> {
+    conn.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM deploys a, deploys b WHERE a.id = ?1 AND b.id = ?2 AND a.app_id = b.app_id
+           AND a.status = 'succeeded' AND a.kind IN ('deploy', 'rollback') AND (a.created_at, a.rowid) > (b.created_at, b.rowid))",
+    )?
+    .query_row(params![ours, named], |r| r.get(0))
+}
+
 /// What the deployer sees on its server. With `all` the list is complete, and an app that is missing from it is unknown, not gone.
 pub fn states(app: &App, server: &str, states: &[AppState], all: bool) -> Result<(), ApiError> {
     let conn = app.conn();
@@ -1151,7 +1160,12 @@ pub fn states(app: &App, server: &str, states: &[AppState], all: bool) -> Result
                 .optional()?,
             None => None,
         };
-        let current = current.or(row.current_id.clone());
+        // A deploy that found the same spec running replaced nothing, so the deployer still names the older one: a newer
+        // deploy that worked stays what serves for us, or the next refresh shows its changes as waiting again.
+        let current = match (current, &row.current_id) {
+            (Some(named), Some(ours)) if named != *ours && newer_success(&conn, ours, &named)? => Some(ours.clone()),
+            (named, _) => named.or(row.current_id.clone()),
+        };
         let exit_code = state.and_then(|s| s.exit_code).filter(|_| status == "stopped");
         // Shown in a command for the owner's shell, so only an address passes.
         let address = state.and_then(|s| s.address.clone()).filter(|a| a.parse::<std::net::IpAddr>().is_ok());
