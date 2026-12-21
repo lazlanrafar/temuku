@@ -11,6 +11,7 @@ mod db;
 mod deploy;
 mod deploy_api;
 mod deployer;
+mod domains;
 mod disk;
 mod github_app;
 mod live;

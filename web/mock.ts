@@ -94,6 +94,7 @@ const events: AlertEvent[] = process.env.EMPTY ? [] : [
   event(0, A!, 'app', 'app Shop / worker is down', 2.1, null, 'Shop / worker'),
   event(0, B!, 'cpu', 'CPU 96% used for 10 minutes (limit 90%). Largest: Shop / api', 5, 14),
   event(0, A!, 'app', 'app nightly-report is down', 25, null, 'nightly-report'),
+  event(0, A!, 'domain', 'shop / web: the certificate of shop.example.com ends on 2026-12-30 and was not renewed.', 30, 95, 'shop.example.com'),
   ...Array.from({ length: 170 }, (_, i) => event(i, [A!, B!, C!][i % 3]!, (['mem', 'cpu', 'offline', 'disk_soon'] as const)[i % 4]!, ['RAM 93% used (limit 90%). Largest: Shop / api, 1.4 GB', 'CPU 97% used for 10 minutes (limit 90%)', 'no report for 2 minutes', 'SSD full in about 6 days'][i % 4]!, 27 + i * 9, 4 + i * 7)),
   event(0, A!, 'disk', 'disk 87% used (limit 85%). Largest: shop_postgres-data', 700, null),
 ].sort((a, b) => b.opened_at - a.opened_at).map((e, i, all) => ({ ...e, id: `a${String(all.length - i).padStart(3, '0')}`, muted: i % 7 === 5 }))

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 /// Every row of every table that holds an id, with each id written as the rowid of the row it names. The same before and
 /// after means the same rows, the same values and the same links.
 /// Columns that migrations after the new ids add, which a hub of 1.0 never had.
-const LATER: &[&str] = &["domain_states", "addresses", "public_address"];
+const LATER: &[&str] = &["domain_states", "addresses", "public_address", "domain_watch"];
 
 fn rows(conn: &Connection) -> BTreeMap<String, Vec<String>> {
     let mut tables: Vec<&str> = db::INTEGER_IDS.iter().map(|(table, _, _)| *table).collect();

@@ -11,6 +11,7 @@ export const ALERTS: Record<AlertKind, [label: string, icon: IconName]> = {
   app: ['App down', 'coolify'],
   cron: ['Job failed', 'process'],
   backup: ['Backup failed', 'volume'],
+  domain: ['Domain', 'network'],
 }
 
 /** Minutes, as the hub takes them. */
