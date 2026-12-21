@@ -54,7 +54,7 @@ const items = [
   d('build_cache', 'build cache', 24.8, true), d('log', '/var/log/journal', 3.9), d('container', 'api-k8s0c4w', 0.3), d('folder', '/data/coolify/backups', 18.4), d('folder', '/home', 2.2),
 ]
 const summary = (id: string, name: string, over: Partial<ServerSummary>): ServerSummary => ({
-  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '1.3.1', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
+  id, name, status: 'online', last_seen: now(), created_at: now() - 9e6, agent_version: '1.3.2', outdated: false, cpu_pct: 24, mem_used: 4.4 * GB, mem_total: 7.75 * GB,
   disk_used: 74 * GB, disk_total: 193 * GB, top: { name: 'Shop / api', cpu_pct: 12.4, mem_bytes: 1420 * MB }, alerts: [], apps_down: [], disk_full_days: null, muted_until: null, thresholds: { ...thresholds }, ...over,
 })
 const empty = { cpu_pct: null, mem_used: null, mem_total: null, disk_used: null, disk_total: null, top: null, agent_version: null, last_seen: null }
@@ -94,6 +94,7 @@ const events: AlertEvent[] = process.env.EMPTY ? [] : [
   event(0, A!, 'app', 'app Shop / worker is down', 2.1, null, 'Shop / worker'),
   event(0, B!, 'cpu', 'CPU 96% used for 10 minutes (limit 90%). Largest: Shop / api', 5, 14),
   event(0, A!, 'app', 'app nightly-report is down', 25, null, 'nightly-report'),
+  event(0, A!, 'domain', 'shop / web: the certificate of shop.example.com ends on 2026-12-30 and was not renewed.', 30, 95, 'shop.example.com'),
   ...Array.from({ length: 170 }, (_, i) => event(i, [A!, B!, C!][i % 3]!, (['mem', 'cpu', 'offline', 'disk_soon'] as const)[i % 4]!, ['RAM 93% used (limit 90%). Largest: Shop / api, 1.4 GB', 'CPU 97% used for 10 minutes (limit 90%)', 'no report for 2 minutes', 'SSD full in about 6 days'][i % 4]!, 27 + i * 9, 4 + i * 7)),
   event(0, A!, 'disk', 'disk 87% used (limit 85%). Largest: shop_postgres-data', 700, null),
 ].sort((a, b) => b.opened_at - a.opened_at).map((e, i, all) => ({ ...e, id: `a${String(all.length - i).padStart(3, '0')}`, muted: i % 7 === 5 }))

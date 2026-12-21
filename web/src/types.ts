@@ -26,7 +26,7 @@ export type Report = {
 }
 export type Thresholds = { cpu: number; mem: number; disk: number; offline_secs: number }
 export type Status = 'pending' | 'online' | 'offline'
-export type AlertKind = 'cpu' | 'mem' | 'disk' | 'disk_soon' | 'offline' | 'app' | 'cron' | 'backup'
+export type AlertKind = 'cpu' | 'mem' | 'disk' | 'disk_soon' | 'offline' | 'app' | 'cron' | 'backup' | 'domain'
 export type ServerSummary = {
   id: string; name: string; status: Status; last_seen: number | null; created_at: number
   agent_version: string | null; outdated: boolean

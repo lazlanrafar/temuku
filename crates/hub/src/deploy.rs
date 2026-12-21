@@ -1149,7 +1149,10 @@ fn newer_success(conn: &Connection, ours: &str, named: &str) -> rusqlite::Result
 /// What the deployer sees on its server. With `all` the list is complete, and an app that is missing from it is unknown, not gone.
 pub fn states(app: &App, server: &str, states: &[AppState], all: bool) -> Result<(), ApiError> {
     let conn = app.conn();
-    for row in list(&conn, None, Some(server))? {
+    let (rows, now) = (list(&conn, None, Some(server))?, app.now());
+    let mut alerted = crate::domains::sweep(&conn, server, &rows.iter().flat_map(|r| &r.config.domains).collect::<Vec<_>>(), now)?;
+    let place = monitor::server(&conn, server)?;
+    for row in rows {
         let state = states.iter().find(|s| s.app == row.slug);
         let status = match state.map(|s| s.status) {
             Some(AppStatus::Running) => "running",
@@ -1178,6 +1181,7 @@ pub fn states(app: &App, server: &str, states: &[AppState], all: bool) -> Result
         let address = state.and_then(|s| s.address.clone()).filter(|a| a.parse::<std::net::IpAddr>().is_ok());
         // Only domains of the app, so that a deployer cannot put words on the page of another.
         let domains: Vec<DomainState> = state.map_or(vec![], |s| s.domains.iter().filter(|d| row.config.domains.contains(&d.domain)).cloned().collect());
+        alerted |= crate::domains::watch(&conn, &place, &row, &domains, now)?;
         if row.status != status || row.current_id != current || row.exit_code != exit_code || row.address != address || row.domain_states != domains {
             conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ?, exit_code = ?, address = ?, domain_states = ? WHERE id = ?")?
                 .execute(params![status, current, exit_code, address, monitor::to_json(&domains)?, row.id])?;
@@ -1187,6 +1191,9 @@ pub fn states(app: &App, server: &str, states: &[AppState], all: bool) -> Result
             }
             publish(app, &conn, &row.id)?;
         }
+    }
+    if alerted {
+        app.publish(&monitor::load_summary(&conn, place, now)?);
     }
     Ok(())
 }

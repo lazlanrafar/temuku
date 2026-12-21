@@ -551,6 +551,9 @@ ALTER TABLE deploy_apps ADD COLUMN domain_states TEXT NOT NULL DEFAULT '[]';
 -- The public addresses the deployer found on its server, and one the owner set that wins over them (behind NAT).
 ALTER TABLE deployers ADD COLUMN addresses TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE servers ADD COLUMN public_address TEXT NOT NULL DEFAULT '';
+","
+-- Each domain of an app that worked once, with the time it started to fail or 0, for the alerts of domains.
+ALTER TABLE deploy_apps ADD COLUMN domain_watch TEXT NOT NULL DEFAULT '{}';
 "];
 
 /// The migration after which `cuid_ids` runs.

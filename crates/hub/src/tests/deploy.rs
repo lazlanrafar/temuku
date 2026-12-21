@@ -655,6 +655,64 @@ async fn a_server_points_dns_at_the_addresses_its_deployer_found_or_the_one_set(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_domain_that_worked_alerts_when_it_breaks_or_its_certificate_is_not_renewed() {
+    let hub = Hub::ready().await;
+    let (server, _) = server(&hub).await;
+    let id = app_on(&hub, &server, "shop").await;
+    let t0 = now();
+    let report = |at: i64, state: &str, expires: Option<i64>| {
+        hub.clock(t0 + at);
+        let mut domain = json!({ "domain": "shop.example.com", "state": state, "checked": t0 + at });
+        if let Some(end) = expires {
+            domain["expires"] = json!(t0 + end);
+        }
+        let s = serde_json::from_value(json!({ "app": "p-shop", "status": "running", "domains": [domain] })).unwrap();
+        deploy::states(&hub.app, &server, &[s], false).unwrap();
+    };
+    let alerts = || -> Vec<(String, Option<String>, i64)> {
+        let conn = hub.app.conn();
+        let mut q = conn.prepare("SELECT message, CASE WHEN resolved_at IS NULL THEN NULL ELSE resolve_message END, resolve_state FROM alerts WHERE kind = 'domain' ORDER BY rowid").unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap().map(Result::unwrap).collect()
+    };
+    const DAY: i64 = 86_400;
+
+    // Waiting for its DNS record from the start: it never worked, so no alert.
+    report(0, "waiting", None);
+    report(700, "waiting", None);
+    assert!(alerts().is_empty(), "a new domain without its record yet");
+
+    report(800, "ready", Some(60 * DAY));
+    report(900, "waiting", None);
+    report(1400, "waiting", None);
+    assert!(alerts().is_empty(), "under 10 minutes passes");
+    report(1500, "waiting", None);
+    let open = alerts();
+    assert_eq!(open.len(), 1);
+    assert!(open[0].0.contains("shop.example.com no longer leads to this server"), "{open:?}");
+    report(1600, "waiting", None);
+    assert_eq!(alerts().len(), 1, "one alert while it stays broken");
+    report(1700, "ready", Some(60 * DAY));
+    assert!(alerts()[0].1.as_deref().is_some_and(|m| m.ends_with("shop.example.com works again.")));
+
+    // A certificate that was not renewed, and then was.
+    report(1800, "ready", Some(5 * DAY));
+    assert!(alerts()[1].0.contains("the certificate of shop.example.com ends on"), "{:?}", alerts());
+    report(1900, "issuing", None);
+    assert!(alerts()[1].1.is_none(), "a short failure leaves the alert as it is");
+    report(2000, "ready", Some(89 * DAY));
+    assert!(alerts()[1].1.as_deref().is_some_and(|m| m.ends_with("works again.")));
+
+    // A domain taken off the app ends its alert without a message.
+    report(2100, "ready", Some(5 * DAY));
+    assert_eq!(alerts().len(), 3);
+    hub.json("PATCH", &format!("/api/deploy/apps/{id}"), json!({ "domains": ["other.example.com"] })).await;
+    report(2200, "ready", Some(5 * DAY));
+    let gone = &alerts()[2];
+    assert_eq!((gone.1.as_deref(), gone.2), (Some(""), 2), "resolved, never told: {gone:?}");
+    hub.clock(0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_hostile_deployer_reaches_only_its_own_server() {
     let hub = Hub::ready().await;
     let addr = listen(&hub).await;
