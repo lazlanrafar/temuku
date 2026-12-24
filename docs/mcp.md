@@ -63,7 +63,7 @@ IDs match the web API (`app` is the app ID).
 | `get_app` | `app` | Config (`pre_deploy`, `command`, `restart`, `cron`), domains, env keys, refs, pending changes, active deploy, exit code |
 | `list_deploys` | `app` | Latest 20 deploys |
 | `get_deploy` | `deploy`, `wait?` | Waits up to 50 s for completion |
-| `get_backups` | `app?` | Admin backup settings (`set`, `repository`, `public_key`; never secrets). With managed Postgres `app`: schedule, retention, latest 10 runs, and `last_test` |
+| `get_backups` | `app?` | Admin backup settings (`set`, `repository`, `public_key`, and `hub`, the newest [backup of the hub's own data](deployer.md#hub-data); never secrets). With managed Postgres `app`: schedule, retention, latest 10 runs, and `last_test` |
 | `get_logs` | `app`, `lines?` | Max 500 lines / 64 KB. Env/file values of 6+ chars are replaced with `[hidden: KEY]` ([details](#values-in-logs)) |
 | `deploy_app` | `app`, `tag` | Queues deploy immediately; notes if pending config changes are included |
 | `rollback_app` | `app`, `deploy` | Rolls back to a prior deploy |

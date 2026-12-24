@@ -19,7 +19,7 @@ The name comes from Bali, where a *temuku* divides irrigation water across rice 
 - Visual project canvas for container apps, managed Postgres and Redis, and variable references between services.
 - Automatic HTTPS through Traefik (reusing an existing Traefik instance if present), health-checked cutovers, and instant rollbacks from local images.
 - GitHub Actions deploys with per-image tokens, scheduled cron jobs, and encrypted environment variables and config files.
-- Daily Postgres backups encrypted with age to a private GitHub repository, with automated weekly restore tests.
+- Daily backups of managed Postgres and the hub's own data, encrypted with age to a private GitHub repository. Postgres backups get a weekly restore test.
 - On-demand Docker cleanup that previews what will be removed and how much space it frees.
 
 ### Access and AI agents
@@ -171,9 +171,49 @@ curl -fsSL https://temuku.example.com/install.sh | sudo sh
 
 ### Backing up hub data
 
-Stop the hub and back up your data volume or `/var/lib/temuku` before upgrading, since older hub versions cannot read newer database schemas.
+Once you connect a repository under **Hub settings > Backups**, the hub backs up its own data every day after 03:00 UTC. It uploads `temuku.db` and `temuku.key`, both encrypted, and keeps the newest 14 days that worked. Details are in [docs/deployer.md](docs/deployer.md#hub-data).
+
+**Download the private key on the same page now and keep it offline.** Only that key opens the backups. The hub's own copy is lost together with the hub, and Temuku cannot recover it.
+
+The daily copy can be a day old. Also stop the hub and back up your data volume or `/var/lib/temuku` before upgrading, since older hub versions cannot read newer database schemas.
 
 If you deploy apps, include `temuku.key` alongside the database. Environment variables and files are encrypted with this key; without it they cannot be recovered, and the hub will never regenerate it. Anyone with both files can decrypt all secrets, so store backups securely. To store the key separately (for example, on a mounted secret), set `TEMUKU_KEY_FILE`.
+
+### Restore the hub on a new server
+
+You need [age](https://github.com/FiloSottile/age), access to the backup repository, and the private key you downloaded (`temuku-backup-key.txt`).
+
+1. In the backup repository, open the newest `backup/KEY8/hub/YYYY-MM-DD` release that has both files. Download `temuku.db.age` and `temuku.key.age`. If names contain a time (`temuku.HHMMSS.db.age`), take two files with the same time.
+2. Decrypt both:
+
+   ```sh
+   age -d -i temuku-backup-key.txt -o temuku.db temuku.db.age
+   age -d -i temuku-backup-key.txt -o temuku.key temuku.key.age
+   ```
+
+3. Make sure the old hub is stopped and stays stopped. Never run the old and the restored hub at the same time.
+4. [Install the hub](#install-the-hub) with the same version or a newer one and the same `TEMUKU_PUBLIC_URL`, but do not let it run yet. Its data folder must hold no other `temuku.db`, `temuku.db-wal`, or `temuku.db-shm`. Put both files there with mode `0600`, owned by the user the hub runs as.
+
+   Docker (user `65532`): create the container without starting it (`docker compose create` or `docker create`), then run:
+
+   ```sh
+   docker run --rm --volumes-from CONTAINER -v "$PWD:/from:ro" alpine \
+     install -m 600 -o 65532 -g 65532 /from/temuku.db /from/temuku.key /data/
+   ```
+
+   Native (user `temuku`): the installer starts an empty hub, so stop it and remove its database first. Run this only on the new server:
+
+   ```sh
+   sudo systemctl stop temuku-hub
+   sudo sh -c 'rm -f /var/lib/temuku/temuku.*'
+   sudo install -m 600 -o temuku -g temuku temuku.db temuku.key /var/lib/temuku/
+   ```
+
+   If you set `TEMUKU_KEY_FILE`, put the key at that path instead.
+5. Point DNS and your HTTPS proxy to the new server, then start the hub (`docker compose up -d`, `docker start CONTAINER`, or `sudo systemctl start temuku-hub`). Agents and deployers reconnect with the tokens they have.
+6. Sign in, check your servers and projects, then delete the decrypted `temuku.db` and `temuku.key` from the folder you worked in.
+
+This restores the hub only. For app databases, see [Restore and weekly tests](docs/deployer.md#restore-and-weekly-tests).
 
 ## Forgot the password
 
@@ -191,6 +231,7 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 - **CI tokens**: Scoped to one image, able to deploy any tag of that image (including older tags), rate-limited to 10 deploys per minute.
 - **Agent privileges**: Runs as root to read Docker stats and folder sizes. Its systemd unit blocks direct filesystem writes, though Docker socket access still implies root; the agent only sends read requests.
 - **Tokens and credentials**: Each server has a rotatable token. Processes are reported by name only, never with arguments. Passwords use argon2id; session, invite, and agent tokens are stored as SHA-256 hashes.
+- **Backups**: The hub uploads its database and key file only encrypted. Whoever has the downloaded private key and access to the repository can open every stored secret, so keep that key offline.
 - **Cookies and transport**: Over HTTPS, login cookies use the `__Host-` prefix (blocking sibling subdomain injection) and the hub sends HSTS.
 - **Release provenance**: Installers verify SHA-256 checksums for download integrity. Since v1.3.4 releases are built on the maintainer's computer, without signed provenance. Releases up to v1.3.3 were built by GitHub Actions; verify those with `gh attestation verify FILE --repo lazlanrafar/temuku`.
 - **Login rate limiting**: Failed logins are capped, with a separate bucket for browsers that signed in before so brute-force attacks cannot lock you out. From a new browser, restart the hub to reset counters.
