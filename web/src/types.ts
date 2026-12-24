@@ -74,6 +74,8 @@ export type BackupSettings = {
   key_downloaded_at: number | null; key_downloaded_by: string | null
   app: string | null // the slug of the GitHub App these settings made
   via_app: boolean // the repository is reached through that App, not a token
+  // The newest finished backup of the hub itself; null when none finished yet. message says why it failed, worked_at when one last worked.
+  hub: { at: number; ok: boolean; message: string; bytes: number; tag: string; worked_at: number | null } | null
 }
 export type GithubRepository = { full_name: string; private: boolean }
 export type AlertEvent = {
