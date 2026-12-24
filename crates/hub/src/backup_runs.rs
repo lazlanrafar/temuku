@@ -172,9 +172,12 @@ pub async fn run(app: Shared, plan: Plan) {
     let _ = app.blocking(move |app| finish(app, &id, &row, (&target, keep), result, &marks)).await;
 }
 
+/// Of a file of a release: id, name and whether it is uploaded.
+type Asset = (u64, String, bool);
+
 /// Finds or makes the release of the day: its id and its files. Every asset that an upload left unfinished is deleted,
 /// because GitHub keeps its name.
-pub fn day(app: &App, repository: &str, token: &str, tag: &str, about: &str) -> Result<(u64, Vec<(u64, String, bool)>), String> {
+pub fn day(app: &App, repository: &str, token: &str, tag: &str, about: &str) -> Result<(u64, Vec<Asset>), String> {
     let github = |method: &str, path: &str, body: Option<&Value>| (app.github)(method, &format!("/repos/{repository}{path}"), token, body);
     let (status, mut found) = github("GET", &format!("/releases/tags/{tag}"), None)?;
     if status == 404 {
@@ -225,8 +228,7 @@ fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, dat
     Ok((release, dumps, others))
 }
 
-/// Of a release: id, name and whether it is uploaded, for each file.
-fn assets_of(release: &Value) -> Vec<(u64, String, bool)> {
+fn assets_of(release: &Value) -> Vec<Asset> {
     release["assets"].as_array().into_iter().flatten().filter_map(|a| Some((a["id"].as_u64()?, a["name"].as_str()?.to_owned(), a["state"] == "uploaded"))).collect()
 }
 
