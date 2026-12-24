@@ -181,7 +181,7 @@ fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, dat
     let github = |method: &str, path: &str, body: Option<&Value>| (app.github)(method, &format!("/repos/{repository}{path}"), token, body);
     let (status, mut found) = github("GET", &format!("/releases/tags/{tag}"), None)?;
     if status == 404 {
-        let body = json!({ "tag_name": tag, "name": tag, "body": format!("Backup of {about} (UTC) by Temuku, encrypted with age."), "make_latest": "false" });
+        let body = json!({ "tag_name": tag, "name": tag, "body": format!("Backup of {about} (UTC) by Temuku, encrypted with age."), "make_latest": "true" });
         let (status, made) = github("POST", "/releases", Some(&body))?;
         found = match status {
             201 => made,

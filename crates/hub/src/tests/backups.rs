@@ -138,7 +138,10 @@ fn fake_github(gh: Arc<std::sync::Mutex<Gh>>) -> crate::backups::GitHub {
                 (200, g.tags.iter().filter(|t| t.starts_with(&prefix)).map(|t| json!({ "ref": format!("refs/tags/{t}") })).collect())
             }
             "POST" if path == "/releases" => {
-                let tag = body.unwrap()["tag_name"].as_str().unwrap().to_owned();
+                let body = body.unwrap();
+                // The front page of the repository shows only the release marked latest.
+                assert_eq!(body["make_latest"], "true");
+                let tag = body["tag_name"].as_str().unwrap().to_owned();
                 g.next += 1;
                 let made = (g.next, tag.clone(), vec![]);
                 let answer = shown(&made);
