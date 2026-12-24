@@ -1,0 +1,7 @@
+node_modules/
+dist/
+.astro/
+# Made by scripts/sync.ts from README.md and docs/.
+src/content/docs/guide/
+src/content/docs/reference/
+public/images/

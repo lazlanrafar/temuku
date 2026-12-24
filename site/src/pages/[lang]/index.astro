@@ -1,0 +1,11 @@
+---
+// The landing page of every language besides English, one per file in src/content/i18n.
+import Landing from '../../components/Landing.astro'
+
+export function getStaticPaths() {
+  const langs = Object.keys(import.meta.glob('../../content/i18n/*.json')).map((path) => path.split('/').pop()!.slice(0, -5))
+  return langs.filter((lang) => lang !== 'en').map((lang) => ({ params: { lang } }))
+}
+---
+
+<Landing lang={Astro.params.lang!} />

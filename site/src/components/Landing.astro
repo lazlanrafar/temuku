@@ -1,0 +1,924 @@
+---
+// The landing page of each language. Structural rhythm inspired by railway.com, tokens & look from web/DESIGN.md.
+// Zero raw <img> screenshots: product previews are interactive HTML/CSS/SVG views of the Temuku hub.
+import { Icon } from '@astrojs/starlight/components'
+import { LOGOS } from '../../../web/src/logos'
+import Nav from './Nav.astro'
+import '../styles/landing.css'
+
+const files = import.meta.glob<Record<string, string>>('../content/i18n/*.json', { eager: true, import: 'default' })
+const all = Object.fromEntries(Object.entries(files).map(([path, t]) => [path.split('/').pop()!.slice(0, -5), t]))
+const { lang } = Astro.props as { lang: string }
+const t = (key: string) => all[lang]?.[key] ?? all.en![key]!
+const base = lang === 'en' ? '' : `/${lang}`
+const github = 'https://github.com/lazlanrafar/temuku'
+
+const g = globalThis as { __temukuStars?: Promise<number | null> }
+const stars = await (g.__temukuStars ??= fetch('https://api.github.com/repos/lazlanrafar/temuku', {
+  headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'temuku-site' },
+  signal: AbortSignal.timeout(2500),
+})
+  .then((r) => (r.ok ? (r.json() as Promise<{ stargazers_count?: number }>) : null))
+  .then((d) => (typeof d?.stargazers_count === 'number' ? d.stargazers_count : null))
+  .catch(() => null))
+const formatStars = (n: number | null) => (n === null ? '' : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
+
+const heroTabs = [
+  { id: 'canvas', icon: 'puzzle' },
+  { id: 'watch', icon: 'laptop' },
+  { id: 'agents', icon: 'rocket' },
+] as const
+
+const installCommands = [
+  { id: 'docker', label: 'Docker', cmd: 'TEMUKU_PUBLIC_URL=https://temuku.example.com docker compose up -d' },
+  { id: 'ubuntu', label: 'Ubuntu', cmd: 'curl -fsSL https://github.com/lazlanrafar/temuku/releases/latest/download/install-hub.sh | sudo sh -s -- --url https://temuku.example.com' },
+  { id: 'caddy', label: 'Caddy', cmd: 'temuku.example.com { encode zstd gzip; reverse_proxy 127.0.0.1:8090 }' },
+] as const
+
+const siteUrl = (Astro.site?.toString() || 'https://temuku.dev').replace(/\/$/, '')
+const canonicalUrl = `${siteUrl}${base}/`
+const ogImage = `${siteUrl}/images/servers.jpg`
+const seoTitle = 'Temuku: Lightweight Self-Hosted Linux Server Monitor & Docker Deployer'
+const seoDescription =
+  'Open-source, MIT-licensed Linux server monitor and Docker deployer in Rust. 2 MB agent, 13 MB hub for 50 servers, 0.9 s zero-downtime deploys, managed Postgres/Redis, and MCP.'
+
+const faqs = [
+  {
+    q: 'Is Temuku free and open source?',
+    a: 'Yes. Temuku is MIT licensed and 100% self-hosted on your own Linux servers, with no SaaS account, telemetry lock-in, or per-server fees.',
+  },
+  {
+    q: 'How much RAM and CPU does Temuku use?',
+    a: 'In measured tests, the monitoring agent uses about 2 MB of RAM and 0.1% of one core, a hub watching 50 servers uses 13 MB of RAM, and the optional deployer idles at 1.7 MB.',
+  },
+  {
+    q: 'Can I use Temuku for monitoring only without installing the deployer?',
+    a: 'Yes. The monitoring agent is read-only, opens no inbound ports, and does not require Docker. You only install the separate deployer daemon on servers where you want container deployments.',
+  },
+  {
+    q: 'How do AI agents connect to Temuku safely?',
+    a: 'Claude Code, Codex, and Claude web/mobile connect over MCP or OAuth with per-server scopes. Environment secrets are never exposed via MCP, container logs are scrubbed before leaving the hub, and config changes require admin approval.',
+  },
+] as const
+
+const jsonLd = {
+  '@context': 'https://schema.org',
+  '@graph': [
+    {
+      '@type': 'WebSite',
+      name: 'Temuku',
+      url: `${siteUrl}/`,
+      description: seoDescription,
+    },
+    {
+      '@type': 'SoftwareApplication',
+      name: 'Temuku',
+      applicationCategory: 'DeveloperApplication',
+      operatingSystem: 'Linux',
+      url: canonicalUrl,
+      codeRepository: github,
+      license: 'https://opensource.org/licenses/MIT',
+      isAccessibleForFree: true,
+      description: seoDescription,
+      image: ogImage,
+      offers: {
+        '@type': 'Offer',
+        price: '0',
+        priceCurrency: 'USD',
+      },
+      sameAs: [github],
+    },
+    {
+      '@type': 'FAQPage',
+      mainEntity: faqs.map((item) => ({
+        '@type': 'Question',
+        name: item.q,
+        acceptedAnswer: {
+          '@type': 'Answer',
+          text: item.a,
+        },
+      })),
+    },
+  ],
+}
+---
+
+<html lang={lang} data-theme="dark">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{seoTitle}</title>
+    <meta name="description" content={seoDescription} />
+    <link rel="canonical" href={canonicalUrl} />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <meta name="theme-color" content="#000000" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Temuku" />
+    <meta property="og:title" content={seoTitle} />
+    <meta property="og:description" content={seoDescription} />
+    <meta property="og:url" content={canonicalUrl} />
+    <meta property="og:image" content={ogImage} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={seoTitle} />
+    <meta name="twitter:description" content={seoDescription} />
+    <meta name="twitter:image" content={ogImage} />
+    <script type="application/ld+json" set:html={JSON.stringify(jsonLd)} />
+    <!-- The theme the docs saved, else the system's; before the first paint. -->
+    <script is:inline>
+      const saved = localStorage.getItem('starlight-theme')
+      const light = saved === 'light' || ((!saved || saved === 'auto') && matchMedia('(prefers-color-scheme: light)').matches)
+      document.documentElement.dataset.theme = light ? 'light' : 'dark'
+    </script>
+  </head>
+  <body>
+    <header class="nav"><Nav t={t} base={base} stars={stars} /></header>
+
+    <main>
+      <!-- Hero -->
+      <section class="hero">
+        <div class="hero-copy">
+          <h1>{t('landing.title')}</h1>
+          <p class="lead">{t('landing.tagline')}</p>
+          <div class="row">
+            <a class="btn primary" href={`${base}/guide/getting-started/`}>
+              {t('landing.docs')}
+              <Icon name="right-arrow" size="1rem" />
+            </a>
+            <a class="btn gh-hero-btn" href={github} target="_blank" rel="noopener noreferrer">
+              <Icon name="github" size="1rem" />
+              <span>{t('landing.github')}</span>
+              <span class="gh-stars" data-gh-stars hidden={stars === null}>
+                <Icon name="star" size="0.75rem" />
+                <span data-gh-stars-count>{formatStars(stars)}</span>
+              </span>
+            </a>
+          </div>
+        </div>
+
+        <!-- Interactive Hub Preview -->
+        <div class="stage">
+          <div class="app-window">
+            <div class="app-chrome">
+              <div class="chrome-left">
+                <span class="crumb">sg-prod-01</span>
+                <span class="crumb-sep">/</span>
+                <span class="crumb active" data-chrome-title>shop</span>
+              </div>
+              <div class="chrome-right">
+                <span class="live-chip"><span class="pulse-dot" aria-hidden="true"></span>1s live</span>
+              </div>
+            </div>
+
+            <!-- View 1: Real Project Canvas (matches project-canvas.svelte) -->
+            <div class="app-body view-canvas dots" data-panel="canvas">
+              <svg class="canvas-lines" viewBox="0 0 760 290" fill="none" aria-hidden="true">
+                <defs>
+                  <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" orient="auto">
+                    <path d="M0 0L8 4L0 8z" class="arrow-fill" />
+                  </marker>
+                </defs>
+                <path class="connector flow" d="M 292 140 C 350 140, 360 76, 424 76" marker-end="url(#arrow)" />
+                <path class="connector flow delay" d="M 292 156 C 350 156, 360 218, 424 218" marker-end="url(#arrow)" />
+              </svg>
+
+              <div class="canvas-col">
+                <div class="node-wrap">
+                  <div class="hub-card">
+                    <div class="hub-card-top">
+                      <span class="hub-ico">
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill={LOGOS.docker!.color ?? 'currentColor'} role="img" aria-label={LOGOS.docker!.title}>
+                          <path d={LOGOS.docker!.d} />
+                        </svg>
+                      </span>
+                      <div class="hub-titles">
+                        <strong>shop-api</strong>
+                        <span class="hub-domain">shop.example.com</span>
+                      </div>
+                      <span class="hub-tag s2">Edited</span>
+                    </div>
+                    <div class="hub-card-foot">
+                      <span class="hub-state"><i class="st-dot ok"></i>Running · 14m ago</span>
+                      <span class="hub-changes">1 change</span>
+                    </div>
+                  </div>
+                  <div class="hub-vol">
+                    <Icon name="document" size="0.875rem" />
+                    <span>uploads</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="canvas-col">
+                <div class="node-wrap">
+                  <div class="hub-card dashed">
+                    <div class="hub-card-top">
+                      <span class="hub-ico">
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill={LOGOS.postgresql!.color ?? 'currentColor'} role="img" aria-label={LOGOS.postgresql!.title}>
+                          <path d={LOGOS.postgresql!.d} />
+                        </svg>
+                      </span>
+                      <div class="hub-titles">
+                        <strong>postgres</strong>
+                        <span class="hub-sub">from infrastructure</span>
+                      </div>
+                    </div>
+                    <div class="hub-card-foot">
+                      <span class="hub-sub-xs">Shared project. Open it to change this service.</span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="node-wrap">
+                  <div class="hub-card dashed">
+                    <div class="hub-card-top">
+                      <span class="hub-ico">
+                        <svg viewBox="0 0 24 24" width="20" height="20" fill={LOGOS.redis!.color ?? 'currentColor'} role="img" aria-label={LOGOS.redis!.title}>
+                          <path d={LOGOS.redis!.d} />
+                        </svg>
+                      </span>
+                      <div class="hub-titles">
+                        <strong>redis</strong>
+                        <span class="hub-sub">from infrastructure</span>
+                      </div>
+                    </div>
+                    <div class="hub-card-foot">
+                      <span class="hub-sub-xs">Shared project. Open it to change this service.</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="canvas-tools" aria-hidden="true">
+                <span class="tool-btn">+</span>
+                <span class="tool-btn">−</span>
+                <span class="tool-btn">⊡</span>
+              </div>
+            </div>
+
+            <!-- View 2: Real Server Cards (matches server-card.svelte + ring.svelte + sparkline.svelte) -->
+            <div class="app-body view-watch" data-panel="watch" hidden>
+              <div class="server-cards">
+                <div class="srv-card">
+                  <div class="srv-head">
+                    <span class="hub-ico"><Icon name="laptop" size="1rem" /></span>
+                    <div>
+                      <strong>sg-prod-01</strong>
+                      <span class="hub-state"><i class="st-dot ok"></i>Online · 14 containers</span>
+                    </div>
+                  </div>
+                  <dl class="rings-grid">
+                    <div class="ring-col" data-live-ring="24">
+                      <dt>CPU</dt>
+                      <dd class="ring-wrap">
+                        <svg viewBox="0 0 100 100" fill="none" stroke-width="8" aria-hidden="true">
+                          <circle cx="50" cy="50" r="43" class="ring-track" />
+                          <circle cx="50" cy="50" r="43" class="ring-val" pathLength="100" stroke-dasharray="24 100" transform="rotate(-90 50 50)" />
+                          <path d="M50 1v12" class="ring-limit" stroke-width="2" transform="rotate(324 50 50)" />
+                        </svg>
+                        <span class="ring-num"><strong>24%</strong><small>used</small></span>
+                      </dd>
+                      <dd class="ring-left">76% left</dd>
+                      <dd class="ring-size">4 cores</dd>
+                    </div>
+                    <div class="ring-col" data-live-ring="61">
+                      <dt>RAM</dt>
+                      <dd class="ring-wrap">
+                        <svg viewBox="0 0 100 100" fill="none" stroke-width="8" aria-hidden="true">
+                          <circle cx="50" cy="50" r="43" class="ring-track" />
+                          <circle cx="50" cy="50" r="43" class="ring-val" pathLength="100" stroke-dasharray="61 100" transform="rotate(-90 50 50)" />
+                          <path d="M50 1v12" class="ring-limit" stroke-width="2" transform="rotate(324 50 50)" />
+                        </svg>
+                        <span class="ring-num"><strong>61%</strong><small>used</small></span>
+                      </dd>
+                      <dd class="ring-left">39% left</dd>
+                      <dd class="ring-size">3.1 GB free</dd>
+                    </div>
+                    <div class="ring-col">
+                      <dt>SSD</dt>
+                      <dd class="ring-wrap">
+                        <svg viewBox="0 0 100 100" fill="none" stroke-width="8" aria-hidden="true">
+                          <circle cx="50" cy="50" r="43" class="ring-track" />
+                          <circle cx="50" cy="50" r="43" class="ring-val" pathLength="100" stroke-dasharray="48 100" transform="rotate(-90 50 50)" />
+                          <path d="M50 1v12" class="ring-limit" stroke-width="2" transform="rotate(306 50 50)" />
+                        </svg>
+                        <span class="ring-num"><strong>48%</strong><small>used</small></span>
+                      </dd>
+                      <dd class="ring-left">52% left</dd>
+                      <dd class="ring-size">41 GB free</dd>
+                    </div>
+                  </dl>
+                  <div class="spark-box">
+                    <div class="spark-meta"><span>CPU, last 24 hours</span><span>highest 42%</span></div>
+                    <svg class="spark-svg" viewBox="0 0 120 100" preserveAspectRatio="none" fill="none" aria-hidden="true">
+                      <path d="M0 78 L12 72 L24 76 L36 62 L48 68 L60 58 L72 64 L84 74 L96 66 L108 72 L120 76" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
+                    </svg>
+                  </div>
+                  <div class="srv-foot">
+                    <span class="srv-foot-label">Largest user</span>
+                    <strong>postgres</strong>
+                    <span class="srv-foot-mem">1.4 GB RAM</span>
+                  </div>
+                </div>
+
+                <div class="srv-card">
+                  <div class="srv-head">
+                    <span class="hub-ico"><Icon name="laptop" size="1rem" /></span>
+                    <div>
+                      <strong>eu-api-02</strong>
+                      <span class="hub-state"><i class="st-dot ok"></i>Online · 9 containers</span>
+                    </div>
+                  </div>
+                  <dl class="rings-grid">
+                    <div class="ring-col" data-live-ring="18">
+                      <dt>CPU</dt>
+                      <dd class="ring-wrap">
+                        <svg viewBox="0 0 100 100" fill="none" stroke-width="8" aria-hidden="true">
+                          <circle cx="50" cy="50" r="43" class="ring-track" />
+                          <circle cx="50" cy="50" r="43" class="ring-val" pathLength="100" stroke-dasharray="18 100" transform="rotate(-90 50 50)" />
+                          <path d="M50 1v12" class="ring-limit" stroke-width="2" transform="rotate(324 50 50)" />
+                        </svg>
+                        <span class="ring-num"><strong>18%</strong><small>used</small></span>
+                      </dd>
+                      <dd class="ring-left">82% left</dd>
+                      <dd class="ring-size">2 cores</dd>
+                    </div>
+                    <div class="ring-col" data-live-ring="44">
+                      <dt>RAM</dt>
+                      <dd class="ring-wrap">
+                        <svg viewBox="0 0 100 100" fill="none" stroke-width="8" aria-hidden="true">
+                          <circle cx="50" cy="50" r="43" class="ring-track" />
+                          <circle cx="50" cy="50" r="43" class="ring-val" pathLength="100" stroke-dasharray="44 100" transform="rotate(-90 50 50)" />
+                          <path d="M50 1v12" class="ring-limit" stroke-width="2" transform="rotate(324 50 50)" />
+                        </svg>
+                        <span class="ring-num"><strong>44%</strong><small>used</small></span>
+                      </dd>
+                      <dd class="ring-left">56% left</dd>
+                      <dd class="ring-size">2.2 GB free</dd>
+                    </div>
+                    <div class="ring-col">
+                      <dt>SSD</dt>
+                      <dd class="ring-wrap">
+                        <svg viewBox="0 0 100 100" fill="none" stroke-width="8" aria-hidden="true">
+                          <circle cx="50" cy="50" r="43" class="ring-track" />
+                          <circle cx="50" cy="50" r="43" class="ring-val warn" pathLength="100" stroke-dasharray="79 100" transform="rotate(-90 50 50)" />
+                          <path d="M50 1v12" class="ring-limit" stroke-width="2" transform="rotate(306 50 50)" />
+                        </svg>
+                        <span class="ring-num warn"><strong>79%</strong><small>used</small></span>
+                      </dd>
+                      <dd class="ring-left">21% left</dd>
+                      <dd class="ring-size">8.4 GB free</dd>
+                    </div>
+                  </dl>
+                  <div class="spark-box">
+                    <div class="spark-meta"><span>CPU, last 24 hours</span><span>highest 31%</span></div>
+                    <svg class="spark-svg" viewBox="0 0 120 100" preserveAspectRatio="none" fill="none" aria-hidden="true">
+                      <path d="M0 84 L15 80 L30 82 L45 70 L60 76 L75 79 L90 74 L105 81 L120 82" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" vector-effect="non-scaling-stroke" />
+                    </svg>
+                  </div>
+                  <div class="srv-foot">
+                    <span class="srv-foot-label">Largest user</span>
+                    <strong>shop-api</strong>
+                    <span class="srv-foot-mem">412 MB RAM</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- View 3: MCP AI Agent Proposal -->
+            <div class="app-body view-agents" data-panel="agents" hidden>
+              <div class="proposal-card">
+                <div class="prop-head">
+                  <div>
+                    <span class="chip-sm">propose_change</span>
+                    <strong>shop / shop-api</strong>
+                  </div>
+                  <span class="mono-sub">via Claude Code · awaiting admin</span>
+                </div>
+                <p class="prop-quote">“Memory usage hit 88% during nightly batch imports. Raising the container cap to 1024 MB.”</p>
+                <div class="prop-diff">
+                  <div class="diff-row"><code>memory_mb</code><span class="diff-old">512</span><span>→</span><span class="diff-new">1024</span></div>
+                  <div class="diff-row"><code>env:DATABASE_URL</code><span class="mono-sub">[hidden · never sent to MCP]</span></div>
+                </div>
+                <div class="prop-actions">
+                  <button type="button" class="btn primary sm" data-demo-approve>Approve change</button>
+                  <span class="mono-sub" data-demo-status>Changes wait until an admin approves</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="tabs" role="tablist" aria-label="Product preview">
+            {
+              heroTabs.map((tab, i) => (
+                <button role="tab" type="button" data-tab={tab.id} aria-selected={i === 0 ? 'true' : 'false'}>
+                  <Icon name={tab.icon} size="0.875rem" />
+                  {t(`landing.tab.${tab.id}`)}
+                </button>
+              ))
+            }
+          </div>
+        </div>
+      </section>
+
+      <!-- Vertical Timeline Rail -->
+      <div class="rail" id="features" data-rail>
+        <div class="rail-progress" data-rail-progress aria-hidden="true"></div>
+
+        <!-- Pillar 1: Watch -->
+        <section class="step surface">
+          <span class="node" aria-hidden="true"></span>
+          <div class="step-head">
+            <span class="section-kicker">{t('landing.watch.chip')}</span>
+            <h2>{t('landing.watch.title')}</h2>
+            <p class="lead">{t('landing.watch.text')}</p>
+            <a class="more" href={`${base}/guide/alerts/`}>Read monitoring &amp; alerts guide <Icon name="right-arrow" size="0.875rem" /></a>
+          </div>
+
+          <!-- Real Chart + StorageBar (matches chart.svelte + plot.svelte + storage-bar.svelte) -->
+          <div class="telemetry-grid">
+            <div class="chart-box">
+              <div class="chart-head">
+                <div class="chart-title-row">
+                  <strong>CPU</strong>
+                  <span class="limit-legend"><i class="limit-dash"></i>90% limit</span>
+                </div>
+                <div class="chart-val-row">
+                  <span class="chart-big">24%</span>
+                  <span class="mono-sub">Just now</span>
+                </div>
+              </div>
+              <dl class="chart-stats">
+                <div><dt>Average</dt><dd>21%</dd></div>
+                <div><dt>Highest</dt><dd>42%</dd></div>
+                <div><dt>Lowest</dt><dd>11%</dd></div>
+              </dl>
+              <svg class="wave-chart" viewBox="0 0 480 120" fill="none" aria-hidden="true">
+                <defs>
+                  <linearGradient id="area-fill" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stop-color="var(--c-primary)" stop-opacity="0.16" />
+                    <stop offset="100%" stop-color="var(--c-primary)" stop-opacity="0" />
+                  </linearGradient>
+                </defs>
+                <line x1="0" y1="20" x2="480" y2="20" class="limit-line" />
+                <line x1="0" y1="50" x2="480" y2="50" class="grid-line" />
+                <line x1="0" y1="80" x2="480" y2="80" class="grid-line" />
+                <line x1="0" y1="110" x2="480" y2="110" class="grid-line" />
+                <path d="M0 88 L40 84 L80 76 L120 80 L160 66 L200 72 L240 58 L280 68 L320 74 L360 64 L400 70 L440 76 L480 72 L480 120 L0 120 Z" fill="url(#area-fill)" />
+                <path class="chart-path primary" d="M0 88 L40 84 L80 76 L120 80 L160 66 L200 72 L240 58 L280 68 L320 74 L360 64 L400 70 L440 76 L480 72" />
+                <circle cx="480" cy="72" r="3.5" class="chart-dot" />
+              </svg>
+            </div>
+
+            <div class="disk-box">
+              <div class="box-top">
+                <strong>SSD</strong>
+                <span class="mono-sub">41 days until full</span>
+              </div>
+              <div class="seg-bar" aria-hidden="true">
+                <span class="seg-cell" style="flex: 18.4 1 0"><i style="opacity: 1"></i></span>
+                <span class="seg-cell" style="flex: 12.9 1 0"><i style="opacity: 0.74"></i></span>
+                <span class="seg-cell" style="flex: 7.2 1 0"><i style="opacity: 0.54"></i></span>
+                <span class="seg-cell" style="flex: 4.6 1 0"><i style="opacity: 0.25"></i></span>
+                <span class="seg-cell rest" style="flex: 37 1 0"><i></i></span>
+              </div>
+              <ul class="storage-tiles">
+                <li>
+                  <span class="st-swatch"><i style="opacity: 1"></i></span>
+                  <div><span class="st-lbl">Docker volumes</span><span class="st-val"><strong>18.4 GB</strong><span>23%</span></span></div>
+                </li>
+                <li>
+                  <span class="st-swatch"><i style="opacity: 0.74"></i></span>
+                  <div><span class="st-lbl">Docker images</span><span class="st-val"><strong>12.9 GB</strong><span>16%</span></span></div>
+                </li>
+                <li>
+                  <span class="st-swatch"><i style="opacity: 0.54"></i></span>
+                  <div><span class="st-lbl">Build cache</span><span class="st-val"><strong>7.2 GB</strong><span>9%</span></span></div>
+                </li>
+                <li>
+                  <span class="st-swatch"><i style="opacity: 0.25"></i></span>
+                  <div><span class="st-lbl">Logs</span><span class="st-val"><strong>4.6 GB</strong><span>6%</span></span></div>
+                </li>
+              </ul>
+            </div>
+          </div>
+
+          <ul class="features-grid">
+            <li>
+              <Icon name="laptop" size="1.125rem" />
+              <strong>{t('landing.watch.1.title')}</strong>
+              <span>{t('landing.watch.1.text')}</span>
+            </li>
+            <li>
+              <Icon name="document" size="1.125rem" />
+              <strong>{t('landing.watch.2.title')}</strong>
+              <span>{t('landing.watch.2.text')}</span>
+            </li>
+            <li>
+              <Icon name="warning" size="1.125rem" />
+              <strong>{t('landing.watch.3.title')}</strong>
+              <span>{t('landing.watch.3.text')}</span>
+            </li>
+          </ul>
+        </section>
+
+        <!-- Pillar 2: Deploy -->
+        <section class="step">
+          <span class="node" aria-hidden="true"></span>
+          <span class="section-kicker">{t('landing.deploy.chip')}</span>
+          <div class="split">
+            <div>
+              <h2>{t('landing.deploy.title')}</h2>
+              <p class="lead">{t('landing.deploy.text')}</p>
+              <a class="more" href={`${base}/reference/deployer/`}>Read deployer reference <Icon name="right-arrow" size="0.875rem" /></a>
+              <ul class="features">
+                <li>
+                  <Icon name="approve-check-circle" size="1.125rem" />
+                  <div>
+                    <strong>{t('landing.deploy.1.title')}</strong>
+                    <span>{t('landing.deploy.1.text')}</span>
+                  </div>
+                </li>
+                <li>
+                  <Icon name="external" size="1.125rem" />
+                  <div>
+                    <strong>{t('landing.deploy.2.title')}</strong>
+                    <span>{t('landing.deploy.2.text')}</span>
+                  </div>
+                </li>
+                <li>
+                  <Icon name="download" size="1.125rem" />
+                  <div>
+                    <strong>{t('landing.deploy.3.title')}</strong>
+                    <span>{t('landing.deploy.3.text')}</span>
+                  </div>
+                </li>
+              </ul>
+            </div>
+
+            <div class="pipeline-card">
+              <div class="box-top">
+                <strong>Zero-downtime rollout</strong>
+                <span class="status-pill ok"><span class="pulse-dot" aria-hidden="true"></span>0.9 s · 0 dropped</span>
+              </div>
+              <ol class="pipe-steps" data-pipe>
+                <li class="pipe-step active">
+                  <span class="pipe-dot"></span>
+                  <div>
+                    <strong>Pulling digest</strong>
+                    <span class="mono-sub">sha256:9f84c2… verified against TEMUKU_IMAGES</span>
+                  </div>
+                  <span class="mono-val">0.3 s</span>
+                </li>
+                <li class="pipe-step">
+                  <span class="pipe-dot"></span>
+                  <div>
+                    <strong>Health check</strong>
+                    <span class="mono-sub">GET /healthz → 200 OK (2/2 consecutive)</span>
+                  </div>
+                  <span class="mono-val">0.4 s</span>
+                </li>
+                <li class="pipe-step">
+                  <span class="pipe-dot"></span>
+                  <div>
+                    <strong>Switching Traefik</strong>
+                    <span class="mono-sub">Atomic route file confirmed on :80 &amp; :443</span>
+                  </div>
+                  <span class="mono-val">0.2 s</span>
+                </li>
+                <li class="pipe-step">
+                  <span class="pipe-dot"></span>
+                  <div>
+                    <strong>Draining previous version</strong>
+                    <span class="mono-sub">Image retained locally for instant rollback</span>
+                  </div>
+                  <span class="mono-val">done</span>
+                </li>
+              </ol>
+              <div class="backup-strip">
+                <Icon name="seti:lock" size="0.875rem" />
+                <span>Daily Postgres dumps encrypted with <code>age</code> to private GitHub Releases</span>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Pillar 3: People & Agents -->
+        <section class="step surface">
+          <span class="node" aria-hidden="true"></span>
+          <span class="section-kicker">{t('landing.people.chip')}</span>
+          <div class="split">
+            <div>
+              <h2>{t('landing.people.title')}</h2>
+              <p class="lead">{t('landing.people.text')}</p>
+              <a class="more" href={`${base}/reference/mcp/`}>Read MCP &amp; OAuth reference <Icon name="right-arrow" size="0.875rem" /></a>
+              <ul class="features">
+                <li>
+                  <Icon name="seti:lock" size="1.125rem" />
+                  <div>
+                    <strong>{t('landing.people.1.title')}</strong>
+                    <span>{t('landing.people.1.text')}</span>
+                  </div>
+                </li>
+                <li>
+                  <Icon name="puzzle" size="1.125rem" />
+                  <div>
+                    <strong>{t('landing.people.2.title')}</strong>
+                    <span>{t('landing.people.2.text')}</span>
+                  </div>
+                </li>
+              </ul>
+            </div>
+
+            <div class="mcp-card">
+              <div class="box-top">
+                <strong>MCP log redaction</strong>
+                <span class="mono-sub">POST /mcp · read + logs + propose</span>
+              </div>
+              <div class="log-stream">
+                <div class="log-line"><span class="log-ts">15:42:01</span><span>INFO connected to postgres:5432</span></div>
+                <div class="log-line"><span class="log-ts">15:42:02</span><span>AUTH token=<mark class="redact">[hidden: API_SECRET]</mark></span></div>
+                <div class="log-line"><span class="log-ts">15:42:04</span><span class="untrusted-tag">[untrusted 4819]</span><span>GET /checkout 200 14ms</span></div>
+                <div class="log-line"><span class="log-ts">15:42:05</span><span class="ok-text">✓ proposal queued for admin review</span></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <!-- Measured Footprint (3 real measured numbers from README) -->
+      <section class="band center">
+        <h2>{t('landing.measured.title')}</h2>
+        <p class="lead">{t('landing.measured.text')}</p>
+        <div class="board">
+          <div class="tile-stat">
+            <span class="tile-k">AGENT RAM</span>
+            <strong class="tile-v">2 MB</strong>
+            <span class="tile-s">{t('landing.measured.agent')}</span>
+          </div>
+          <div class="tile-stat">
+            <span class="tile-k">HUB RAM</span>
+            <strong class="tile-v">13 MB</strong>
+            <span class="tile-s">{t('landing.measured.hub')}</span>
+          </div>
+          <div class="tile-stat">
+            <span class="tile-k">DEPLOY SWITCH</span>
+            <strong class="tile-v">0.9 s</strong>
+            <span class="tile-s">{t('landing.measured.deploy')}</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Honest Open-Source Comparison -->
+      <section class="band center compare">
+        <h2>How Temuku compares</h2>
+        <p class="lead">Built for low overhead, 1-second server visibility, and prebuilt container deploys without a heavy PaaS control plane.</p>
+        <div class="compare-wrap">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th>Capability</th>
+                <th class="col-temuku">Temuku</th>
+                <th>Coolify</th>
+                <th>Dokploy</th>
+                <th>CapRover</th>
+                <th>Beszel</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td>Runtime stack</td>
+                <td class="col-temuku">Rust + SQLite</td>
+                <td>PHP + Postgres + Redis</td>
+                <td>Node + Postgres + Redis</td>
+                <td>Node + Swarm</td>
+                <td>Go hub + agent</td>
+              </tr>
+              <tr>
+                <td>Typical control-plane RAM</td>
+                <td class="col-temuku">~13 MB hub / 2 MB agent</td>
+                <td>500 MB+</td>
+                <td>300 MB+</td>
+                <td>200 MB+</td>
+                <td>~20 MB hub / ~10 MB agent</td>
+              </tr>
+              <tr>
+                <td>1s live metrics &amp; disk forecast</td>
+                <td class="col-temuku">Built-in</td>
+                <td>Basic</td>
+                <td>Basic</td>
+                <td>Basic</td>
+                <td>Built-in</td>
+              </tr>
+              <tr>
+                <td>Zero-downtime deploy &amp; HTTPS</td>
+                <td class="col-temuku">Optional daemon</td>
+                <td>Built-in</td>
+                <td>Built-in</td>
+                <td>Built-in</td>
+                <td>No</td>
+              </tr>
+              <tr>
+                <td>Encrypted DB backups + restore tests</td>
+                <td class="col-temuku">age + weekly test</td>
+                <td>S3 backups</td>
+                <td>S3 backups</td>
+                <td>Manual</td>
+                <td>No</td>
+              </tr>
+              <tr>
+                <td>AI agent (MCP) + admin approvals</td>
+                <td class="col-temuku">Built-in</td>
+                <td>No</td>
+                <td>No</td>
+                <td>No</td>
+                <td>No</td>
+              </tr>
+              <tr>
+                <td>In-server Git / Nixpacks builds</td>
+                <td class="col-temuku">Prebuilt images (CI)</td>
+                <td>Yes</td>
+                <td>Yes</td>
+                <td>Yes</td>
+                <td>No</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <a class="more" href={`${base}/guide/compare/`}>
+          Read full comparison
+          <Icon name="right-arrow" size="0.875rem" />
+        </a>
+      </section>
+
+      <!-- Self-Host Command Box -->
+      <section class="band center install">
+        <h2>{t('landing.install.title')}</h2>
+        <p class="lead">{t('landing.install.text')}</p>
+        <div class="cmd-box">
+          <div class="cmd-head">
+            <div class="cmd-tabs" role="tablist" aria-label="Install method">
+              {
+                installCommands.map((item, i) => (
+                  <button
+                    type="button"
+                    role="tab"
+                    data-cmd-tab={item.id}
+                    data-cmd-value={item.cmd}
+                    aria-selected={i === 0 ? 'true' : 'false'}
+                  >
+                    {item.label}
+                  </button>
+                ))
+              }
+            </div>
+            <button
+              type="button"
+              class="btn ghost sm"
+              data-copy-cmd
+              data-done={t('landing.install.copied')}
+            >
+              {t('landing.install.copy')}
+            </button>
+          </div>
+          <div class="cmd-line">
+            <span class="prompt" aria-hidden="true">$</span>
+            <code data-cmd-text>{installCommands[0].cmd}</code>
+          </div>
+        </div>
+        <a class="more" href={`${base}/guide/install-the-hub/`}>
+          {t('landing.install.more')}
+          <Icon name="right-arrow" size="0.875rem" />
+        </a>
+      </section>
+
+      <!-- FAQ (plain HTML for search & AI answer citability, matched 1-to-1 with FAQPage JSON-LD) -->
+      <section class="band faq">
+        <h2>Frequently asked questions</h2>
+        <dl class="faq-list">
+          {
+            faqs.map((item) => (
+              <div class="faq-item">
+                <dt>{item.q}</dt>
+                <dd>{item.a}</dd>
+              </div>
+            ))
+          }
+        </dl>
+      </section>
+    </main>
+
+    <footer class="foot">
+      <p>{t('landing.name')}</p>
+      <p class="muted">
+        {t('landing.license')} · <a href={`${base}/guide/install-the-hub/`}>{t('nav.guide')}</a> · <a href={`${base}/reference/contract/`}>{t('nav.reference')}</a> · <a href={github} target="_blank" rel="noopener noreferrer">{t('nav.github')}</a>
+      </p>
+    </footer>
+
+    <script>
+      // Hero interactive product preview tabs
+      const chromeTitles: Record<string, string> = {
+        canvas: 'shop',
+        watch: 'servers',
+        agents: 'ai agents',
+      }
+      const chromeTitle = document.querySelector<HTMLElement>('[data-chrome-title]')
+      for (const tab of document.querySelectorAll<HTMLButtonElement>('.tabs [role=tab]')) {
+        tab.addEventListener('click', () => {
+          const id = tab.dataset.tab ?? 'canvas'
+          for (const other of document.querySelectorAll<HTMLButtonElement>('.tabs [role=tab]')) {
+            other.setAttribute('aria-selected', String(other === tab))
+          }
+          for (const panel of document.querySelectorAll<HTMLElement>('[data-panel]')) {
+            panel.hidden = panel.dataset.panel !== id
+          }
+          if (chromeTitle && chromeTitles[id]) chromeTitle.textContent = chromeTitles[id]
+        })
+      }
+
+      // Honest 1-second telemetry ticks on real Ring gauges: arc dasharray, % used, and % left stay in sync
+      const liveRings = Array.from(document.querySelectorAll<HTMLElement>('[data-live-ring]'))
+      if (liveRings.length > 0 && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        const deltas = [-2, 1, 3, -1, 2, -3]
+        let tick = 0
+        window.setInterval(() => {
+          tick++
+          liveRings.forEach((col, i) => {
+            const base = Number(col.dataset.liveRing ?? '20')
+            const val = Math.max(5, Math.min(95, base + deltas[(tick + i) % deltas.length]!))
+            const arc = col.querySelector<SVGCircleElement>('.ring-val')
+            const num = col.querySelector<HTMLElement>('.ring-num strong')
+            const left = col.querySelector<HTMLElement>('.ring-left')
+            if (arc) arc.setAttribute('stroke-dasharray', `${val} 100`)
+            if (num) num.textContent = `${val}%`
+            if (left) left.textContent = `${100 - val}% left`
+          })
+        }, 1200)
+      }
+
+      // Interactive approve demo in Agents preview tab
+      const approveBtn = document.querySelector<HTMLButtonElement>('[data-demo-approve]')
+      const approveStatus = document.querySelector<HTMLElement>('[data-demo-status]')
+      if (approveBtn && approveStatus) {
+        approveBtn.addEventListener('click', () => {
+          approveBtn.textContent = 'Approved'
+          approveBtn.disabled = true
+          approveStatus.textContent = 'Queued as pending change on shop/shop-api'
+        })
+      }
+
+      // Cycling deploy pipeline step highlight
+      const pipeSteps = Array.from(document.querySelectorAll<HTMLElement>('[data-pipe] .pipe-step'))
+      if (pipeSteps.length > 0 && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        let idx = 0
+        window.setInterval(() => {
+          idx = (idx + 1) % pipeSteps.length
+          pipeSteps.forEach((step, i) => {
+            step.classList.toggle('active', i === idx)
+            step.classList.toggle('done', i < idx)
+          })
+        }, 2200)
+      }
+
+      // Bottom install command tabs + copy
+      const cmdText = document.querySelector<HTMLElement>('[data-cmd-text]')
+      const copyCmdBtn = document.querySelector<HTMLButtonElement>('[data-copy-cmd]')
+      for (const tab of document.querySelectorAll<HTMLButtonElement>('[data-cmd-tab]')) {
+        tab.addEventListener('click', () => {
+          for (const other of document.querySelectorAll<HTMLButtonElement>('[data-cmd-tab]')) {
+            other.setAttribute('aria-selected', String(other === tab))
+          }
+          if (cmdText && tab.dataset.cmdValue) cmdText.textContent = tab.dataset.cmdValue
+        })
+      }
+      if (copyCmdBtn && cmdText) {
+        copyCmdBtn.addEventListener('click', async () => {
+          const text = cmdText.textContent?.trim() ?? ''
+          if (!text) return
+          try {
+            await navigator.clipboard.writeText(text)
+            const before = copyCmdBtn.textContent
+            copyCmdBtn.textContent = copyCmdBtn.dataset.done ?? 'Copied'
+            window.setTimeout(() => (copyCmdBtn.textContent = before), 1500)
+          } catch {
+            // Ignore clipboard errors on non-HTTPS origins.
+          }
+        })
+      }
+
+      // Scroll-linked vertical rail progress
+      const rail = document.querySelector<HTMLElement>('[data-rail]')
+      const railProgress = document.querySelector<HTMLElement>('[data-rail-progress]')
+      if (rail && railProgress) {
+        const syncRail = () => {
+          const rect = rail.getBoundingClientRect()
+          const vh = window.innerHeight
+          const pct = Math.max(0, Math.min(1, (vh * 0.65 - rect.top) / Math.max(1, rect.height)))
+          railProgress.style.height = `${(pct * 100).toFixed(1)}%`
+        }
+        syncRail()
+        window.addEventListener('scroll', syncRail, { passive: true })
+        window.addEventListener('resize', syncRail, { passive: true })
+      }
+    </script>
+  </body>
+</html>

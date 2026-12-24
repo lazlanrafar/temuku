@@ -3,6 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 (cd web && bun install --frozen-lockfile && bun run check && bun test && bun run build)
+(cd site && bun install --frozen-lockfile && bun test && bun run build)
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 for f in install/*.sh scripts/*.sh; do sh -n "$f"; done

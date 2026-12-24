@@ -5,6 +5,7 @@
   import { isAdmin, store } from '../../store.svelte'
   import type { ServerSummary } from '../../types'
   import Icon from '../atoms/icon.svelte'
+  import Logo from '../atoms/logo.svelte'
   import Menu from './menu.svelte'
   import SearchInput from './search-input.svelte'
   import StatusMark from '../atoms/status-mark.svelte'
@@ -39,7 +40,7 @@
       <span class="text-muted-ink truncate" title={current?.name}>{current?.name ?? 'All servers'}</span>
     {:else}
       <span class="flex min-w-0 items-center gap-2 {look === 'icon' ? '' : 'p-1.5'}">
-        <span class="bg-bg grid size-8 shrink-0 place-items-center rounded-lg border"><Icon name={current ? 'server' : 'list'} /></span>
+        <span class="bg-bg grid size-8 shrink-0 place-items-center rounded-lg border">{#if current}<Icon name="server" />{:else}<Logo />{/if}</span>
         {#if look !== 'icon'}
           <span class="grid min-w-0 flex-1 text-xs">
             <span class="truncate text-sm font-medium" title={current?.name}>{current?.name ?? 'All servers'}</span>

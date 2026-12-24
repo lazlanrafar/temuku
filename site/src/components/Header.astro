@@ -1,0 +1,11 @@
+---
+// The docs share the top bar of the landing page; search sits on top of the side bar (Sidebar.astro).
+import Nav from './Nav.astro'
+
+const { locale } = Astro.locals.starlightRoute
+const t = Astro.locals.t as unknown as (key: string) => string
+const path = Astro.url.pathname
+const current = path.includes('/reference/') ? 'reference' : path.includes('/guide/') ? 'guide' : undefined
+---
+
+<Nav t={t} base={locale ? `/${locale}` : ''} current={current} />
