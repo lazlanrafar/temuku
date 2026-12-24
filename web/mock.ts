@@ -35,7 +35,8 @@ const groupList = (): ServerGroup[] => serverGroups.map((x) => ({ ...x, user_ids
 const sees = (id: string) => me()?.role === 'admin' || (!!me() && visible(me()!, groupList()).has(id))
 const randomId = (prefix: string) => `${prefix}_${Math.random().toString(36).slice(2, 8)}`
 let settings: Settings = { telegram_token_set: false, telegram_chat_id: '', ping_url: '', webhook_set: false, muted_until: null, cloudflare_set: false }
-let backups: BackupSettings = { set: false, repository: null, public_key: null, key_downloaded_at: null, key_downloaded_by: null, app: null, via_app: false }
+let backups: BackupSettings = { set: false, repository: null, public_key: null, key_downloaded_at: null, key_downloaded_by: null, app: null, via_app: false,
+  hub: { at: now() - 3 * 3600, ok: true, message: '', bytes: 421_888, tag: 'hub-mock', worked_at: now() - 3 * 3600 } }
 
 const g = (kind: Group['kind'], name: string, cpu_pct: number, mb: number, project?: string, app?: string): Group =>
   ({ kind, name, cpu_pct, mem_bytes: mb * MB, project, app })
