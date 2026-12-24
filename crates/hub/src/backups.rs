@@ -6,7 +6,7 @@ use crate::{
     auth::User,
     deploy,
     github_app::{self, Installation},
-    notify, vault, App, Shared,
+    hub_backup, notify, vault, App, Shared,
 };
 use axum::{
     body,
@@ -18,7 +18,7 @@ use axum::{
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::time::Duration;
+use std::{fs::File, time::Duration};
 use temuku_age::{Identity, Zeroizing};
 
 const TOKEN: &str = "settings.backup_token";
@@ -36,9 +36,12 @@ pub struct Backups {
     pub app: Option<String>,
     /// The repository is reached through that App, not a token.
     pub via_app: bool,
+    /// The newest backup of the hub itself.
+    pub hub: Option<hub_backup::Newest>,
 }
 
 pub fn load(conn: &Connection) -> rusqlite::Result<Backups> {
+    let hub = hub_backup::newest(conn)?;
     conn.query_row(
         "SELECT backup_repository, backup_token IS NOT NULL, backup_recipient, backup_key_read_at, backup_key_read_by, backup_app_slug,
                 backup_app_key IS NOT NULL AND backup_installation IS NOT NULL FROM settings",
@@ -56,6 +59,7 @@ pub fn load(conn: &Connection) -> rusqlite::Result<Backups> {
                 public_key: Some(public_key).filter(|k| !k.is_empty()),
                 key_downloaded_at: r.get(3)?,
                 key_downloaded_by: r.get(4)?,
+                hub,
             })
         },
     )
@@ -250,6 +254,24 @@ pub fn call_github(method: &str, path: &str, token: &str, body: Option<&Value>) 
     };
     let mut res = sent.map_err(|_| "GitHub could not be reached from the hub.".to_string())?;
     let body = res.body_mut().with_config().limit(4 << 20).read_to_string().ok().and_then(|b| serde_json::from_str(&b).ok()).unwrap_or(Value::Null);
+    Ok((res.status().as_u16(), body))
+}
+
+/// `upload_github`, or a fake one in the tests.
+pub type Upload = Box<dyn Fn(&str, &str, &File) -> Result<(u16, Value), String> + Send + Sync>;
+
+/// Sends a file, encrypted already, to a release. uploads.github.com only, otherwise as above.
+pub fn upload_github(path: &str, token: &str, file: &File) -> Result<(u16, Value), String> {
+    let bearer = Zeroizing::new(format!("Bearer {token}"));
+    let mut res = agent(900)
+        .post(format!("https://uploads.github.com{path}"))
+        .header("authorization", bearer.as_str())
+        .header("accept", "application/vnd.github+json")
+        .header("x-github-api-version", "2022-11-28")
+        .header("content-type", "application/octet-stream")
+        .send(file)
+        .map_err(|_| "The upload from the hub to GitHub broke off.".to_string())?;
+    let body = res.body_mut().with_config().limit(1 << 20).read_to_string().ok().and_then(|b| serde_json::from_str(&b).ok()).unwrap_or(Value::Null);
     Ok((res.status().as_u16(), body))
 }
 

@@ -1,5 +1,5 @@
 //! SQLite schema, rollups and retention. Times are unix seconds of the hub's clock.
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 pub const HOUR: i64 = 3600;
@@ -557,6 +557,17 @@ ALTER TABLE deploy_apps ADD COLUMN domain_watch TEXT NOT NULL DEFAULT '{}';
 ","
 -- The Cloudflare API token that adds DNS records, sealed like the other secrets of the settings; '' is none.
 ALTER TABLE settings ADD COLUMN cloudflare_token TEXT NOT NULL DEFAULT '';
+","
+-- The backups of the hub itself. ok: NULL until it ended. message: why it failed, or why older ones could not be deleted.
+CREATE TABLE hub_backups (
+  started INTEGER NOT NULL,
+  ended INTEGER,
+  ok INTEGER,
+  bytes INTEGER NOT NULL DEFAULT 0,
+  message TEXT NOT NULL DEFAULT '',
+  -- The GitHub release.
+  tag TEXT NOT NULL
+);
 "];
 
 /// The migration after which `cuid_ids` runs.
@@ -770,6 +781,16 @@ pub fn open(dir: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
     migrate(&mut conn)?;
     conn.pragma_update(None, "foreign_keys", true)?;
     Ok(conn)
+}
+
+/// Writes the database as it is now into the empty file `to`. Over a connection of its own, so nothing waits for it.
+pub fn copy(dir: &Path, to: &Path) -> rusqlite::Result<()> {
+    let conn = Connection::open_with_flags(dir.join("temuku.db"), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    conn.pragma_update(None, "temp_store", "MEMORY")?;
+    // The defaults of the tables name it.
+    add_cuid(&conn)?;
+    conn.execute("VACUUM INTO ?", [to.to_string_lossy()]).map(drop)
 }
 
 /// Off while it runs: a rebuilt table is dropped, which would delete what points at it.

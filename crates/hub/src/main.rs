@@ -15,6 +15,7 @@ mod deployer;
 mod domains;
 mod disk;
 mod github_app;
+mod hub_backup;
 mod live;
 mod managed;
 mod mcp;
@@ -89,6 +90,8 @@ pub struct App {
     pub check_repository: fn(&str, &str) -> Result<(), ApiError>,
     /// `backups::call_github`; the tests put in a GitHub of their own.
     pub github: backups::GitHub,
+    /// `backups::upload_github`, as above.
+    pub upload: backups::Upload,
     /// `cloudflare::call`; the tests put in a Cloudflare of their own.
     pub cloudflare: cloudflare::Cloudflare,
     /// The GitHub Apps for the backups that admins started to make.
@@ -124,6 +127,7 @@ impl App {
             telegram_api: "https://api.telegram.org".into(),
             check_repository: backups::check_github,
             github: Box::new(backups::call_github),
+            upload: Box::new(backups::upload_github),
             cloudflare: Box::new(cloudflare::call),
             github_states: Mutex::default(),
             passkeys: Default::default(),
@@ -268,6 +272,7 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).max_blocking_threads(16).enable_all().build()?.block_on(async {
         let listener = tokio::net::TcpListener::bind(app.config.listen).await?;
         tokio::spawn(backup_runs::schedule(app.clone()));
+        tokio::spawn(hub_backup::schedule(app.clone()));
         println!("temuku-hub {VERSION} listens on {}", listener.local_addr()?);
         let mut stopping = app.stopping.subscribe();
         let server = axum::serve(listener, api::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>())

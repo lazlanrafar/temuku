@@ -29,7 +29,7 @@ use temuku_proto::{
     deploy::{check::TEST_DATABASE, Backup, Dump, Dumped, Restore},
 };
 
-const DAY: i64 = 86_400;
+pub const DAY: i64 = 86_400;
 /// 03:00 UTC, like the weekly cleanup.
 const AT: i64 = 3 * 3600;
 const LATE: i64 = 26 * 3600;
@@ -43,11 +43,11 @@ const APP_TOKENS_SINCE: &str = "0.7.4";
 const OTHERS_SINCE: &str = "1.0.3";
 
 /// The newest 03:00 UTC at or before `now`.
-fn due_since(now: i64) -> i64 {
+pub fn due_since(now: i64) -> i64 {
     now - (now - AT).rem_euclid(DAY)
 }
 
-fn date(at: i64) -> String {
+pub fn date(at: i64) -> String {
     let (y, m, d) = ymd(at.div_euclid(DAY));
     format!("{y:04}-{m:02}-{d:02}")
 }
@@ -73,7 +73,7 @@ fn same_role(app: &App, conn: &Connection, db: &str, role: &str, kept: Option<&s
 }
 
 /// `YYYY-MM-DD`, the only tags that retention ever deletes, below the prefix of their own service.
-fn is_date(s: &str) -> bool {
+pub fn is_date(s: &str) -> bool {
     s.len() == 10 && s.bytes().enumerate().all(|(i, b)| if i == 4 || i == 7 { b == b'-' } else { b.is_ascii_digit() })
 }
 
@@ -172,12 +172,9 @@ pub async fn run(app: Shared, plan: Plan) {
     let _ = app.blocking(move |app| finish(app, &id, &row, (&target, keep), result, &marks)).await;
 }
 
-/// Finds or makes the release of the day, and picks a free name for each database in it: `DB.dump.age`, or with the time
-/// of this run for another backup of the same day, so an earlier one of that day is never replaced. Every asset that an
-/// upload left unfinished is deleted, because GitHub keeps its name. With `others`, what goes between the name of each
-/// other database and `.dump.age`: the time once the release holds any file, since the hub does not know their names.
-#[allow(clippy::too_many_arguments)]
-fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, databases: &[(String, Option<String>, Option<String>)], started: i64, others: bool) -> Result<(u64, Vec<Dump>, Option<String>), String> {
+/// Finds or makes the release of the day: its id and its files. Every asset that an upload left unfinished is deleted,
+/// because GitHub keeps its name.
+pub fn day(app: &App, repository: &str, token: &str, tag: &str, about: &str) -> Result<(u64, Vec<(u64, String, bool)>), String> {
     let github = |method: &str, path: &str, body: Option<&Value>| (app.github)(method, &format!("/repos/{repository}{path}"), token, body);
     let (status, mut found) = github("GET", &format!("/releases/tags/{tag}"), None)?;
     if status == 404 {
@@ -193,13 +190,28 @@ fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, dat
     }
     let release = found["id"].as_u64().ok_or("GitHub's answer about the release cannot be read.")?;
     let assets = assets_of(&found);
-    let time = format!("{:02}{:02}{:02}", started.rem_euclid(DAY) / 3600, started.rem_euclid(3600) / 60, started.rem_euclid(60));
     for (asset, _, _) in assets.iter().filter(|(_, _, uploaded)| !uploaded) {
         let (status, _) = github("DELETE", &format!("/releases/assets/{asset}"), None)?;
         if !matches!(status, 204 | 404) {
             return Err(github_said(status));
         }
     }
+    Ok((release, assets))
+}
+
+/// `HHMMSS`, in the name of a file of another backup of the same day.
+pub fn time(at: i64) -> String {
+    format!("{:02}{:02}{:02}", at.rem_euclid(DAY) / 3600, at.rem_euclid(3600) / 60, at.rem_euclid(60))
+}
+
+/// The release of the day, and a free name for each database in it: `DB.dump.age`, or with the time of this run for
+/// another backup of the same day, so an earlier one of that day is never replaced. With `others`, what goes between the
+/// name of each other database and `.dump.age`: the time once the release holds any file, since the hub does not know
+/// their names.
+#[allow(clippy::too_many_arguments)]
+fn release(app: &App, repository: &str, token: &str, tag: &str, about: &str, databases: &[(String, Option<String>, Option<String>)], started: i64, others: bool) -> Result<(u64, Vec<Dump>, Option<String>), String> {
+    let (release, assets) = day(app, repository, token, tag, about)?;
+    let time = time(started);
     let mut dumps = Vec::new();
     for (database, owner, _) in databases {
         let first = format!("{database}.dump.age");
@@ -219,7 +231,7 @@ fn assets_of(release: &Value) -> Vec<(u64, String, bool)> {
 }
 
 /// Never GitHub's own words: an answer is not shown.
-fn github_said(status: u16) -> String {
+pub fn github_said(status: u16) -> String {
     match status {
         401 => "GitHub does not accept the backup token any more. Save the repository with a new token, or connect GitHub again, in the hub settings.".into(),
         403 | 404 => format!("GitHub refused it (HTTP {status}). Check that the backup token or the GitHub App may still write to the repository."),
@@ -231,7 +243,7 @@ fn github_said(status: u16) -> String {
 /// (`good`, as the hub noted them). A release is made before the upload, so a day that failed has one too: counting only
 /// the good days keeps failing days from pushing out the good ones, and the newest good day always stays. Only tags below
 /// its own prefix that are a date are ever looked at. Returns how many went.
-fn prune(app: &App, target: &Target, prefix: &str, keep: i64, good: &[String]) -> Result<usize, String> {
+pub fn prune(app: &App, target: &Target, prefix: &str, keep: i64, good: &[String]) -> Result<usize, String> {
     let github = |method: &str, path: &str| (app.github)(method, &format!("/repos/{}{path}", target.repository), &target.token, None);
     let (status, refs) = github("GET", &format!("/git/matching-refs/tags/{prefix}"))?;
     if status != 200 {
