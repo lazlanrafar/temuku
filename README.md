@@ -192,7 +192,7 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 - **Agent privileges**: Runs as root to read Docker stats and folder sizes. Its systemd unit blocks direct filesystem writes, though Docker socket access still implies root; the agent only sends read requests.
 - **Tokens and credentials**: Each server has a rotatable token. Processes are reported by name only, never with arguments. Passwords use argon2id; session, invite, and agent tokens are stored as SHA-256 hashes.
 - **Cookies and transport**: Over HTTPS, login cookies use the `__Host-` prefix (blocking sibling subdomain injection) and the hub sends HSTS.
-- **Release provenance**: Releases are built by GitHub Actions with signed provenance. Installers verify SHA-256 checksums for download integrity; verify provenance directly with `gh attestation verify FILE --repo lazlanrafar/temuku`.
+- **Release provenance**: Installers verify SHA-256 checksums for download integrity. Since v1.3.4 releases are built on the maintainer's computer, without signed provenance. Releases up to v1.3.3 were built by GitHub Actions; verify those with `gh attestation verify FILE --repo lazlanrafar/temuku`.
 - **Login rate limiting**: Failed logins are capped, with a separate bucket for browsers that signed in before so brute-force attacks cannot lock you out. From a new browser, restart the hub to reset counters.
 
 ## Develop

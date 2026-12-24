@@ -1,6 +1,6 @@
 name: release
-on:
-  push: { tags: ["v*"] }
+# Only by hand, on a tag: releases are built locally with scripts/release.sh.
+on: workflow_dispatch
 permissions: { contents: read }
 jobs:
   build:
