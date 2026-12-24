@@ -64,11 +64,11 @@ Apps support up to 10 scheduled jobs in `cron: [{name, schedule, command, limit_
 
 ## Backups
 
-Managed Postgres databases back up daily at 03:00 UTC when hub backup settings are configured ([contract.md](contract.md#rules)). Every non-template database is backed up (excluding `temuku_restore_test`), retaining 14 days by default (configurable 1 to 90). External databases and Redis are not backed up.
+Managed Postgres databases back up daily at 03:00 UTC when hub backup settings are configured ([contract.md](contract.md#rules)). Every non-template database is backed up (excluding `temuku_restore_test`), retaining 14 days by default (configurable 1 to 90). The hub also backs up [its own data](#hub-data). External databases, Redis, volumes, and Postgres roles with their passwords are not backed up.
 
 ### Architecture and storage
 
-- **Split responsibilities**: the hub manages schedules and GitHub release metadata (`api.github.com`); the deployer dumps, encrypts, and uploads directly to `uploads.github.com` so plaintext data never touches the hub. Temporary GitHub tokens live in deployer RAM only for the job duration and are only sent to `uploads.github.com` over verified TLS.
+- **Split responsibilities**: for Postgres, the hub manages schedules and GitHub release metadata (`api.github.com`); the deployer dumps, encrypts, and uploads directly to `uploads.github.com` so plaintext dumps never touch the hub. Temporary GitHub tokens live in deployer RAM only for the job duration and are only sent to `uploads.github.com` over verified TLS.
 - **Release format**: daily tags follow `backup/KEY8/PROJECT-SERVICE-ID/YYYY-MM-DD`, containing `DATABASE.dump.age` (manual runs on the same day add `DATABASE.HHMMSS.dump.age`). `KEY8` is the first 8 chars of the hub's age public key. Retention prunes only after a fully successful backup, counting successful days so failed runs never evict good backups.
 - **Dumping and encryption**: runs `pg_dump --format=custom --no-password --lock-wait-timeout=300s` via Docker exec as each database's owner role (never running foreign DBs as superuser). Output streams through age (X25519) into an unlinked `0600` temp file under `TEMUKU_STATE/backup/` so plaintext never touches disk.
 - **Limits and alerts**: aborts dumps >= 2 GB, below 1 GB free disk, or idle for 10 min. One backup runs per server at a time. Failures or 26 hours without a successful backup open a `backup` alert. The hub keeps the latest 100 runs per database.
@@ -78,7 +78,18 @@ Managed Postgres databases back up daily at 03:00 UTC when hub backup settings a
 - **One-click restore**: admins restore any verified backup file into a new database (`DATABASE_restored_YYYYMMDD`, never overwriting live data). The hub sends the asset ID, expected upload SHA-256, and decrypted age private key in memory for that job. The deployer downloads from GitHub's single verified asset redirect, verifies SHA-256 before decrypting, and streams into `pg_restore --no-owner --no-privileges --single-transaction --exit-on-error` as the verified tenant role (or `postgres` for the `postgres` DB).
 - **Cutover**: "Use for PROJECT" switches a project's `DATABASE_URL` to a restored copy (keeping its role and passwords) and marks apps pending.
 - **Weekly restore test**: every Sunday after the daily backup, the deployer test-restores each managed database into temporary `temuku_restore_test`, recording table count and dropping it immediately. Failed tests open a `backup` alert that only a passing test resolves.
-- **Manual restore**: download `DATABASE.dump.age`, decrypt with `age -d -i key.txt -o DATABASE.dump DATABASE.dump.age`, inspect with `pg_restore --list`, and restore with `pg_restore --no-owner --single-transaction -U ROLE -d NEW DATABASE.dump`. Foreign (non-Temuku) databases restore manually only (`409 restore_by_hand`).
+- **Manual restore**: download `DATABASE.dump.age`, decrypt with `age -d -i key.txt -o DATABASE.dump DATABASE.dump.age`, inspect with `pg_restore --list`, and restore with `pg_restore --no-owner --single-transaction -U ROLE -d NEW DATABASE.dump`. Foreign (non-Temuku) databases restore manually only (`409 restore_by_hand`). After losing a whole server, create their roles by hand first.
+
+### Hub data
+
+The hub backs up its own data once a day after 03:00 UTC while a backup repository is connected. The first backup runs within about a minute of the first start with this feature. It has no switch or env variable of its own.
+
+- **Contents**: a consistent copy of `temuku.db` (projects, domains, sealed env values and files, users, history) and the key file that opens the sealed values (`temuku.key` or `TEMUKU_KEY_FILE`). Together they are everything, so they are only uploaded encrypted.
+- **Copy and upload**: SQLite `VACUUM INTO` runs over a second connection, so reports and the web app keep working. The plain copy is a `0600` file in the data folder whose name is removed once the copy is written. The hub encrypts each file with age for the same public key as the database backups and uploads it to `uploads.github.com` itself (TLS, no redirects).
+- **Release format**: tag `backup/KEY8/hub/YYYY-MM-DD` with `temuku.db.age` and `temuku.key.age`. Another run on the same day adds `temuku.HHMMSS.db.age` and `temuku.HHMMSS.key.age`; always use two files with the same time.
+- **Retention**: keeps the newest 14 days that worked. Older releases go with their tags, only below that prefix.
+- **Failures**: retries every hour. Telegram and the webhook get the first failure and the first success after it (event `backup`, `server` null). **Hub settings > Backups** shows the newest result. It opens no alert, because a `backup` alert belongs to a server.
+- **Restore**: follow "Restore the hub on a new server" in the [README](../README.md#update-and-remove). It needs the private key downloaded beforehand.
 
 ## Docker cleanup
 

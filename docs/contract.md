@@ -102,7 +102,9 @@ type Invited = { user: User; link: string } // https://hub/welcome#TOKEN
 type ServerGroup = { id: string; name: string; server_ids: string[]; user_ids: string[] }
 type BackupSettings = { set: boolean; repository: string | null
   public_key: string | null // age1..., created on first save and kept across repo changes
-  key_downloaded_at: number | null; key_downloaded_by: string | null }
+  key_downloaded_at: number | null; key_downloaded_by: string | null
+  hub: null | { at: number; ok: boolean; message: string; bytes: number // newest backup of the hub's own data
+    tag: string; worked_at: number | null } }
 ```
 
 ## Rules
@@ -122,7 +124,7 @@ type BackupSettings = { set: boolean; repository: string | null
 - Machine totals are sampled every 10 s and groups every 5 min (kept 24 h); hourly averages are kept 30 d. Full server reports persist once per minute.
 - Default thresholds: CPU 90% (10 min), RAM 90% (2 min), disk 85%, offline 120 s. Notifications name the top consumer.
 - Labeled project apps (`project/app`) are watched automatically after 30 min; other containers and services require opt-in. Missing for 5 min opens an `app` alert (excluding offline gaps and unnamed 12-hex containers). Unwatched apps unseen for 7 d are pruned; turning watching off silently resolves open alerts.
-- Scheduled job failures open a `cron` alert ([deployer.md](deployer.md#scheduled-jobs)); backup or restore-test failures (or 26 h without a successful backup) open a `backup` alert ([deployer.md](deployer.md#backups)).
+- Scheduled job failures open a `cron` alert ([deployer.md](deployer.md#scheduled-jobs)); backup or restore-test failures (or 26 h without a successful backup) open a `backup` alert ([deployer.md](deployer.md#backups)). A failed backup of the hub's own data only notifies ([deployer.md](deployer.md#hub-data)).
 - SSD forecast uses 3 to 14 days of hourly averages since the last drop. `disk_soon` opens at 7 days or fewer, resolves at 10 days or more, and stays suppressed while `disk` is open.
 - Alert history is kept for 90 days. Muting suppresses notifications without stopping logging; alerts still open when mute ends are sent then.
 - Disk growth compares the newest scan against the first scan of each day (up to 30 days), omitting unchanged items and folders present in only one scan.
@@ -131,7 +133,7 @@ type BackupSettings = { set: boolean; repository: string | null
 
 ### Backups, IDs, and environment
 
-- Backups encrypt with age (X25519) and upload to GitHub Releases in a private repository (requires at least one commit). On save, the hub verifies repository privacy and write permissions via `api.github.com` (10 s timeout, no redirects) without exposing GitHub error bodies. See [deployer.md](deployer.md#backups).
+- Backups encrypt with age (X25519) and upload to GitHub Releases in a private repository (requires at least one commit). On save, the hub verifies repository privacy and write permissions via `api.github.com` (10 s timeout, no redirects) without exposing GitHub error bodies. The deployer uploads managed Postgres; the hub uploads its own database and key file. See [deployer.md](deployer.md#backups).
 - Since v1.1.0, IDs are 24-character CUID2 strings (`[a-z][a-z0-9]{23}`). Existing pre-1.1.0 hubs migrate IDs in one transaction while preserving legacy numeric IDs used externally (sealed values, backup releases, running container jobs).
 - **Hub env**: `TEMUKU_LISTEN` (`0.0.0.0:8090`), `TEMUKU_DATA_DIR` (`./data`, holds `temuku.db`), `TEMUKU_PUBLIC_URL`, `TEMUKU_AGENT_DIR`.
 - **Agent env** (`/etc/temuku/agent.env`, `0600`): `TEMUKU_HUB` (HTTPS required unless loopback or `TEMUKU_ALLOW_HTTP=1`), `TEMUKU_TOKEN`, `TEMUKU_INTERVAL` (`10`), `TEMUKU_DISK_SCAN_HOURS` (`6`).
