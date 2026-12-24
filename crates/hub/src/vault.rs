@@ -8,7 +8,7 @@ use std::{fs::OpenOptions, io::Write, os::unix::fs::OpenOptionsExt, path::PathBu
 
 const NONCE: usize = 12;
 
-fn path(app: &App) -> PathBuf {
+pub fn path(app: &App) -> PathBuf {
     app.config.key_file.clone().unwrap_or_else(|| app.config.data_dir.join("temuku.key"))
 }
 

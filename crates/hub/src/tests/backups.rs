@@ -24,7 +24,7 @@ async fn hub() -> Hub {
 }
 
 fn unset() -> Value {
-    json!({ "set": false, "repository": null, "public_key": null, "key_downloaded_at": null, "key_downloaded_by": null, "app": null, "via_app": false })
+    json!({ "set": false, "repository": null, "public_key": null, "key_downloaded_at": null, "key_downloaded_by": null, "app": null, "via_app": false, "hub": null })
 }
 
 #[tokio::test]
@@ -58,7 +58,7 @@ async fn keeps_the_token_and_the_key_sealed() {
     let saved = hub.json("PUT", "/api/settings/backups", json!({ "repository": " acme/backups ", "token": TOKEN })).await;
     let public = saved["public_key"].as_str().unwrap().to_owned();
     assert!(public.starts_with("age1") && public.len() == 62, "{public}");
-    assert_eq!(saved, json!({ "set": true, "repository": "acme/backups", "public_key": public, "key_downloaded_at": null, "key_downloaded_by": null, "app": null, "via_app": false }));
+    assert_eq!(saved, json!({ "set": true, "repository": "acme/backups", "public_key": public, "key_downloaded_at": null, "key_downloaded_by": null, "app": null, "via_app": false, "hub": null }));
     assert_eq!(hub.json("GET", "/api/settings/backups", Value::Null).await, saved);
 
     // Another repository and token: the same key, so that older backups still open with it.
@@ -75,7 +75,7 @@ async fn keeps_the_token_and_the_key_sealed() {
     // Nothing a viewer, the settings or an AI agent sees holds a secret.
     let (_, token) = connection(&hub, "bot", &["read"], Value::Null).await;
     let shown = tool(&hub, &token, "get_backups", json!({})).await;
-    assert_eq!(shown, json!({ "set": true, "repository": "acme/other", "public_key": public }));
+    assert_eq!(shown, json!({ "set": true, "repository": "acme/other", "public_key": public, "hub": null }));
     for answer in [hub.json("GET", "/api/settings/backups", Value::Null).await, hub.json("GET", "/api/settings", Value::Null).await, shown] {
         let text = answer.to_string();
         assert!(!text.contains("github_pat") && !text.contains("AGE-SECRET-KEY"), "{text}");
@@ -970,7 +970,7 @@ async fn connects_through_a_github_app_without_a_token() {
     // Neither the private key nor GitHub's secrets are in any answer.
     let (_, token) = connection(&hub, "bot", &["read"], Value::Null).await;
     let shown = tool(&hub, &token, "get_backups", json!({})).await;
-    assert_eq!(shown, json!({ "set": true, "repository": "acme/backups", "public_key": settings["public_key"] }));
+    assert_eq!(shown, json!({ "set": true, "repository": "acme/backups", "public_key": settings["public_key"], "hub": null }));
     let middle = APP_KEY.lines().nth(5).unwrap();
     for answer in [made, done.clone(), hub.json("GET", "/api/settings/backups", Value::Null).await, hub.json("GET", "/api/settings", Value::Null).await, shown] {
         let text = answer.to_string();
@@ -1062,4 +1062,114 @@ async fn an_old_deployer_gets_no_token_of_the_app() {
     let res = hub.call("POST", &format!("/api/deploy/apps/{db}/backups"), Value::Null).await;
     assert_eq!(code(res).await, "deployer_outdated");
     assert!(gh.lock().unwrap().calls.is_empty());
+}
+
+// ---- the backup of the hub itself
+
+type Sent = Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
+
+/// Takes the files of the hub, or answers with `status` as GitHub would to one that it refuses.
+fn fake_upload(gh: Arc<std::sync::Mutex<Gh>>, sent: Sent, status: Arc<std::sync::atomic::AtomicU16>) -> crate::backups::Upload {
+    Box::new(move |path, token, mut file| {
+        assert_eq!(token, TOKEN);
+        let status = status.load(Ordering::Relaxed);
+        if status != 201 {
+            return Ok((status, Value::Null));
+        }
+        let (release, name) = path.strip_prefix("/repos/acme/backups/releases/").unwrap().split_once("/assets?name=").unwrap();
+        let mut bytes = vec![];
+        file.read_to_end(&mut bytes).unwrap();
+        let mut g = gh.lock().unwrap();
+        g.next += 1;
+        let id = g.next;
+        g.releases.iter_mut().find(|r| r.0.to_string() == release).unwrap().2.push((id, name.into(), "uploaded"));
+        let size = bytes.len();
+        sent.lock().unwrap().push((name.into(), bytes));
+        Ok((201, json!({ "id": id, "state": "uploaded", "size": size })))
+    })
+}
+
+#[tokio::test]
+async fn the_hub_backs_itself_up_and_the_copy_opens_again() {
+    use crate::hub_backup::tick;
+    let mut hub = hub().await;
+    let (gh, sent, status) = (Arc::new(std::sync::Mutex::new(Gh::default())), Sent::default(), Arc::new(std::sync::atomic::AtomicU16::new(201)));
+    let app = Arc::get_mut(&mut hub.app).unwrap();
+    app.github = fake_github(gh.clone());
+    app.upload = fake_upload(gh.clone(), sent.clone(), status.clone());
+    hub.telegram();
+    let names = || sent.lock().unwrap().drain(..).map(|(name, _)| name).collect::<Vec<_>>();
+    let shown = async || hub.json("GET", "/api/settings/backups", Value::Null).await["hub"].clone();
+    hub.clock(DAY_ONE + 600);
+    tick(&hub.app).await.unwrap();
+    assert!(sent.lock().unwrap().is_empty(), "nothing without a repository");
+
+    // At once, and not again on that day. The old days beside it: 15 that worked, and tags that are not of the hub.
+    hub.json("PUT", "/api/settings/backups", json!({ "repository": "acme/backups", "token": TOKEN })).await;
+    let prefix = format!("backup/{}/hub/", key8(&hub).await);
+    for day in 1..=15 {
+        let (tag, at) = (format!("{prefix}2026-11-{day:02}"), DAY_ONE - (49 - day) * 86_400);
+        hub.app.conn().execute("INSERT INTO hub_backups (started, ended, ok, tag) VALUES (?1, ?1, 1, ?2)", params![at, tag]).unwrap();
+        gh.lock().unwrap().tags.push(tag);
+    }
+    let others = [format!("{prefix}latest"), prefix.replace("/hub/", "/hub-1/") + "2026-01-01", "backup/abcdefgh/hub/2026-01-01".into()];
+    gh.lock().unwrap().tags.extend(others.clone());
+    tick(&hub.app).await.unwrap();
+    tick(&hub.app).await.unwrap();
+    let files = std::mem::take(&mut *sent.lock().unwrap());
+    assert_eq!(files.iter().map(|f| f.0.as_str()).collect::<Vec<_>>(), ["temuku.db.age", "temuku.key.age"]);
+    let (now, tag) = (DAY_ONE + 600, format!("{prefix}2026-12-19"));
+    let bytes = files.iter().map(|f| f.1.len()).sum::<usize>();
+    assert_eq!(shown().await, json!({ "at": now, "ok": true, "message": "", "bytes": bytes, "tag": tag, "worked_at": now }));
+    let tags = gh.lock().unwrap().tags.clone();
+    let days: Vec<&str> = tags.iter().filter_map(|t| t.strip_prefix(&prefix)).filter(|d| *d != "latest").collect();
+    assert_eq!((days.len(), days[0], days[13]), (14, "2026-11-03", "2026-12-19"));
+    assert!(others.iter().all(|t| tags.contains(t)));
+
+    // Both files with the private key alone, in the folder of a new hub: the login and the sealed values are there.
+    let identity: temuku_age::Identity = hub.json("POST", "/api/settings/backups/key", Value::Null).await["identity"].as_str().unwrap().lines().last().unwrap().parse().unwrap();
+    let mut new = Hub::fresh();
+    let dir = std::env::temp_dir().join(format!("temuku-test-{}", auth::random_hex(8)));
+    std::fs::create_dir(&dir).unwrap();
+    for (name, bytes) in &files {
+        assert!(bytes.starts_with(b"age-encryption.org/v1"));
+        let mut plain = vec![];
+        temuku_age::decrypt(&identity, &bytes[..], &mut plain).unwrap();
+        std::fs::write(dir.join(name.strip_suffix(".age").unwrap()), plain).unwrap();
+    }
+    let config = Config { listen: hub.app.config.listen, data_dir: dir, public_url: hub.app.config.public_url.clone(), agent_dir: None, key_file: None };
+    std::fs::remove_dir_all(&new.app.config.data_dir).unwrap();
+    new.app = App::new(config, now).unwrap();
+    let res = new.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await;
+    assert_eq!(res.status(), 204);
+    let target = crate::backups::target(&new.app, &new.app.conn()).unwrap().unwrap();
+    assert_eq!(target.token.as_str(), TOKEN);
+    // Nothing of a backup stays beside the database.
+    let left: Vec<String> = std::fs::read_dir(&hub.app.config.data_dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).filter(|f| !f.starts_with("temuku.")).collect();
+    assert!(left.iter().all(|f| f == auth::SETUP_CODE_FILE), "{left:?}");
+
+    // A failure is told once, shown with its reason and tried again after an hour, not before.
+    let told = || hub.messages().into_iter().filter(|m| m.contains("of the hub")).collect::<Vec<_>>();
+    status.store(403, Ordering::Relaxed);
+    for at in [0, 600, 3600] {
+        hub.clock(DAY_ONE + 86_400 + at);
+        tick(&hub.app).await.unwrap();
+    }
+    let tries = |n: i64| assert_eq!(hub.app.conn().query_row("SELECT count(*) FROM hub_backups WHERE ok = 0", [], |r| r.get::<_, i64>(0)).unwrap(), n);
+    tries(2);
+    let failed = shown().await;
+    assert_eq!((&failed["ok"], &failed["worked_at"]), (&json!(false), &json!(now)));
+    assert!(failed["message"].as_str().unwrap().starts_with("GitHub refused it (HTTP 403)."), "{failed}");
+    assert_eq!(told().len(), 1, "{:?}", told());
+    status.store(201, Ordering::Relaxed);
+    hub.clock(DAY_ONE + 86_400 + 7200);
+    tick(&hub.app).await.unwrap();
+    assert_eq!(names(), ["temuku.db.age", "temuku.key.age"]);
+    assert_eq!(told()[1..], ["Backups: the backup of the hub works again."]);
+
+    // Another one of the same day never takes the place of the first.
+    hub.app.conn().execute("DELETE FROM hub_backups WHERE started > ?", [DAY_ONE + 86_400]).unwrap();
+    hub.clock(DAY_ONE + 86_400 + 7205);
+    tick(&hub.app).await.unwrap();
+    assert_eq!(names(), ["temuku.050005.db.age", "temuku.050005.key.age"]);
 }

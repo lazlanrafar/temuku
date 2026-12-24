@@ -182,7 +182,7 @@ const TOOLS: &[Tool] = &[
         name: "get_backups",
         right: Right::Read,
         acts: false,
-        about: "Where the backups go: whether a GitHub repository is connected, which one, and the public age key that encrypts them. Never a token or a private key. With app, a Postgres that Temuku runs: whether its daily backups are on, how many days are kept and its recent backups.",
+        about: "Where the backups go: whether a GitHub repository is connected, which one, and the public age key that encrypts them, and the newest daily backup of the hub itself. Never a token or a private key. With app, a Postgres that Temuku runs: whether its daily backups are on, how many days are kept and its recent backups.",
         schema: object!(id!("app", "Optional: a Postgres that Temuku runs, from list_projects"); ""),
         run: Run::Now(get_backups),
     },
@@ -536,7 +536,7 @@ fn get_backups(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Valu
         return Ok(json!({ "on": view["on"], "keep_days": view["keep"], "next": view["next"], "backups": runs, "last_test": test }));
     }
     let backups = backups::load(&app.conn())?;
-    Ok(json!({ "set": backups.set, "repository": backups.repository, "public_key": backups.public_key }))
+    Ok(json!({ "set": backups.set, "repository": backups.repository, "public_key": backups.public_key, "hub": backups.hub }))
 }
 
 fn list_deploys(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value, ApiError> {

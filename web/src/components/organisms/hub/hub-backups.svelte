@@ -1,8 +1,9 @@
 <script lang="ts">
   import { api, message } from '../../../api'
   import { githubReturn, installUrl, postManifest } from '../../../backups'
-  import { dateTime } from '../../../format'
+  import { bytes, dateTime, when } from '../../../format'
   import { go } from '../../../router.svelte'
+  import { store } from '../../../store.svelte'
   import type { BackupSettings, GithubRepository } from '../../../types'
   import Button from '../../atoms/button.svelte'
   import Icon from '../../atoms/icon.svelte'
@@ -172,6 +173,20 @@
       </div>
     {:else}
       <div><Button type="button" onclick={() => (withToken = true)}>Use a token instead</Button></div>
+    {/if}
+  {/if}
+
+  {#if saved.set}
+    {#if saved.hub && !saved.hub.ok}
+      <p role="alert" class="alert break-words">
+        The backup of the hub itself failed. {saved.hub.message}
+        {saved.hub.worked_at ? `The last good one: ${when(saved.hub.worked_at, store.now)}.` : 'None worked yet.'} The hub tries again every hour.
+      </p>
+    {:else}
+      <p class="text-muted-ink text-xs">
+        The hub backs up its own data every day too.
+        {saved.hub ? `Last backup: ${when(saved.hub.at, store.now)} (${bytes(saved.hub.bytes)}).` : 'The first backup comes within a few minutes.'}
+      </p>
     {/if}
   {/if}
 
