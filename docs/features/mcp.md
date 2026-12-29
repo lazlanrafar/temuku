@@ -1,6 +1,6 @@
 # MCP contract
 
-AI agents inspect servers and deploy apps via `POST /mcp`, scoped to the permissions of the user who created the connection. This complements [deployer.md](deployer.md) and [projects.md](projects.md).
+AI agents inspect servers and deploy apps via `POST /mcp`, scoped to the permissions of the user who created the connection. This complements [deployer.md](../architecture/deployer.md) and [projects.md](projects.md).
 
 ## Rules
 
@@ -41,7 +41,7 @@ Static tokens use `Authorization: Bearer tmm_<64 hex>` (hashed at rest, shown on
 
 JSON-RPC 2.0 over a single `POST` returning `application/json` (no sessions, streams, or batches; max 64 KB). `GET` and `DELETE` return `405`.
 
-Supports protocol `2026-07-28` (handshake-free) as well as `initialize` for `2025-06-18` and `2025-11-25`. Supported methods: `ping`, `server/discover`, `tools/list`, `tools/call` (notifications return `202`). Missing or invalid tokens return `401` with `WWW-Authenticate: Bearer` (and OAuth discovery metadata when [OAuth](oauth.md) is enabled).
+Supports protocol `2026-07-28` (handshake-free) as well as `initialize` for `2025-06-18` and `2025-11-25`. Supported methods: `ping`, `server/discover`, `tools/list`, `tools/call` (notifications return `202`). Missing or invalid tokens return `401` with `WWW-Authenticate: Bearer` (and OAuth discovery metadata when [OAuth](../architecture/oauth.md) is enabled).
 
 - `2026-07-28` requests must send matching protocol version in `_meta` and `MCP-Protocol-Version`, method in `Mcp-Method`, and tool name in `Mcp-Name` (`400` with `-32020` on mismatch, `-32022` on unknown version).
 - Tool input schemas reject unknown fields. Read tools set `readOnlyHint`; only `deploy_app`, `rollback_app`, and `restart_app` set `destructiveHint`.
@@ -63,7 +63,7 @@ IDs match the web API (`app` is the app ID).
 | `get_app` | `app` | Config (`pre_deploy`, `command`, `restart`, `cron`), domains, env keys, refs, pending changes, active deploy, exit code |
 | `list_deploys` | `app` | Latest 20 deploys |
 | `get_deploy` | `deploy`, `wait?` | Waits up to 50 s for completion |
-| `get_backups` | `app?` | Admin backup settings (`set`, `repository`, `public_key`, and `hub`, the newest [backup of the hub's own data](deployer.md#hub-data); never secrets). With managed Postgres `app`: schedule, retention, latest 10 runs, and `last_test` |
+| `get_backups` | `app?` | Admin backup settings (`set`, `repository`, `public_key`, and `hub`, the newest [backup of the hub's own data](../architecture/deployer.md#hub-data); never secrets). With managed Postgres `app`: schedule, retention, latest 10 runs, and `last_test` |
 | `get_logs` | `app`, `lines?` | Max 500 lines / 64 KB. Env/file values of 6+ chars are replaced with `[hidden: KEY]` ([details](#values-in-logs)) |
 | `deploy_app` | `app`, `tag` | Queues deploy immediately; notes if pending config changes are included |
 | `rollback_app` | `app`, `deploy` | Rolls back to a prior deploy |

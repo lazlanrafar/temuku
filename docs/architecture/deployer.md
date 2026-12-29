@@ -50,7 +50,7 @@ Every container enforces `no-new-privileges`, drops all Linux capabilities excep
 
 - **Allowed fields**: image, env, port, memory, CPU, volumes (`temuku-APP-NAME`, local driver with no options), read-only mounted files, `command` (`Cmd`), and `restart` (`always` = `unless-stopped`, `on_failure` 1 to 100 retries, or `never`).
 - **Blocked fields**: host ports, `privileged`, devices, host namespaces, `VolumesFrom`, custom security options, runtimes, sysctls, and entrypoints.
-- **Database hooks**: managed databases also use `health_cmd` (Docker `CMD` healthcheck) and `after_start` (runs via `docker exec` once healthy, before route switch). See [projects.md](projects.md).
+- **Database hooks**: managed databases also use `health_cmd` (Docker `CMD` healthcheck) and `after_start` (runs via `docker exec` once healthy, before route switch). See [projects.md](../features/projects.md).
 - **Compatibility**: optional fields (`pre_deploy`, `command`, `restart`, `cron`, `health_cmd`, `after_start`, `noindex`) are omitted when unused so older deployers stay compatible (`409 deployer_outdated` when required). Commands allow up to 50 args of 4096 bytes each.
 
 ## Scheduled jobs
@@ -89,7 +89,7 @@ The hub backs up its own data once a day after 03:00 UTC while a backup reposito
 - **Release format**: tag `backup/KEY8/hub/YYYY-MM-DD` with `temuku.db.age` and `temuku.key.age`. Another run on the same day adds `temuku.HHMMSS.db.age` and `temuku.HHMMSS.key.age`; always use two files with the same time.
 - **Retention**: keeps the newest 14 days that worked. Older releases go with their tags, only below that prefix.
 - **Failures**: retries every hour. Telegram and the webhook get the first failure and the first success after it (event `backup`, `server` null). **Hub settings > Backups** shows the newest result. It opens no alert, because a `backup` alert belongs to a server.
-- **Restore**: follow "Restore the hub on a new server" in the [README](../README.md#update-and-remove). It needs the private key downloaded beforehand.
+- **Restore**: follow "Restore the hub on a new server" in the [README](../../README.md#update-and-remove). It needs the private key downloaded beforehand.
 
 ## Docker cleanup
 

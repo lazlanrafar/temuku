@@ -1,6 +1,6 @@
 # OAuth contract
 
-MCP clients that cannot hold a static token (such as Claude on web and mobile) connect through browser OAuth. Approved connections behave identically to token connections in [mcp.md](mcp.md).
+MCP clients that cannot hold a static token (such as Claude on web and mobile) connect through browser OAuth. Approved connections behave identically to token connections in [mcp.md](../features/mcp.md).
 
 `HUB` refers to `TEMUKU_PUBLIC_URL`. If `TEMUKU_PUBLIC_URL` is unset or neither HTTPS nor loopback, all OAuth endpoints return `404`.
 
@@ -33,7 +33,7 @@ WWW-Authenticate: Bearer resource_metadata="HUB/.well-known/oauth-protected-reso
 
 Registration stores nothing in the database. The `client_id` is `tmc_` plus base64url-encoded `{name, redirect_uris}`, revalidated on every request.
 
-- **Client name**: sanitized using connection naming rules ([mcp.md](mcp.md)), capped at 100 characters, with invalid characters replaced by spaces. Returned as `client_name`.
+- **Client name**: sanitized using connection naming rules ([mcp.md](../features/mcp.md)), capped at 100 characters, with invalid characters replaced by spaces. Returned as `client_name`.
 - **Redirect URIs**: 1 to 5 URIs, max 500 characters each, `https` or loopback `http` (`localhost`, `127.0.0.1`, `[::1]`), no fragments or userinfo, lowercase ASCII hosts, dotted-quad IPv4. Invalid values return `invalid_redirect_uri` or `invalid_client_metadata`.
 - **Auth method**: public clients only (`token_endpoint_auth_method` is always returned as `none`). URL-based client IDs (CIMD) are not supported yet.
 

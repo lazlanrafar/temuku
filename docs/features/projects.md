@@ -1,6 +1,6 @@
 # Projects contract
 
-A project groups services on a single server canvas and tracks variable references between them. This builds on [deployer.md](deployer.md).
+A project groups services on a single server canvas and tracks variable references between them. This builds on [deployer.md](../architecture/deployer.md).
 
 ## Model
 
@@ -81,7 +81,7 @@ Users who can view a server can view its projects; all mutations require admin. 
 | `GET /api/deploy/apps/{id}/tenants` | | `Tenant[]` |
 | `POST /api/deploy/apps/{id}/tenants/{tenant}/password` | | `{users: string[]}`; `409 left_over` |
 | `DELETE /api/deploy/apps/{id}/tenants/{tenant}` | `{name}` | `204`; `409 in_use` |
-| `POST /api/deploy/apps/{id}/tenants/{tenant}/use` | `{name}` | `{users: string[]}` ([deployer.md](deployer.md#backups)); `409 in_use`, `not_ready`, `no_project`; `400 wrong_name` |
+| `POST /api/deploy/apps/{id}/tenants/{tenant}/use` | `{name}` | `{users: string[]}` ([deployer.md](../architecture/deployer.md#backups)); `409 in_use`, `not_ready`, `no_project`; `400 wrong_name` |
 | `POST /api/projects/{id}/externals` | `{name, icon, container?, x?, y?}` | `External` |
 | `PATCH /api/projects/externals/{id}` | `{name?, icon?, container?}` | `External` |
 | `PUT /api/projects/externals/{id}/env` | `{set, remove}` | `External` |

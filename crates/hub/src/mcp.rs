@@ -1,4 +1,4 @@
-//! `POST /mcp`: the protocol for AI agents and its tools. The contract is docs/mcp.md.
+//! `POST /mcp`: the protocol for AI agents and its tools. The contract is docs/features/mcp.md.
 //! Every tool stands in `TOOLS` with its right, its schema and its function, so none can exist without a right.
 use crate::{
     alerts::{self, duration},

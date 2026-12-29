@@ -1,4 +1,4 @@
-//! The routes of docs/deployer.md. Every one that names an app goes through `deploy::find` or `deploy::find_by_token`.
+//! The routes of docs/architecture/deployer.md. Every one that names an app goes through `deploy::find` or `deploy::find_by_token`.
 //! Reading and deploying are plain functions that take who asks, so that they also work without HTTP.
 use crate::{
     api::{self, parse_id, ApiError, Body},

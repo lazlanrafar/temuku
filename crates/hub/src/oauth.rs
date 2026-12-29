@@ -1,4 +1,4 @@
-//! Connections made through the browser, for clients that cannot hold a token. The contract is docs/oauth.md.
+//! Connections made through the browser, for clients that cannot hold a token. The contract is docs/architecture/oauth.md.
 //! Strangers may call most of this: it writes nothing for them and keeps nothing of them except a bounded count.
 use crate::{
     api::{with_body, ApiError, Body},

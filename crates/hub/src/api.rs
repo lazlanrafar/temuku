@@ -1,4 +1,4 @@
-//! Routes, errors and request rules. The contract is docs/contract.md.
+//! Routes, errors and request rules. The contract is docs/architecture/contract.md.
 use crate::{
     alerts, apps, backup_runs, backups,
     auth::{self, User},

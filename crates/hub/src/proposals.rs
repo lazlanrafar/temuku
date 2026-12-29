@@ -1,4 +1,4 @@
-//! Changes that an agent asks for and an admin decides about. The contract is docs/mcp.md.
+//! Changes that an agent asks for and an admin decides about. The contract is docs/features/mcp.md.
 //! A proposal is checked by making the change and taking it back, so no check exists twice.
 use crate::{
     api::{ApiError, Body},

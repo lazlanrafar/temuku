@@ -97,7 +97,7 @@ Supports Ubuntu and Debian on `amd64` and `arm64`. Docker is optional.
 3. Configure domains, ports, health checks, and database variable references. Edits stay pending until you apply them, and every deploy snapshots its config for rollback.
 4. For CI, generate a deploy token scoped to one image and call the hub from GitHub Actions after pushing a tag.
 
-The deployer talks directly to the Docker socket API without shelling out, and only modifies resources it created. See [docs/deployer.md](docs/deployer.md) and [docs/projects.md](docs/projects.md) for details.
+The deployer talks directly to the Docker socket API without shelling out, and only modifies resources it created. See [docs/architecture/deployer.md](docs/architecture/deployer.md) and [docs/features/projects.md](docs/features/projects.md) for details.
 
 ## Users
 
@@ -122,7 +122,7 @@ Connections start as read-only on your chosen servers. Admins can also grant:
 
 Agents never see raw environment values or file contents, and you can revoke any connection immediately.
 
-Log redaction catches most secrets, though [some formats cannot be matched](docs/mcp.md#values-in-logs). Because application logs can contain prompt injection text, Temuku wraps untrusted output in random delimiters, and you should only grant `deploy` to agents whose actions you review.
+Log redaction catches most secrets, though [some formats cannot be matched](docs/features/mcp.md#values-in-logs). Because application logs can contain prompt injection text, Temuku wraps untrusted output in random delimiters, and you should only grant `deploy` to agents whose actions you review.
 
 ## Alerts
 
@@ -138,7 +138,7 @@ Mute a single server or all servers during maintenance. Alerts are still logged;
 
 ### Webhooks (Discord, Slack, and custom)
 
-Paste a webhook URL under **Hub settings**. Discord and Slack URLs are formatted automatically; other URLs receive JSON ([format](docs/contract.md#rules)).
+Paste a webhook URL under **Hub settings**. Discord and Slack URLs are formatted automatically; other URLs receive JSON ([format](docs/architecture/contract.md#rules)).
 
 ### Telegram
 
@@ -171,7 +171,7 @@ curl -fsSL https://temuku.example.com/install.sh | sudo sh
 
 ### Backing up hub data
 
-Once you connect a repository under **Hub settings > Backups**, the hub backs up its own data every day after 03:00 UTC. It uploads `temuku.db` and `temuku.key`, both encrypted, and keeps the newest 14 days that worked. Details are in [docs/deployer.md](docs/deployer.md#hub-data).
+Once you connect a repository under **Hub settings > Backups**, the hub backs up its own data every day after 03:00 UTC. It uploads `temuku.db` and `temuku.key`, both encrypted, and keeps the newest 14 days that worked. Details are in [docs/architecture/deployer.md](docs/architecture/deployer.md#hub-data).
 
 **Download the private key on the same page now and keep it offline.** Only that key opens the backups. The hub's own copy is lost together with the hub, and Temuku cannot recover it.
 
@@ -213,7 +213,7 @@ You need [age](https://github.com/FiloSottile/age), access to the backup reposit
 5. Point DNS and your HTTPS proxy to the new server, then start the hub (`docker compose up -d`, `docker start CONTAINER`, or `sudo systemctl start temuku-hub`). Agents and deployers reconnect with the tokens they have.
 6. Sign in, check your servers and projects, then delete the decrypted `temuku.db` and `temuku.key` from the folder you worked in.
 
-This restores the hub only. For app databases, see [Restore and weekly tests](docs/deployer.md#restore-and-weekly-tests).
+This restores the hub only. For app databases, see [Restore and weekly tests](docs/architecture/deployer.md#restore-and-weekly-tests).
 
 ## Forgot the password
 
@@ -240,7 +240,7 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 
 Run `scripts/check.sh` before pushing to lint, test, and build everything (requires Rust, bun, and Docker).
 
-- **Web app (`web/`)**: Run `bun install`, start mock data with `PORT=8099 bun mock.ts`, and run `bun run dev` in a second terminal. API reference: [docs/contract.md](docs/contract.md).
+- **Web app (`web/`)**: Run `bun install`, start mock data with `PORT=8099 bun mock.ts`, and run `bun run dev` in a second terminal. API reference: [docs/architecture/contract.md](docs/architecture/contract.md).
 - **Docs site (`site/`)**: Run `bun install` then `bun run dev`. Guide pages sync from this `README.md`, Reference pages sync from `docs/`, and landing copy lives in `site/src/content/i18n/en.json`.
 
 MIT licensed.

@@ -1,4 +1,4 @@
-//! Connections of AI agents: who may have one, what each may do, and how much. The contract is docs/mcp.md.
+//! Connections of AI agents: who may have one, what each may do, and how much. The contract is docs/features/mcp.md.
 use crate::{
     alerts::clip,
     api::{clean_name, parse_id, ApiError, Body},

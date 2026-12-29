@@ -1,0 +1,11 @@
+# Temuku docs
+
+How Temuku behaves and how it works inside. To install and use it, start with the [README](../README.md).
+
+| Page | What it covers |
+|---|---|
+| [Projects](features/projects.md) | The canvas, variable references, shared Postgres and Redis |
+| [MCP](features/mcp.md) | What AI agents may see and do, and how changes are approved |
+| [Core API](architecture/contract.md) | Agent reports, live updates, routes of the browser, alerts |
+| [Deployer](architecture/deployer.md) | Deploys, limits, jobs, domains and backups |
+| [OAuth](architecture/oauth.md) | Connections of MCP clients that cannot hold a token |

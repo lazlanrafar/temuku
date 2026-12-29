@@ -1,4 +1,4 @@
-// Mirrors docs/contract.md and crates/proto. Times are unix seconds, sizes are bytes.
+// Mirrors docs/architecture/contract.md and crates/proto. Times are unix seconds, sizes are bytes.
 export type Disk = { mount: string; fs: string; total: number; used: number }
 export type Group = {
   kind: 'coolify' | 'container' | 'service'
@@ -96,7 +96,7 @@ export type Growth = {
 }
 export type ApiError = { error: { code: string; message: string } }
 
-// The deployer and its projects. Mirrors docs/deployer.md and docs/projects.md.
+// The deployer and its projects. Mirrors docs/architecture/deployer.md and docs/features/projects.md.
 export type DeployOverview = {
   deployer: { connected: boolean; version: string | null; outdated: boolean; last_seen: number | null; images: string[] } | null // images: only for admins
   apps: DeployApp[]
@@ -200,14 +200,14 @@ export type External = {
   env_keys: string[]; refs: Ref[] // both empty for a viewer
 }
 
-/** What an AI agent may do through MCP. See docs/mcp.md. */
+/** What an AI agent may do through MCP. See docs/features/mcp.md. */
 export type Right = 'read' | 'logs' | 'deploy' | 'propose'
 export type Connection = {
   id: string; user: string; name: string; rights: Right[]; servers: string[] | null // null: all that the user sees
   created_at: number; expires_at: number; last_used: number | null; mine: boolean
   kind: 'token' | 'oauth'; client?: string | null // client: who connected through the browser, with its address. Foreign text
 }
-/** What the hub read from the request of an OAuth client. client is foreign text. See docs/oauth.md. */
+/** What the hub read from the request of an OAuth client. client is foreign text. See docs/architecture/oauth.md. */
 export type Consent = { client: string; address: string; asks: Right[]; loopback: boolean }
 /** open: the admin fills it in. before is null for env and files. */
 export type ProposalChange = Change & { open: boolean }

@@ -1,4 +1,4 @@
-//! The routes of docs/projects.md. They parse and answer; the work is in projects.rs.
+//! The routes of docs/features/projects.md. They parse and answer; the work is in projects.rs.
 use crate::{
     api::{parse_id, ApiError, Body},
     auth::User,
