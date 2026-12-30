@@ -10,6 +10,8 @@ pub struct Config {
     /// The folder Traefik watches, and the Docker network it shares with the apps.
     pub routes: PathBuf,
     pub network: String,
+    /// The container of Traefik. Empty: the one on that network which publishes the ports of `proxy`.
+    pub traefik: String,
     pub cert_resolver: String,
     pub wildcard_resolver: String,
     /// The first one is for http when there are two.
@@ -66,6 +68,7 @@ impl Config {
             images,
             routes: var("TEMUKU_ROUTES").into(),
             network: var("TEMUKU_NETWORK"),
+            traefik: var("TEMUKU_TRAEFIK"),
             cert_resolver: var("TEMUKU_CERT_RESOLVER"),
             wildcard_resolver: var("TEMUKU_WILDCARD_RESOLVER"),
             entrypoints: list(&or("TEMUKU_ENTRYPOINTS", "http,https")),
@@ -83,9 +86,9 @@ impl Config {
         if config.network.is_empty() || ["host", "none", "bridge", "default"].contains(&config.network.as_str()) {
             return Err("TEMUKU_NETWORK must be the Docker network that Traefik shares with the apps.".into());
         }
-        let words = [&config.network, &config.cert_resolver, &config.wildcard_resolver].into_iter().chain(&config.entrypoints);
+        let words = [&config.network, &config.traefik, &config.cert_resolver, &config.wildcard_resolver].into_iter().chain(&config.entrypoints);
         if let Some(bad) = words.into_iter().find(|w| !word(w)) {
-            return Err(format!("{bad} is not a valid name of a network, resolver or entrypoint."));
+            return Err(format!("{bad} is not a valid name of a network, container, resolver or entrypoint."));
         }
         if !(1..=2).contains(&config.entrypoints.len()) {
             return Err("TEMUKU_ENTRYPOINTS must name one entrypoint, or the one for http and the one for https.".into());
@@ -123,6 +126,7 @@ pub mod tests {
             ("TEMUKU_NETWORK", "host"),
             ("TEMUKU_NETWORK", ""),
             ("TEMUKU_NETWORK", "container:x"),
+            ("TEMUKU_TRAEFIK", "../x"),
             ("TEMUKU_CERT_RESOLVER", "a`b"),
             ("TEMUKU_ENTRYPOINTS", "a,b,c"),
             ("TEMUKU_PROXY", "ftp://127.0.0.1:80"),

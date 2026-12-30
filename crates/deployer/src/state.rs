@@ -9,7 +9,7 @@ use std::{
     },
     path::{Path, PathBuf},
 };
-use temuku_proto::deploy::{CronJob, Job, JobResult, Restart, Step};
+use temuku_proto::deploy::{CronJob, Job, JobResult, Network, Restart, Step};
 
 /// A field that a later version adds is empty in the files of this one.
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
@@ -47,6 +47,9 @@ pub struct Version {
     /// Its scheduled jobs, which run while it serves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cron: Vec<CronJob>,
+    /// The network of its project, with those that were asked to join it. None: the one of the settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -148,6 +151,9 @@ mod tests {
         assert_eq!(apps(&root), ["shop"]);
         fs::write(folder.path.join("state.json"), "{\"reached\": [\"a.test\"]}").unwrap();
         assert_eq!(folder.load().unwrap().reached, ["a.test"], "a later version can add fields");
+        // As 1.4.0 wrote it.
+        fs::write(folder.path.join("state.json"), r#"{"current":{"job":"1","image":"r.test/a","tag":"v1","digest":"sha256:0","spec":7,"stop_secs":30,"single":false,"domains":[]}}"#).unwrap();
+        assert_eq!(folder.load().unwrap().current.unwrap().network, None);
         fs::write(folder.path.join("state.json"), "{\"current\"").unwrap();
         assert!(folder.load().is_err());
         fs::remove_dir_all(root).unwrap();
