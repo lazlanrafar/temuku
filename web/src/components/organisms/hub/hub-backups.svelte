@@ -1,6 +1,7 @@
 <script lang="ts">
   import { api, message } from '../../../api'
   import { githubReturn, installUrl, postManifest } from '../../../backups'
+  import { download } from '../../../copy'
   import { bytes, dateTime, when } from '../../../format'
   import { go } from '../../../router.svelte'
   import { store } from '../../../store.svelte'
@@ -11,6 +12,7 @@
   import CopyLine from '../../molecules/copy-line.svelte'
   import Form from '../../molecules/form.svelte'
   import Modal from '../../molecules/modal.svelte'
+  import HubBucket from './hub-bucket.svelte'
 
   let saved = $state.raw<BackupSettings | null>(null)
   let error = $state('')
@@ -82,12 +84,9 @@
     show(await api<BackupSettings>('PUT', '/settings/backups', { repository: repository.trim(), token: token.trim() }))
   }
 
-  async function download() {
+  async function downloadKey() {
     const { identity } = await api<{ identity: string }>('POST', '/settings/backups/key')
-    const url = URL.createObjectURL(new Blob([identity], { type: 'text/plain' }))
-    Object.assign(document.createElement('a'), { href: url, download: 'temuku-backup-key.txt' }).click()
-    // Some browsers read the address only after click() returns.
-    setTimeout(() => URL.revokeObjectURL(url), 1000)
+    download('temuku-backup-key.txt', identity, 'text/plain')
     asking = false
     saved = await api<BackupSettings>('GET', '/settings/backups')
   }
@@ -201,13 +200,14 @@
       <div><Button type="button" onclick={() => (asking = true)}>Download private key</Button></div>
     </div>
   {/if}
+  {#if saved.set}<HubBucket />{/if}
 {:else if !error}
   <p class="text-muted-ink" role="status">Loading.</p>
 {/if}
 
 {#if asking}
   <Modal title="Download the private key" onclose={() => (asking = false)}>
-    <Form run={download} action="Download" danger>
+    <Form run={downloadKey} action="Download" danger>
       <p>Whoever has this file can read every backup. Keep it offline, for example on a USB stick in a safe place. The download is recorded and told on Telegram and the webhook.</p>
     </Form>
   </Modal>
