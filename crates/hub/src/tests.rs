@@ -1197,6 +1197,7 @@ const ADMINS: &[(&str, &str)] = &[
     ("PATCH", "/api/deploy/apps/{app}/backups"),
     ("POST", "/api/deploy/apps/{app}/backups"),
     ("POST", "/api/deploy/apps/{app}/backups/restore"),
+    ("POST", "/api/deploy/apps/{app}/backups/restore-volume"),
     ("GET", "/api/proposals"),
     ("GET", "/api/proposals/{id}"),
     ("POST", "/api/proposals/{id}/approve"),

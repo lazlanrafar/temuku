@@ -233,6 +233,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/deploy/apps/{app}/cron/{name}/run", post(cron::run))
         .route("/api/deploy/apps/{app}/backups", get(backup_runs::get).patch(backup_runs::update).post(backup_runs::start))
         .route("/api/deploy/apps/{app}/backups/restore", post(backup_runs::restore_now))
+        .route("/api/deploy/apps/{app}/backups/restore-volume", post(backup_runs::restore_volume_now))
         .route("/api/proposals", get(proposals::list))
         .route("/api/proposals/{id}", get(proposals::get))
         .route("/api/proposals/{id}/approve", post(proposals::approve))

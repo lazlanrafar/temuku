@@ -21,7 +21,7 @@ use futures_util::stream::{self, Stream};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use std::{collections::HashMap, convert::Infallible, time::Duration};
-use temuku_proto::deploy::{check, Backup, Docker, Dumped, FromDeployer, Restore, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
+use temuku_proto::deploy::{check, Archive, Backup, Docker, Dumped, FromDeployer, Restore, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
 use tokio::{
     sync::{
         mpsc::{self, error::TrySendError},
@@ -482,12 +482,27 @@ pub async fn backup(app: &App, server: &str, slug: String, backup: Backup) -> Re
     }
 }
 
-/// Has the deployer restore one backup file in the running Postgres `slug`, and waits for it: the tables it holds. The
+/// As `backup`, for the volumes of an app or the data of a Redis.
+pub async fn archive(app: &App, server: &str, slug: String, archive: Archive) -> Result<Vec<Dumped>, String> {
+    let ask = Box::new(move |ask| ToDeployer::Archive { ask, app: slug, archive });
+    match timeout(BACKUP, asked(app, server, ask).map_err(|e| e.message)?).await {
+        Ok(Ok(FromDeployer::Archive { error: Some(why), .. })) => Err(deploy::plain(&why)),
+        Ok(Ok(FromDeployer::Archive { files, .. })) => Ok(files),
+        Ok(_) => Err("The deployer lost its connection during the backup, or it was busy with other questions.".into()),
+        Err(_) => Err(format!("The deployer did not answer within {} hours.", BACKUP.as_secs() / 3600)),
+    }
+}
+
+/// Has the deployer restore one backup file in the running Postgres `slug`, or into its `volume`, and waits for it: the
+/// tables or the files it holds. The
 /// token and the private key in `restore` go only into the message over the deployer's TLS connection, and are wiped when
 /// it is dropped. The error says whether it is unknown how the restore ended: without an answer, the deployer may still be
 /// at it.
-pub async fn restore(app: &App, server: &str, slug: String, restore: Restore) -> Result<u64, (String, bool)> {
-    let ask = Box::new(move |ask| ToDeployer::Restore { ask, app: slug, restore });
+pub async fn restore(app: &App, server: &str, slug: String, volume: Option<String>, restore: Restore) -> Result<u64, (String, bool)> {
+    let ask = Box::new(move |ask| match volume {
+        None => ToDeployer::Restore { ask, app: slug, restore },
+        Some(volume) => ToDeployer::RestoreVolume { ask, app: slug, volume, restore },
+    });
     match timeout(BACKUP, asked(app, server, ask).map_err(|e| (e.message, false))?).await {
         // Written by the deployer, which never puts a value into it.
         Ok(Ok(FromDeployer::Restore { error: Some(why), .. })) => Err((deploy::plain(&why), false)),

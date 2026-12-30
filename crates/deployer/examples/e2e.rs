@@ -1015,6 +1015,11 @@ fn main() {
         sh("docker volume rm temuku-db-data");
     }
 
+    let (identity, uploads) = (temuku_age::Identity::generate().unwrap(), if ["backup", "restore", "archive"].into_iter().any(want) { uploads() } else { Default::default() });
+    if want("archive") {
+        archives(&t, &identity, &uploads);
+    }
+
     // A restore needs the backups first.
     if want("backup") || want("restore") {
         title("backups go encrypted from the server to GitHub, and nothing of them stays on the disk");
@@ -1031,8 +1036,6 @@ fn main() {
         let armed = Command::new("docker").args(["exec", "temuku-pgb-live", "psql", "-U", "shop", "-d", "shop", "-v", "ON_ERROR_STOP=1", "-qc", trap, "-c", "alter role shop set search_path = public"]).status().unwrap();
         assert!(armed.success(), "the trap was not made");
 
-        let uploads = uploads();
-        let identity = temuku_age::Identity::generate().unwrap();
         fs::write("/tmp/backup-key.txt", identity.to_file().as_bytes()).unwrap();
         let backup = |ask: u32, release: u64, dumps: Value, others: Value| {
             let from = t.hub.mark();
@@ -1095,6 +1098,7 @@ fn main() {
         assert!(errors[0].starts_with("pg_dump of nothere ended with exit code 1.") && errors[0].contains("nothere"), "{errors:?}");
         assert_eq!(errors[1], "GitHub answered the upload with HTTP 500.");
         assert_eq!(left(), "", "a backup file stayed after a failure");
+        sandboxes(&t, &identity);
         if want("restore") {
             restores(&t, &identity, &uploads);
         }
@@ -1106,7 +1110,7 @@ fn main() {
         t.kill();
         t.revive();
         t.hub.wait("hello", from, 20, |m| matches!(m, FromDeployer::Hello { .. }).then_some(()));
-        assert_eq!(left(), "", "a leftover stayed after a start");
+        until("a leftover goes after a start", 30, || left().is_empty() && !databases().contains("temuku_restore_test"));
         // The restores replace shop by its restored copy.
         assert_eq!(databases(), if want("restore") { "postgres,shop_restored_20261219,template0,template1" } else { "postgres,shop,template0,template1" });
         t.good("pgb", json!({ "do": "remove", "data": true }));
@@ -1152,6 +1156,251 @@ fn sha256(bytes: &[u8]) -> String {
 /// The databases of the Postgres of the backups.
 fn databases() -> String {
     sh("docker exec temuku-pgb-live psql -U postgres -tAc \"select string_agg(datname, ',' order by datname) from pg_database\"")
+}
+
+/// The answer to a question about backups. Asked again while the deployer still looks at what a dead one left.
+fn answered(t: &Test, kind: &str, app: &str, more: Value) -> FromDeployer {
+    static ASK: AtomicI64 = AtomicI64::new(2000);
+    loop {
+        let (n, from) = (ASK.fetch_add(1, SeqCst) as u32, t.hub.mark());
+        let mut message = json!({ "type": kind, "ask": n, "app": app });
+        message.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        t.hub.send(message);
+        let got = t.hub.wait(kind, from, 300, |m| match m {
+            FromDeployer::Backup { ask, error, .. } | FromDeployer::Archive { ask, error, .. } | FromDeployer::Restore { ask, error, .. } if *ask == n => Some((m.clone(), error.clone())),
+            _ => None,
+        });
+        match got.1 {
+            (_, Some(e)) if e.starts_with("Another backup") => sleep(ms(500)),
+            (m, _) => return m,
+        }
+    }
+}
+
+fn reborn(t: &Test) {
+    let from = t.hub.mark();
+    t.kill();
+    sleep(ms(500));
+    t.revive();
+    t.hub.wait("hello", from, 20, |m| matches!(m, FromDeployer::Hello { .. }).then_some(()));
+}
+
+/// The weekly test in a Postgres of its own: a database with FORCE ROW LEVEL SECURITY and a policy for a role that owns
+/// nothing, which Temuku did not make.
+fn sandboxes(t: &Test, identity: &temuku_age::Identity) {
+    title("the weekly test restores into a Postgres of its own, with the roles of the backup");
+    let psql = |db: &str, sql: &str| {
+        let done = Command::new("docker").args(["exec", "temuku-pgb-live", "psql", "-U", "postgres", "-d", db, "-v", "ON_ERROR_STOP=1", "-tAc", sql]).output().unwrap();
+        assert!(done.status.success(), "{sql}: {}", String::from_utf8_lossy(&done.stderr));
+        String::from_utf8_lossy(&done.stdout).trim().to_string()
+    };
+    psql("postgres", "create role guard login password 's3cret-guard'");
+    psql("postgres", "create role auditor");
+    psql("postgres", "create database guarded owner guard");
+    for sql in ["create table g (x int)", "insert into g values (1), (2)", "alter table g owner to guard", "alter table g enable row level security", "alter table g force row level security", "create policy p on g for select to auditor using (true)", "grant select on g to auditor"] {
+        psql("guarded", sql);
+    }
+    let backup = |asset: &str, others: &str| {
+        let body = json!({ "recipient": identity.recipient().to_string(), "repository": "acme/backups", "release": 8, "token": "github_pat_e2e_s3cret", "dumps": [{ "database": "postgres", "asset": asset }], "others": others, "globals": format!("globals{others}.sql.age"), "copy": bucket() });
+        let FromDeployer::Backup { dumps, error, .. } = answered(t, "backup", "pgb", json!({ "backup": body })) else { unreachable!() };
+        assert_eq!(error, None);
+        dumps
+    };
+    // Its owner may not read its own rows, and the reason says what to do. Then it may, and everything goes to both places.
+    let dumps = backup("postgres.010101.dump.age", ".010101");
+    let failed = dumps.iter().find(|d| d.database == "guarded").unwrap().error.clone().unwrap_or_default();
+    assert!(failed.contains("row-level security") && failed.ends_with("ALTER ROLE \"guard\" BYPASSRLS;"), "{failed}");
+    println!("     says: {failed}");
+    psql("postgres", "alter role guard bypassrls");
+    let dumps = backup("postgres.020202.dump.age", "");
+    assert!(dumps.iter().all(|d| d.error.is_none() && d.copy_error.is_none()), "{dumps:?}");
+    for file in ["postgres.020202.dump.age", "globals.sql.age", "guarded.dump.age", "shop.dump.age"] {
+        assert_eq!(fs::read(format!("/tmp/uploads/{file}")).unwrap(), fs::read(format!("/tmp/bucket/copies/backup/abcd1234/e2e/2026-12-30/{file}")).unwrap(), "{file}");
+    }
+    // A name that is taken in the bucket is not replaced, and the backup itself works.
+    let dumps = backup("postgres.030303.dump.age", "");
+    let globals = dumps.iter().find(|d| d.database == "globals").unwrap();
+    assert!(globals.error.is_none() && globals.copy_error.as_deref().is_some_and(|e| e.starts_with("The bucket already holds a file of that name")), "{globals:?}");
+
+    let sha_of = |name: &str| sha256(&fs::read(format!("/tmp/uploads/{name}")).unwrap());
+    let volumes = || sh("docker volume ls -q | sort");
+    let (before, real) = (volumes(), databases());
+    let body = |asset: usize, owner: &str, globals: bool| {
+        let globals = globals.then(|| json!([4, sha_of("globals.sql.age")]));
+        json!({ "restore": { "repository": "acme/backups", "asset": asset, "token": "github_pat_e2e_s3cret", "identity": identity.to_secret().as_str(), "owner": owner, "sha256": sha_of(ASSETS[asset - 1]), "sandbox": { "globals": globals } } })
+    };
+    let test = |asset: usize, owner: &str, globals: bool| {
+        let FromDeployer::Restore { tables, error, .. } = answered(t, "restore", "pgb", body(asset, owner, globals)) else { unreachable!() };
+        assert_eq!(sh("docker ps -aq --filter name=temuku-sandbox"), "", "the container of the test stayed");
+        assert_eq!(volumes(), before, "a volume of the test stayed");
+        (tables, error)
+    };
+    assert_eq!(test(5, "guard", true), (1, None));
+    // The dump of shop holds the trap for a superuser. Here one restores it, and the real Postgres never hears of it.
+    assert_eq!(test(1, "shop", true), (1, None));
+    assert_eq!(psql("postgres", "select string_agg(rolname, ',') from pg_roles where rolsuper"), "postgres");
+    // It proves something: without the roles the policy cannot come back.
+    let (_, error) = test(5, "guard", false);
+    assert!(error.as_deref().is_some_and(|e| e.contains("auditor")), "{error:?}");
+    println!("     says: {}", error.unwrap());
+    assert_eq!(databases(), real, "nothing in the real Postgres");
+
+    // The deployer dies in the middle.
+    let mut message = body(5, "guard", true);
+    message.as_object_mut().unwrap().extend(json!({ "type": "restore", "ask": 1999, "app": "pgb" }).as_object().unwrap().clone());
+    t.hub.send(message);
+    until("the container of the test", 60, || !sh("docker ps -q --filter name=temuku-sandbox").is_empty());
+    let made = sh("docker inspect -f '{{.HostConfig.NetworkMode}} {{.HostConfig.Memory}} {{len .HostConfig.PortBindings}} {{len .Mounts}}' temuku-sandbox");
+    assert_eq!(made, "none 536870912 0 1");
+    reborn(t);
+    until("the test of the dead deployer is gone", 30, || sh("docker ps -aq --filter name=temuku-sandbox").is_empty() && volumes() == before);
+    psql("postgres", "drop database guarded");
+    psql("postgres", "drop role guard");
+    psql("postgres", "drop role auditor");
+    println!("     guarded and shop came back in a container without a network, which is gone, after a crash too");
+}
+
+/// Volumes and Redis: read while the app stands still, put back, and nothing stands still or is lost when the deployer dies.
+fn archives(t: &Test, identity: &temuku_age::Identity, uploads: &Arc<Mutex<Vec<(String, String)>>>) {
+    title("a volume is backed up while its app is paused, and restored with owners and modes");
+    let image = "postgres:18-alpine";
+    let in_volume = |volume: &str, command: &str| sh(&format!("docker run --rm --network none -v {volume}:/d {image} sh -ec 'cd /d; {command}'"));
+    // Every path with its kind, mode, owner, links and content.
+    let content = |volume: &str| in_volume(volume, "find . | sort | while read -r f; do stat -c \"%n %F %a %u %g %h\" \"$f\"; done; find . -type l | sort | while read -r f; do readlink \"$f\"; done; find . -type f -exec md5sum {} + | sort");
+    let spec = json_with(t.spec("v1", "files.test", 201), "volumes", json!([{ "name": "data", "path": "/data" }]));
+    t.good("files", spec);
+    in_volume("temuku-files-data", "mkdir -p sub/deep; echo hello >a; echo \"two words\" >\"sub/b c\"; ln a hard; ln -s /etc/passwd link; ln -s ../../../x sub/up; mkfifo pipe; mkdir -p sub/$(printf %0120d 7)/$(printf %0120d 8); echo long >sub/$(printf %0120d 7)/$(printf %0120d 8)/f; chown 1234:55 a sub/deep; chmod 4640 a; chmod 700 sub/deep; chown 77:88 .; chmod 751 .");
+    let first = content("temuku-files-data");
+    let running = || sh("docker inspect -f '{{.State.Status}}' temuku-files-live");
+    let archive = |app: &str, release: u64, more: Value| {
+        let mut body = json!({ "recipient": identity.recipient().to_string(), "repository": "acme/backups", "release": release, "token": "github_pat_e2e_s3cret", "copy": bucket() });
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let FromDeployer::Archive { files, error, .. } = answered(t, "archive", app, json!({ "archive": body })) else { unreachable!() };
+        assert_eq!(error, None);
+        files.into_iter().next().unwrap()
+    };
+    let data = |asset: &str| json!({ "volumes": [{ "name": "data", "asset": asset }] });
+    let clean = || {
+        assert_eq!(running(), "running");
+        assert_eq!(sh("docker ps -aq --filter label=temuku.helper; find /var/lib/temuku-deployer/backup -type f"), "", "something stayed");
+    };
+    let done = archive("files", 9, data("data.tar.gz.age"));
+    assert_eq!((done.error, done.copy_error, done.asset_id), (None, None, Some(6)));
+    clean();
+    let file = fs::read("/tmp/uploads/data.tar.gz.age").unwrap();
+    assert_eq!((done.bytes, done.sha256), (file.len() as u64, Some(sha256(&file))));
+    assert_eq!(file, fs::read("/tmp/bucket/copies/backup/abcd1234/e2e/2026-12-30/data.tar.gz.age").unwrap());
+    // By hand, as the guide says.
+    fs::write("/tmp/archive-key.txt", identity.to_file().as_bytes()).unwrap();
+    let by_hand = sh(&format!("docker run --rm -v /tmp/uploads:/u:ro -v /tmp/archive-key.txt:/k.txt:ro {image} sh -ec 'apk add -q age >/dev/null; age -d -i /k.txt /u/data.tar.gz.age | tar -xz -C /tmp; cat /tmp/data/a \"/tmp/data/sub/b c\"'"));
+    assert_eq!(by_hand, "hello\ntwo words");
+
+    let restore = |asset: usize, test: bool| {
+        let sha = sha256(&fs::read(format!("/tmp/uploads/{}", ASSETS[asset - 1])).unwrap());
+        let mut body = json!({ "repository": "acme/backups", "asset": asset, "token": "github_pat_e2e_s3cret", "identity": identity.to_secret().as_str(), "owner": "", "sha256": sha });
+        if test {
+            body["sandbox"] = json!({});
+        }
+        json!({ "volume": "data", "restore": body })
+    };
+    let restored = |asset: usize, test: bool| {
+        let FromDeployer::Restore { tables, error, .. } = answered(t, "restore_volume", "files", restore(asset, test)) else { unreachable!() };
+        (tables, error)
+    };
+    let kept = || sh("docker volume ls -q | grep files-data-before || true");
+    let started = || sh("docker inspect -f '{{.State.StartedAt}}' temuku-files-live");
+    // Other content, which the restore replaces and keeps.
+    in_volume("temuku-files-data", "rm -r a hard sub; echo new >only-now; chown 5:5 .");
+    let (second, since) = (content("temuku-files-data"), started());
+    assert_eq!(restored(6, true), (3, None), "the weekly test reads it and changes nothing");
+    let cut = file.len() - 40;
+    let mut broken = vec![];
+    temuku_age::encrypt(&identity.recipient(), &file[..cut], &mut broken).unwrap();
+    fs::write("/tmp/uploads/broken.tar.gz.age", &broken).unwrap();
+    let (_, error) = restored(7, false);
+    assert!(error.as_deref().is_some_and(|e| e.contains("so nothing was changed")), "{error:?}");
+    println!("     says: {}", error.unwrap());
+    assert_eq!((content("temuku-files-data"), started(), kept()), (second.clone(), since, String::new()));
+    assert_eq!(restored(6, false), (3, None));
+    clean();
+    assert_eq!(content("temuku-files-data"), first);
+    let before = kept();
+    assert_eq!(content(&before), second, "what was there is kept");
+    assert_eq!(sh(&format!("docker volume inspect -f '{{{{json .Labels}}}}' {before}")), r#"{"temuku.app":"files","temuku.managed":"true"}"#);
+    assert_eq!(t.one("files", "files.test", &[201]), 201);
+    println!("     every owner, mode and link came back, and {before} keeps what was there");
+
+    title("the deployer dies while an app is paused or stopped for its volume");
+    in_volume("temuku-files-data", "dd if=/dev/urandom of=big bs=1M count=250 2>/dev/null");
+    let big = content("temuku-files-data");
+    let ask = |kind: &str, more: Value| {
+        let mut message = json!({ "type": kind, "ask": 1998, "app": "files" });
+        message.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        t.hub.send(message);
+    };
+    for delay in [0, 300] {
+        let mut body = json!({ "recipient": identity.recipient().to_string(), "repository": "acme/backups", "release": 9, "token": "github_pat_e2e_s3cret" });
+        body.as_object_mut().unwrap().extend(data("data.111111.tar.gz.age").as_object().unwrap().clone());
+        until("the deployer is done with what was before", 30, || sh("ls /var/lib/temuku-deployer/backup").is_empty());
+        sleep(ms(6000));
+        ask("archive", json!({ "archive": body }));
+        let end = Instant::now() + Duration::from_secs(60);
+        while running() != "paused" {
+            assert!(Instant::now() < end, "never paused");
+        }
+        sleep(ms(delay));
+        t.kill();
+        sleep(ms(700));
+        assert_eq!(running(), "paused", "killed too late to prove something");
+        t.revive();
+        until("the app goes on", 20, || running() == "running");
+        until("the helper is gone", 20, || sh("docker ps -aq --filter label=temuku.helper").is_empty());
+        println!("     paused + {delay} ms: runs again");
+    }
+    let whole = archive("files", 9, data("data.222222.tar.gz.age"));
+    assert_eq!(whole.error, None);
+    println!("     {} bytes with 250 MB in the volume", whole.bytes);
+    // While the old content is copied, and once the volume is no longer what it was.
+    for stage in ["\"replacing\":false", "\"replacing\":true"] {
+        sleep(ms(6000));
+        ask("restore_volume", restore(6, false));
+        let note = || fs::read_to_string("/var/lib/temuku-deployer/backup/restoring-files").unwrap_or_default();
+        let end = Instant::now() + Duration::from_secs(120);
+        while !(note().contains(stage) && running() == "exited") {
+            assert!(Instant::now() < end, "never {stage}");
+        }
+        t.kill();
+        assert!(note().contains(stage) && running() == "exited", "killed too late to prove something");
+        t.revive();
+        until("the app runs", 90, || running() == "running" && sh("ls /var/lib/temuku-deployer/backup").is_empty() && sh("docker ps -aq --filter label=temuku.helper").is_empty());
+        assert_eq!((content("temuku-files-data"), kept()), (big.clone(), before.clone()), "the volume is as it was");
+        println!("     killed at {stage}: runs again with all of its data");
+    }
+
+    title("the data of a Redis goes along without a pause");
+    sh("docker tag redis:8-alpine localhost:5000/library/redis:8-alpine && docker push -q localhost:5000/library/redis:8-alpine");
+    t.good("kv", json!({ "image": "localhost:5000/library/redis", "tag": "8-alpine", "digest": null, "port": 6379, "domains": [], "blocked_paths": [],
+        "env": { "REDISCLI_AUTH": "s3cret-kv" }, "files": [{ "path": "/etc/temuku/redis.conf", "content": "appendonly yes\nrequirepass s3cret-kv\n" }],
+        "volumes": [{ "name": "data", "path": "/data" }], "health_path": null, "health_secs": 60, "single": true, "drain_secs": 0, "stop_secs": 30, "memory_mb": 256, "milli_cpus": null,
+        "command": ["redis-server", "/etc/temuku/redis.conf"], "health_cmd": ["redis-cli", "ping"] }));
+    sh("docker exec temuku-kv-live redis-cli set k kept");
+    let done = archive("kv", 9, json!({ "redis": "dump.rdb.age" }));
+    assert_eq!((done.database.as_str(), done.error, done.copy_error), ("redis", None, None));
+    // By hand, as the guide says: a second Redis loads the file, and the first takes everything from it.
+    sh(&format!("mkdir -p /tmp/rdb; docker run --rm -v /tmp/uploads:/u:ro -v /tmp/rdb:/o -v /tmp/archive-key.txt:/k.txt:ro {image} sh -ec 'apk add -q age >/dev/null; age -d -i /k.txt -o /o/dump.rdb /u/dump.rdb.age; chmod 644 /o/dump.rdb'"));
+    sh("docker exec temuku-kv-live redis-cli set k lost; docker run -d --name old-kv --network coolify -v /tmp/rdb:/data redis:8-alpine redis-server --protected-mode no");
+    until("the second Redis", 30, || sh("docker exec old-kv redis-cli get k || true") == "kept");
+    sh("docker exec temuku-kv-live redis-cli replicaof old-kv 6379");
+    until("the first Redis took it", 30, || sh("docker exec temuku-kv-live redis-cli get k") == "kept");
+    sh("docker exec temuku-kv-live redis-cli replicaof no one; docker rm -f old-kv");
+    t.good("kv", json!({ "do": "restart" }));
+    until("Redis after a restart", 30, || sh("docker exec temuku-kv-live redis-cli get k || true") == "kept");
+    let log = fs::read_to_string("/tmp/deployer.log").unwrap();
+    assert!(!log.contains("AGE-SECRET-KEY") && !log.contains("s3cret"));
+    t.good("files", json!({ "do": "remove", "data": true }));
+    assert_eq!(sh("docker volume ls -q | grep files-data || true"), "", "the kept copy goes with the data of the app");
+    t.good("kv", json!({ "do": "remove", "data": true }));
+    uploads.lock().unwrap().clear();
 }
 
 /// Restores of the backups that `backup` made: one into a new database that the app then uses, one of `postgres`, and the
@@ -1281,8 +1530,16 @@ fn postgres_spec(password: &str) -> Value {
 
 /// A GitHub for the uploads of backups on 127.0.0.1:8091, plain HTTP, as `TEMUKU_E2E_UPLOADS` of the e2e build says. Keeps
 /// each file in /tmp/uploads and returns the path and the authorization of each upload. Release 666 refuses with 500. A GET
-/// of asset 1, 2 or 3 on api.github.com is sent once to objects.githubusercontent.com, which serves the file; each GET is
-/// kept as `GET HOST PATH ACCEPT`.
+/// of an asset, by its place in `ASSETS`, on api.github.com is sent once to objects.githubusercontent.com, which serves the
+/// file; each GET is kept as `GET HOST PATH ACCEPT`.
+///
+/// It is the bucket of the second copy too: a PUT is kept in /tmp/bucket, and refused when the name is taken.
+const ASSETS: [&str; 7] = ["shop.dump.age", "postgres.dump.age", "changed.dump.age", "globals.sql.age", "guarded.dump.age", "data.tar.gz.age", "broken.tar.gz.age"];
+
+fn bucket() -> Value {
+    json!({ "endpoint": "https://e2e.r2.cloudflarestorage.com", "region": "auto", "name": "copies", "access_key": "e2e-id", "secret_key": "s3cret-bucket", "prefix": "backup/abcd1234/e2e/2026-12-30" })
+}
+
 fn uploads() -> Arc<Mutex<Vec<(String, String)>>> {
     let taken = Arc::new(Mutex::new(vec![]));
     let listener = TcpListener::bind("127.0.0.1:8091").unwrap();
@@ -1316,9 +1573,9 @@ fn uploads() -> Arc<Mutex<Vec<(String, String)>>> {
             let path = first.split(' ').nth(1).unwrap().to_string();
             if first.starts_with("GET ") {
                 kept.lock().unwrap().push((format!("GET {host}{path} {accept}"), auth));
-                let name = ["shop", "postgres", "changed"].into_iter().zip(1..).find(|(_, n)| path == format!("/repos/acme/backups/releases/assets/{n}")).map(|(f, _)| f);
+                let name = ASSETS.into_iter().zip(1..).find(|(_, n)| path == format!("/repos/acme/backups/releases/assets/{n}")).map(|(f, _)| f);
                 let _ = match (host.as_str(), name, path.strip_prefix("/files/")) {
-                    ("api.github.com", Some(f), _) => write!(s, "HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/files/{f}.dump.age\r\nContent-Length: 0\r\n\r\n"),
+                    ("api.github.com", Some(f), _) => write!(s, "HTTP/1.1 302 Found\r\nLocation: https://objects.githubusercontent.com/files/{f}\r\nContent-Length: 0\r\n\r\n"),
                     ("objects.githubusercontent.com", _, Some(f)) => {
                         let body = fs::read(format!("/tmp/uploads/{f}")).unwrap();
                         write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).and_then(|_| s.write_all(&body))
@@ -1327,16 +1584,22 @@ fn uploads() -> Arc<Mutex<Vec<(String, String)>>> {
                 };
                 continue;
             }
+            if first.starts_with("PUT ") {
+                assert!(host == "e2e.r2.cloudflarestorage.com" && auth.starts_with("AWS4-HMAC-SHA256 Credential=e2e-id/") && !auth.contains("s3cret"), "{host} {auth}");
+                let file = format!("/tmp/bucket{path}");
+                fs::create_dir_all(std::path::Path::new(&file).parent().unwrap()).unwrap();
+                let mut to: Box<dyn Write> = if fs::exists(&file).unwrap() { Box::new(std::io::sink()) } else { Box::new(fs::File::create(&file).unwrap()) };
+                let taken = fs::metadata(&file).unwrap().len() > 0;
+                std::io::copy(&mut from.by_ref().take(length), &mut to).unwrap();
+                let _ = write!(s, "HTTP/1.1 {}\r\nContent-Length: 0\r\n\r\n", if taken { "412 Precondition Failed" } else { "200 OK" });
+                continue;
+            }
             let name = path.rsplit("name=").next().unwrap().to_string();
             let mut file = fs::File::create(format!("/tmp/uploads/{name}")).unwrap();
             std::io::copy(&mut from.by_ref().take(length), &mut file).unwrap();
             let code = if path.contains("/releases/666/") { "500 Internal Server Error" } else { "201 Created" };
             // The ids that the downloads above serve.
-            let id = match name.as_str() {
-                "shop.dump.age" => 1,
-                "postgres.dump.age" => 2,
-                _ => 9,
-            };
+            let id = ASSETS.iter().position(|a| *a == name).map_or(99, |i| i + 1);
             kept.lock().unwrap().push((path, auth));
             let answer = format!("{{\"id\":{id},\"name\":\"{name}\"}}");
             let _ = write!(s, "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len());

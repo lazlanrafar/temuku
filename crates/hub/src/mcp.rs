@@ -182,8 +182,8 @@ const TOOLS: &[Tool] = &[
         name: "get_backups",
         right: Right::Read,
         acts: false,
-        about: "Where the backups go: whether a GitHub repository is connected, which one, and the public age key that encrypts them, and the newest daily backup of the hub itself. Never a token or a private key. With app, a Postgres that Temuku runs: whether its daily backups are on, how many days are kept and its recent backups.",
-        schema: object!(id!("app", "Optional: a Postgres that Temuku runs, from list_projects"); ""),
+        about: "Where the backups go: whether a GitHub repository is connected, which one, and the public age key that encrypts them, and the newest backup of the hub itself. Never a token or a private key. With app, a Postgres or Redis that Temuku runs or an app with volumes: whether its backups are on, how often they run, how many days are kept and the recent ones.",
+        schema: object!(id!("app", "Optional: a database that Temuku runs or an app with volumes, from list_projects"); ""),
         run: Run::Now(get_backups),
     },
     Tool {
@@ -533,7 +533,7 @@ fn get_backups(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Valu
         let view = json_of(backup_runs::view(app, &caller.user, text(args, "app"))?)?;
         let runs: Vec<Value> = view["runs"].as_array().into_iter().flatten().take(10).map(|r| pick(r, &["kind", "started", "ended", "outcome", "message", "tag", "databases"])).collect();
         let test = (!view["test"].is_null()).then(|| pick(&view["test"], &["started", "ended", "outcome", "message", "databases"]));
-        return Ok(json!({ "on": view["on"], "keep_days": view["keep"], "next": view["next"], "backups": runs, "last_test": test }));
+        return Ok(json!({ "on": view["on"], "keep_days": view["keep"], "every_hours": view["hours"], "next": view["next"], "backups": runs, "last_test": test }));
     }
     let backups = backups::load(&app.conn())?;
     Ok(json!({ "set": backups.set, "repository": backups.repository, "public_key": backups.public_key, "hub": backups.hub }))

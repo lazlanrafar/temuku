@@ -13,6 +13,7 @@ mod live;
 mod login;
 mod logs;
 mod route;
+mod sandbox;
 mod state;
 mod tenant;
 mod web;

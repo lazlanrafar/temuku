@@ -7,7 +7,7 @@
 //! A restore (D44) goes the other way: the file comes from api.github.com into such a file without a name, and only when its
 //! SHA-256 is the one the deployer saw at the upload does it go through age with the private key of the hub into the stdin
 //! of pg_restore in the running container. It goes into a new database, never over one. Only the encrypted file is on the
-//! disk, never a plain byte.
+//! disk, never a plain byte. The weekly test restores into a Postgres of its own, see `sandbox`.
 //!
 //! With a bucket in the job every file also goes there, after GitHub and whatever GitHub said (TEMUKU-089).
 use crate::{
@@ -218,6 +218,9 @@ impl Deployer {
         let key = (check::name(app) && check::restore(r)).then(|| r.identity.parse::<Identity>().ok()).flatten();
         let key = key.ok_or("The hub asked for a restore with a name, a key or a token that is not allowed.")?;
         let Ok(_one) = self.backing.try_lock() else { return Err("Another backup or restore runs on this server. Try again when it ends.".into()) };
+        if let Some(sandbox) = &r.sandbox {
+            return self.sandboxed(app, r, sandbox, &key);
+        }
         let container = serving(&self.cfg.state, app)?;
         let file = fetch(&self.cfg.state, r, r.asset, &r.sha256)?;
         let (into, test) = (r.database.as_deref().unwrap_or(check::TEST_DATABASE), r.database.is_none());
@@ -906,6 +909,48 @@ pub mod tests {
         assert!(made.iter().all(|i| i.contains(&format!("DROP DATABASE IF EXISTS \"{test}\" WITH (FORCE);\nCREATE DATABASE \"{test}\""))), "dropped before it is made");
         assert!(made[0].contains("OWNER \"postgres\"") && !made[0].contains("rolsuper"), "{}", made[0]);
         assert!(!fake.deployer.cfg.state.join("backup/testing-shop").exists());
+    }
+
+    #[test]
+    fn the_weekly_test_runs_in_a_postgres_of_its_own_that_is_always_removed() {
+        use temuku_proto::deploy::Sandbox;
+        github();
+        let asked = std::sync::Arc::new(Mutex::new(vec![]));
+        let (seen, mut start) = (asked.clone(), 0);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], move |a| {
+            seen.lock().unwrap().push(a.to_string());
+            start += i32::from(a.ends_with("/temuku-sandbox/start"));
+            (start == 3 && a.ends_with("/temuku-sandbox/start")).then_some("no memory left")
+        });
+        serving(&fake);
+        let gone = || assert_eq!(fake.containers.lock().unwrap().len(), 1, "the container of the test stayed");
+        // A database that Temuku did not make, with the roles of its backup.
+        let mut r = restore(7, "keeper", None);
+        (r.mark, r.sandbox) = (String::new(), Some(Sandbox { globals: Some((8, r.sha256.clone())) }));
+        assert_eq!(fake.deployer.run_restore("shop", &r), Ok(3));
+        gone();
+        {
+            let execs = fake.execs.lock().unwrap();
+            let cmds: Vec<_> = execs.iter().map(|(e, _)| e["Cmd"].as_array().unwrap().iter().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(" ")).collect();
+            assert_eq!(cmds[1], "psql -X -q --no-password --username=postgres --dbname=postgres", "the roles, without a stop at an error");
+            assert_eq!(cmds[3], "pg_restore --single-transaction --exit-on-error --no-password --username=postgres --dbname=temuku_restore_test");
+            assert_eq!((execs[1].1.as_str(), execs[3].1.as_str()), (PLAIN, PLAIN));
+            assert_eq!(execs[2].1, "CREATE DATABASE \"temuku_restore_test\" OWNER \"keeper\" TEMPLATE template0;\n");
+            // Nothing of it in the real Postgres.
+            let asked = asked.lock().unwrap();
+            assert!(asked.iter().filter(|a| a.ends_with("/exec")).all(|a| a == "POST /containers/temuku-sandbox/exec"), "{asked:?}");
+        }
+        // Without the roles its owner is made. A file that was changed, and a container that does not start.
+        r.sandbox = Some(Sandbox::default());
+        r.asset = 5;
+        r.sha256 = sha256(&changed());
+        let e = fake.deployer.run_restore("shop", &r).unwrap_err();
+        assert!(e.starts_with("The backup file does not open with the backup key"), "{e}");
+        assert!(fake.execs.lock().unwrap().iter().any(|(_, sql)| sql.starts_with("CREATE ROLE \"keeper\";\nCREATE DATABASE")));
+        gone();
+        assert_eq!(fake.deployer.run_restore("shop", &r).unwrap_err(), "The Postgres for the test did not start. Docker says: no memory left.");
+        gone();
+        nothing_left(&fake);
     }
 
     #[test]
