@@ -159,3 +159,23 @@ async fn an_app_that_is_missing_has_one_alert() {
     assert_eq!((app(&hub, &id).await["failing"].clone(), app(&hub, &other).await["failing"]["why"].clone()), (Value::Null, json!("Docker starts its container again, or calls it unhealthy")), "a deployer before 1.5.0 gives no reason");
     hub.clock(0);
 }
+
+#[tokio::test]
+async fn a_new_app_gets_a_memory_limit_unless_it_wants_none() {
+    let hub = Hub::ready().await;
+    let (server, _) = server(&hub).await;
+    let path = format!("/api/projects/{}/apps", project_on(&hub, &server).await);
+    for (n, (memory, kept)) in [(None, json!(512)), (Some(Value::Null), Value::Null), (Some(json!(64)), json!(64))].into_iter().enumerate() {
+        let mut body = json!({ "name": format!("a{n}"), "image": "ghcr.io/acme/shop" });
+        if let Some(memory) = memory {
+            body["memory_mb"] = memory;
+        }
+        let made = hub.json("POST", &path, body).await;
+        assert_eq!(made["config"]["memory_mb"], kept);
+        // Another change leaves it.
+        let changed = hub.json("PATCH", &format!("/api/deploy/apps/{}", made["id"].as_str().unwrap()), json!({ "single": true })).await;
+        assert_eq!(changed["config"]["memory_mb"], kept);
+    }
+    let redis = hub.json("POST", &path, json!({ "name": "cache", "managed": "redis" })).await;
+    assert_eq!(redis["config"]["memory_mb"], 256, "a database has its own");
+}

@@ -58,6 +58,7 @@ The deployer looks at every app about every 30 s, 8 at a time, for as long as it
 Every container enforces `no-new-privileges`, drops all Linux capabilities except `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `KILL`, `NET_BIND_SERVICE`, `SETGID`, and `SETUID`, caps PIDs at 2048, and limits `json-file` logs to 3 x 10 MB.
 
 - **Allowed fields**: image, env, port, memory, CPU, volumes (`temuku-APP-NAME`, local driver with no options), read-only mounted files, `command` (`Cmd`), and `restart` (`always` = `unless-stopped`, `on_failure` 1 to 100 retries, or `never`).
+- **Memory**: a new app that does not say `memory_mb` gets 512 MB; an explicit `null` leaves it without a limit.
 - **Blocked fields**: host ports, `privileged`, devices, host namespaces, `VolumesFrom`, custom security options, runtimes, sysctls, and entrypoints.
 - **Database hooks**: managed databases also use `health_cmd` (Docker `CMD` healthcheck) and `after_start` (runs via `docker exec` once healthy, before route switch). See [projects.md](../features/projects.md).
 - **Compatibility**: optional fields (`pre_deploy`, `command`, `restart`, `cron`, `health_cmd`, `after_start`, `noindex`) are omitted when unused so older deployers stay compatible (`409 deployer_outdated` when required). Commands allow up to 50 args of 4096 bytes each.
