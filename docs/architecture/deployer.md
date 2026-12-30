@@ -61,7 +61,7 @@ Every container enforces `no-new-privileges`, drops all Linux capabilities excep
 - **Memory**: a new app that does not say `memory_mb` gets 512 MB; an explicit `null` leaves it without a limit.
 - **Blocked fields**: host ports, `privileged`, devices, host namespaces, `VolumesFrom`, custom security options, runtimes, sysctls, and entrypoints.
 - **Database hooks**: managed databases also use `health_cmd` (Docker `CMD` healthcheck) and `after_start` (runs via `docker exec` once healthy, before route switch). See [projects.md](../features/projects.md).
-- **Compatibility**: optional fields (`pre_deploy`, `command`, `restart`, `cron`, `health_cmd`, `after_start`, `noindex`) are omitted when unused so older deployers stay compatible (`409 deployer_outdated` when required). Commands allow up to 50 args of 4096 bytes each.
+- **Compatibility**: optional fields (`pre_deploy`, `command`, `restart`, `cron`, `health_cmd`, `after_start`, `noindex`) are omitted when unused so older deployers stay compatible (`409 deployer_outdated` when required). `maintenance` and `rate_limit` need a deployer of 1.5.0. Commands allow up to 50 args of 4096 bytes each.
 
 ## Scheduled jobs
 
@@ -115,6 +115,9 @@ Each app writes `TEMUKU_ROUTES/temuku-NAME.yml` atomically (temp file beside the
 
 - **Cutover proof**: a `/.well-known/temuku/JOB` router returns `418` when live (verified against nonexistent job `0`), so apps with domains cannot block `/.well-known/temuku`.
 - **Retries and compression**: retries failed connections 3 times (30 times over ~20 s for `single`/volume apps). Enables gzip/Brotli/zstd compression except on `text/event-stream`. Optional `noindex` adds `X-Robots-Tag: noindex, nofollow, noarchive`.
+- **Maintenance**: `maintenance: true` answers `503` to every visitor while the app keeps running (Traefik's `ipAllowList` with an address that nobody has). Proof routes and closed paths answer as before, so deploys go through behind it. A rollback keeps it as it is now, whatever the older version had.
+- **Rate limit**: `rate_limit: {average, burst}` lets each visitor address send `average` requests per second and `burst` at once; the rest gets `429`. An IPv6 visitor counts by its /64. Behind a proxy in Traefik's `forwardedHeaders.trustedIPs`, such as Cloudflare, the address is the last one in `X-Forwarded-For`, which that proxy adds; everybody else is counted by connection, and Traefik drops their `X-Forwarded-For`. A proxy that Traefik does not trust, or a second proxy behind the first, counts as one visitor.
+- **Without a new container**: changing only `maintenance` or `rate_limit` rewrites the route, also when the app is down or unhealthy. A second proof router (the job of the change) confirms that Traefik uses it; otherwise the old route comes back and the job fails.
 - **HTTPS and domain states**: HTTP redirects to HTTPS. The cert resolver attaches only after public proof succeeds (preventing Let's Encrypt rate-limit burn). Background checks track each domain as `waiting`, `issuing`, or `ready` (with cert expiry), firing `domain` alerts if a ready domain fails for 10 min or expires within 14 days.
 - **Conflict and path protection**: refuses domains already claimed by other containers or route files. Blocked paths return `418` case-insensitively and reject `%2F`, `%5C`, or `;` bypasses (ranked above wildcards). Broken third-party Traefik files are named if a switch times out.
 
@@ -175,13 +178,15 @@ type DeployApp = { id: string; server_id: string; name: string; image: string; d
   status: 'new' | 'running' | 'failing' | 'stopped' | 'unknown'
   exit_code: number | null // exit code while stopped
   domain_states: { domain: string; state: 'waiting' | 'issuing' | 'ready'; expires?: number; checked: number }[]
+  failing: { why: string; since: number } | null // while status is 'failing'
   runtime: string | null   // bun, deno, node, python, go, rust, java, php, ruby, or dotnet
   current: Deploy | null   // active deploy
   latest: Deploy | null    // queued, running, or failed
   config: AppConfig | null }
-  failing: { why: string; since: number } | null // while status is 'failing'
 type AppConfig = { port: number | null; domains: string[]; blocked_paths: string[]; health_path: string | null; health_secs: number
   noindex: boolean         // adds X-Robots-Tag
+  maintenance: boolean     // 503 for every visitor
+  rate_limit: { average: number; burst: number } | null // per second (1 to 10000) and at once (1 to 20000), per visitor address
   single: boolean; drain_secs: number; stop_secs: number; memory_mb: number | null; milli_cpus: number | null
   volumes: { name: string; path: string }[]; env_keys: string[]; file_paths: string[]
   pre_deploy: string[]; command: string[]   // argv arrays, no shell

@@ -262,7 +262,13 @@ impl Deployer {
         let routed = spec.domains.is_empty() || route::read(cfg, app).is_ok_and(|f| f.is_some());
         let runs = current.as_ref().is_some_and(|c| c.state == "running" || c.state == "restarting");
         let up = current.as_ref().is_some_and(|c| c.state == "running" && !c.status.contains("(unhealthy)"));
-        if let Some(c) = state.current.as_mut().filter(|c| up && routed && c.digest == version.digest && c.spec == print) {
+        let same = state.current.clone().filter(|c| current.is_some() && routed && c.digest == version.digest && c.spec == print);
+        // Before anything else, because an app that does not run well needs maintenance the most.
+        let rerouted = match same.as_ref().zip(spec.port).filter(|_| !spec.domains.is_empty()) {
+            Some((c, port)) => route::change_limits(cfg, app, job, &spec.domains, &route::render(cfg, app, &c.job, c.single, port, spec, &state.reached))?,
+            None => false,
+        };
+        if let Some(c) = state.current.as_mut().filter(|_| same.is_some() && (up || rerouted)) {
             // Nothing to replace, but a domain may lead here by now, and the scheduled jobs are not part of the container.
             (c.cron, c.health) = (version.cron, version.health);
             let c = c.clone();
@@ -917,8 +923,8 @@ fn keep_log(folder: &Folder, name: &str) {
 
 /// Tag and digest are compared on their own. A new Rust version may hash differently: that costs one needless deploy.
 fn fingerprint(spec: &Spec) -> u64 {
-    // Scheduled jobs run beside the container, so changing them replaces nothing.
-    let same = Spec { tag: String::new(), digest: None, cron: vec![], ..spec.clone() };
+    // Scheduled jobs run beside the container and the limits are in its route, so changing them replaces nothing.
+    let same = Spec { tag: String::new(), digest: None, cron: vec![], maintenance: false, rate_limit: None, ..spec.clone() };
     let mut h = DefaultHasher::new();
     serde_json::to_vec(&same).unwrap_or_default().hash(&mut h);
     h.finish()
@@ -1004,6 +1010,8 @@ fn allowed(cfg: &Config, app: &str, s: &Spec) -> Result<(), String> {
         ("stop_secs", s.stop_secs, 1, 600),
         ("memory_mb", s.memory_mb.unwrap_or(16), 16, 4_194_304),
         ("milli_cpus", s.milli_cpus.unwrap_or(10), 10, 1_024_000),
+        ("average of rate_limit", s.rate_limit.map_or(1, |r| r.average), 1, 10_000),
+        ("burst of rate_limit", s.rate_limit.map_or(1, |r| r.burst), 1, 20_000),
     ];
     match limits.iter().find(|(_, v, min, max)| v < min || v > max) {
         Some((name, _, min, max)) => Err(format!("{name} must be from {min} to {max}.")),
@@ -1061,6 +1069,8 @@ mod tests {
             ("stop_secs", json!(0)),
             ("memory_mb", json!(1)),
             ("milli_cpus", json!(0)),
+            ("rate_limit", json!({ "average": 0, "burst": 1 })),
+            ("rate_limit", json!({ "average": 1, "burst": 20_001 })),
             ("command", json!(["web\0--evil"])),
             ("health_cmd", json!([""])),
             ("after_start", json!(vec!["a"; 51])),
@@ -1194,6 +1204,46 @@ mod tests {
         assert!(state.last.unwrap().message.contains("already runs like this"));
         let current = state.current.unwrap();
         assert_eq!((&*current.job, serde_json::to_value(&current.cron).unwrap()), (NEW, jobs));
+    }
+
+    #[test]
+    fn maintenance_and_the_rate_limit_change_only_the_route_also_of_an_app_that_does_not_run() {
+        let mut fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
+        // A Traefik that reads the route anew for every question.
+        let (listener, file) = (std::net::TcpListener::bind("127.0.0.1:0").unwrap(), fake.root.join("proxy/dynamic/temuku-shop.yml"));
+        Arc::get_mut(&mut fake.deployer).unwrap().cfg.proxy = vec![crate::config::Proxy { address: listener.local_addr().unwrap().to_string(), tls: false }];
+        let route = file.clone();
+        thread::spawn(move || {
+            for mut s in listener.incoming().flatten() {
+                let mut line = String::new();
+                std::io::BufRead::read_line(&mut std::io::BufReader::new(&s), &mut line).unwrap();
+                let proof = fs::read_to_string(&route).is_ok_and(|r| r.contains(&format!("Path(`{}`)", line.split(' ').nth(1).unwrap())));
+                let _ = std::io::Write::write_all(&mut s, format!("HTTP/1.1 {} X\r\n\r\n", if proof { 418 } else { 404 }).as_bytes());
+            }
+        });
+        assert!(second(&fake, &["a.test"]).ok);
+        let first = fs::read_to_string(&file).unwrap();
+        let change = |job: &str, more: &[(&str, Value)]| {
+            let same = [("tag", json!("v2")), ("digest", json!(format!("sha256:{}", "0".repeat(64)))), ("health_path", json!(null))];
+            fake.deployer.work(&job.into(), "shop", Action::Deploy(Box::new(spec(&[&same, more].concat()))));
+            let state = state::load(&fake.deployer.cfg.state.join("apps/shop")).unwrap();
+            (state.current.unwrap().job.0, state.last.unwrap(), fs::read_to_string(&file).unwrap())
+        };
+        let (serves, r, route) = change("maintenance", &[("maintenance", json!(true))]);
+        assert!(r.ok && r.warnings.is_empty() && serves == NEW, "{r:?}");
+        assert!(route.contains("rejectStatusCode") && runs(&fake, NEW), "{route}");
+        // Stopped: visitors get their 503, and nothing starts.
+        fake.containers.lock().unwrap()[0]["State"] = json!("exited");
+        let limit = [("rate_limit", json!({ "average": 5, "burst": 10 }))];
+        let (serves, r, route) = change("limit", &limit);
+        assert!(r.ok && r.warnings[0].contains("Only the route was changed") && serves == NEW, "{r:?}");
+        assert!(route.contains("rateLimit") && !route.contains("rejectStatusCode") && !runs(&fake, NEW), "{route}");
+        // The same again changes no route, so it is a deploy like any other of an app that does not run.
+        assert_eq!(change("again", &limit).0, "again");
+        assert!(runs(&fake, "again"));
+        let (_, r, route) = change("off", &[]);
+        assert!(r.ok && !route.contains("rateLimit"), "{route}");
+        assert_eq!(first.matches("middlewares").count(), route.matches("middlewares").count(), "as if there never was a limit");
     }
 
     #[test]

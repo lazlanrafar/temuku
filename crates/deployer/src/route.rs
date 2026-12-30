@@ -60,7 +60,7 @@ pub fn render(cfg: &Config, app: &str, job: &str, single: bool, port: u16, spec:
     };
     let tls = plain.is_some() || cfg.proxy.iter().any(|p| p.tls);
     let mut routers = Map::new();
-    let mut add = |name: String, rule: &str, on: &str, service: &str, priority: u32, middlewares: &[&str], tls: Option<Value>| {
+    let mut add = |name: String, rule: &str, on: &str, service: &str, priority: u32, middlewares: &[String], tls: Option<Value>| {
         let mut r = json!({ "rule": rule, "entryPoints": [on], "service": service });
         if priority > 0 {
             r["priority"] = priority.into();
@@ -75,7 +75,12 @@ pub fn render(cfg: &Config, app: &str, job: &str, single: bool, port: u16, spec:
     };
     let service = format!("temuku-{app}");
     let (retry, https, compress, noindex) = (format!("{service}-retry"), format!("{service}-https"), format!("{service}-compress"), format!("{service}-noindex"));
-    let served: Vec<&str> = [spec.noindex.then_some(&noindex), Some(&compress), Some(&retry)].into_iter().flatten().map(String::as_str).collect();
+    let [maintenance, limit, limit_proxied] = limits(app);
+    // `limit` is the only one that differs: how the address of the visitor is found.
+    let served = |limit: &String| -> Vec<String> {
+        let all = [spec.maintenance.then_some(&maintenance), spec.rate_limit.map(|_| limit), spec.noindex.then_some(&noindex), Some(&compress), Some(&retry)];
+        all.into_iter().flatten().cloned().collect()
+    };
     let (mut exact, mut wild) = (vec![], vec![]);
     for (i, domain) in spec.domains.iter().enumerate() {
         // A wildcard comes last: its longer rule would else win over the exact name of another app.
@@ -88,15 +93,22 @@ pub fn render(cfg: &Config, app: &str, job: &str, single: bool, port: u16, spec:
             None if !cfg.cert_resolver.is_empty() && reached.contains(domain) => (format!("Host(`{domain}`)"), 0, json!({ "certResolver": cfg.cert_resolver })),
             None => (format!("Host(`{domain}`)"), 0, json!({})),
         };
-        add(format!("{i}"), &rule, main, &service, priority, &served, tls.then_some(cert));
+        add(format!("{i}"), &rule, main, &service, priority, &served(&limit), tls.then_some(cert));
+        if spec.rate_limit.is_some() {
+            // Traefik drops this header from everybody but the proxies it trusts, before it looks for a route. Such a proxy
+            // adds the address it saw at the end. Counting by the header alone would put all direct visitors, who have none,
+            // together, and counting by connection all visitors of a proxy.
+            let rule = format!("{rule} && HeaderRegexp(`X-Forwarded-For`, `.`)");
+            add(format!("{i}-proxied"), &rule, main, &service, if priority == 0 { 0 } else { priority + 1 }, &served(&limit_proxied), tls.then(|| json!({})));
+        }
         if let Some(plain) = plain {
-            add(format!("{i}-http"), &rule, plain, "noop@internal", priority, &[&https], None);
+            add(format!("{i}-http"), &rule, plain, "noop@internal", priority, std::slice::from_ref(&https), None);
         }
         if priority == 0 { exact.push(rule) } else { wild.push(rule) }
     }
     let paths = spec.blocked_paths.iter().map(|p| blocked(p)).collect::<Vec<_>>().join(" || ");
-    // Just above the route of the wildcard, so that it closes nothing on a name that another app has.
-    for (name, hosts, priority) in [("blocked", exact, 100_000), ("blocked-wild", wild, 6)] {
+    // Just above the routes of the wildcard, so that it closes nothing on a name that another app has.
+    for (name, hosts, priority) in [("blocked", exact, 100_000), ("blocked-wild", wild, 7)] {
         if !paths.is_empty() && !hosts.is_empty() {
             add(name.into(), &format!("({}) && ({paths})", hosts.join(" || ")), main, "noop@internal", priority, &[], tls.then(|| json!({})));
         }
@@ -110,6 +122,15 @@ pub fn render(cfg: &Config, app: &str, job: &str, single: bool, port: u16, spec:
     let retry_for = if single { json!({ "attempts": 30, "initialInterval": "500ms" }) } else { json!({ "attempts": 3, "initialInterval": "100ms" }) };
     // A stream of server-sent events must reach the browser at once, never wait in a compressed buffer.
     let mut middlewares = json!({ &retry: { "retry": retry_for }, &compress: { "compress": { "excludedContentTypes": ["text/event-stream"] } } });
+    if spec.maintenance {
+        // Nobody comes from this address, so everybody gets the 503.
+        middlewares[&maintenance] = json!({ "ipAllowList": { "sourceRange": ["0.0.0.0/32"], "rejectStatusCode": 503 } });
+    }
+    if let Some(r) = spec.rate_limit {
+        // One visitor can use every address of an IPv6 /64.
+        middlewares[&limit] = json!({ "rateLimit": { "average": r.average, "burst": r.burst, "sourceCriterion": { "ipStrategy": { "ipv6Subnet": 64 } } } });
+        middlewares[&limit_proxied] = json!({ "rateLimit": { "average": r.average, "burst": r.burst, "sourceCriterion": { "ipStrategy": { "depth": 1, "ipv6Subnet": 64 } } } });
+    }
     if spec.noindex {
         middlewares[&noindex] = json!({ "headers": { "customResponseHeaders": { "X-Robots-Tag": "noindex, nofollow, noarchive" } } });
     }
@@ -124,6 +145,36 @@ pub fn render(cfg: &Config, app: &str, job: &str, single: bool, port: u16, spec:
         all["http"]["services"][&service]["loadBalancer"]["serversTransport"] = json!(service);
     }
     format!("{all:#}\n")
+}
+
+/// The middlewares of what can change while the container stays.
+fn limits(app: &str) -> [String; 3] {
+    ["maintenance", "limit", "limit-proxied"].map(|m| format!("temuku-{app}-{m}"))
+}
+
+/// Puts `new` in place of the route of the same container when its limits are others, and returns whether they are. The
+/// proof of `job`, which the old route does not have, says when Traefik uses it. Until then, or with an error, the old one stays.
+pub fn change_limits(cfg: &Config, app: &str, job: &str, domains: &[String], new: &str) -> Result<bool, String> {
+    let before = read(cfg, app).map_err(|e| format!("The route file cannot be read ({e})."))?;
+    let parsed = |text: &str| serde_json::from_str::<Value>(text).unwrap_or_default();
+    let (old, mut new) = (parsed(before.as_deref().unwrap_or_default()), parsed(new));
+    if limits(app).iter().all(|m| old["http"]["middlewares"][m] == new["http"]["middlewares"][m]) {
+        return Ok(false);
+    }
+    for name in ["proof", "proof-http"].map(|p| format!("temuku-{app}-{p}")) {
+        let mut proof = new["http"]["routers"][&name].clone();
+        if proof.is_object() {
+            proof["rule"] = json!(proof_rule(domains, job));
+            new["http"]["routers"][format!("{name}-changed")] = proof;
+        }
+    }
+    let put = |text: Option<&str>| write(cfg, app, text).map_err(|e| format!("The route file cannot be written ({e})."));
+    put(Some(&format!("{new:#}\n")))?;
+    if !confirm(cfg, &domains[0], job, CONFIRM) {
+        put(before.as_deref())?;
+        return Err(format!("Traefik did not take the new route. {}", suspects(cfg)));
+    }
+    Ok(true)
 }
 
 pub fn read(cfg: &Config, app: &str) -> io::Result<Option<String>> {
@@ -311,7 +362,7 @@ mod tests {
         let rule = |name: &str| r[name]["rule"].as_str().unwrap().to_string();
         assert!(rule("temuku-shop-blocked").starts_with("(Host(`a.test`) || Host(`b.test`)) && (PathRegexp(`(?i)^/internal("));
         assert!(rule("temuku-shop-blocked-wild").starts_with("(HostRegexp(") && !rule("temuku-shop-blocked-wild").contains("a.test"));
-        assert_eq!((&r["temuku-shop-2"]["priority"], &r["temuku-shop-blocked-wild"]["priority"]), (&json!(5), &json!(6)));
+        assert_eq!((&r["temuku-shop-2"]["priority"], &r["temuku-shop-blocked-wild"]["priority"]), (&json!(5), &json!(7)));
         assert!(blocked("/v1.0/in").starts_with(r"PathRegexp(`(?i)^/v1\.0(/|\\|%2f|%5c)+in([/;\\]|"));
 
         let one = config(&[("TEMUKU_ENTRYPOINTS", "web"), ("TEMUKU_PROXY", "http://127.0.0.1:80")]).unwrap();
@@ -341,6 +392,34 @@ mod tests {
         }
         assert_eq!(m["temuku-shop-noindex"]["headers"]["customResponseHeaders"], json!({ "X-Robots-Tag": "noindex, nofollow, noarchive" }));
         assert_eq!(r["temuku-shop-0-http"]["middlewares"], json!(["temuku-shop-https"]));
+    }
+
+    #[test]
+    fn maintenance_and_the_rate_limit_stand_before_the_app_and_never_before_the_proof() {
+        let cfg = config(&[]).unwrap();
+        let mut spec = spec(&["a.test", "*.c.test"]);
+        let routes = |spec: &Spec| serde_json::from_str::<Value>(&render(&cfg, "shop", "1", false, 80, spec, &[])).unwrap()["http"].clone();
+        let without = routes(&spec);
+        assert!(without["routers"]["temuku-shop-0-proxied"].is_null() && limits("shop").iter().all(|m| without["middlewares"][m].is_null()));
+
+        spec.maintenance = true;
+        spec.rate_limit = Some(temuku_proto::deploy::RateLimit { average: 5, burst: 10 });
+        let v = routes(&spec);
+        let (r, m) = (&v["routers"], &v["middlewares"]);
+        assert_eq!(m["temuku-shop-maintenance"]["ipAllowList"], json!({ "sourceRange": ["0.0.0.0/32"], "rejectStatusCode": 503 }));
+        let limit = |by: Value| json!({ "average": 5, "burst": 10, "sourceCriterion": { "ipStrategy": by } });
+        assert_eq!(m["temuku-shop-limit"]["rateLimit"], limit(json!({ "ipv6Subnet": 64 })), "by connection");
+        assert_eq!(m["temuku-shop-limit-proxied"]["rateLimit"], limit(json!({ "depth": 1, "ipv6Subnet": 64 })), "by what the proxy saw");
+        for (router, limit) in [("temuku-shop-0", "limit"), ("temuku-shop-0-proxied", "limit-proxied"), ("temuku-shop-1", "limit"), ("temuku-shop-1-proxied", "limit-proxied")] {
+            assert_eq!(r[router]["middlewares"], json!(["temuku-shop-maintenance", format!("temuku-shop-{limit}"), "temuku-shop-compress", "temuku-shop-retry"]), "{router}");
+        }
+        assert_eq!(r["temuku-shop-0-proxied"]["rule"], "Host(`a.test`) && HeaderRegexp(`X-Forwarded-For`, `.`)");
+        // The longer rule wins over the exact name, and the number over the wildcard, below its closed paths.
+        let priority = |name: &str| r[name]["priority"].clone();
+        assert_eq!((priority("temuku-shop-0-proxied"), priority("temuku-shop-1"), priority("temuku-shop-1-proxied"), priority("temuku-shop-blocked-wild")), (Value::Null, json!(5), json!(6), json!(7)));
+        for other in ["temuku-shop-proof", "temuku-shop-proof-http", "temuku-shop-blocked"] {
+            assert!(r[other].is_object() && r[other]["middlewares"].is_null(), "{other}");
+        }
     }
 
     #[test]

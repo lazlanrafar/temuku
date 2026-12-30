@@ -160,6 +160,56 @@ async fn an_app_that_is_missing_has_one_alert() {
     hub.clock(0);
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn maintenance_and_a_rate_limit_need_a_new_deployer_and_a_rollback_lets_nobody_in_or_out() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = server(&hub).await;
+    let id = app_on(&hub, &server, "shop").await;
+    let path = format!("/api/deploy/apps/{id}");
+    for wrong in [json!({ "average": 0, "burst": 1 }), json!({ "average": 10_001, "burst": 1 }), json!({ "average": 1, "burst": 0 }), json!({ "average": 1, "burst": 20_001 })] {
+        assert_eq!(code(hub.call("PATCH", &path, json!({ "rate_limit": wrong })).await).await, "invalid_config", "{wrong}");
+    }
+    assert_eq!(code(hub.call("PATCH", &path, json!({ "rate_limit": { "average": 1 } })).await).await, "invalid_body");
+    let mut old = hello(json!([]), json!([{ "app": "p-shop", "status": "running" }]));
+    old["version"] = json!("1.4.0");
+    let ws = dial_deployer(addr, &token, old);
+    until(&hub, &id, "/status", "running").await;
+    let limit = json!({ "average": 5, "burst": 10 });
+    for (on, off) in [(json!({ "maintenance": true }), json!({ "maintenance": false })), (json!({ "rate_limit": limit }), json!({ "rate_limit": null }))] {
+        hub.json("PATCH", &path, on).await;
+        assert_eq!(code(hub.call("POST", &format!("{path}/deploys"), json!({ "tag": "v1" })).await).await, "deployer_outdated");
+        hub.json("PATCH", &path, off).await;
+    }
+    drop(ws);
+    let mut ws = dial_deployer(addr, &token, hello(json!([]), json!([{ "app": "p-shop", "status": "stopped" }])));
+    until(&hub, &id, "/status", "stopped").await;
+    let mut deploy = async |body: Value| {
+        let job = ask(&hub, &id, body).await;
+        let action = hear(&mut ws)["action"].clone();
+        say(&mut ws, done(&job, true));
+        until(&hub, &id, "/current/id", job.clone()).await;
+        (job, action)
+    };
+    let (first, action) = deploy(json!({ "tag": "v1" })).await;
+    assert!(action.get("maintenance").is_none() && action.get("rate_limit").is_none(), "left out when not used: {action}");
+    let seen = hub.json("PATCH", &path, json!({ "maintenance": true, "rate_limit": limit })).await;
+    let waits: Vec<&str> = seen["config"]["changes"].as_array().unwrap().iter().map(|c| c["what"].as_str().unwrap()).collect();
+    assert_eq!(waits, ["maintenance", "rate_limit"]);
+    let (closed, action) = deploy(json!({ "tag": "v1" })).await;
+    assert_eq!((&action["maintenance"], &action["rate_limit"]), (&json!(true), &limit));
+    // Back to a version from before: its other settings return, and the visitors still wait.
+    let (_, action) = deploy(json!({ "rollback_to": first })).await;
+    assert!(action["maintenance"] == true && action.get("rate_limit").is_none(), "{action}");
+    let seen = app(&hub, &id).await;
+    assert_eq!((&seen["config"]["maintenance"], &seen["config"]["pending"]), (&json!(true), &json!(false)));
+    // And to one that was closed at that time: nobody is shut out.
+    hub.json("PATCH", &path, json!({ "maintenance": false })).await;
+    deploy(json!({ "tag": "v2" })).await;
+    let (_, action) = deploy(json!({ "rollback_to": closed })).await;
+    assert!(action.get("maintenance").is_none() && action["rate_limit"] == limit, "{action}");
+}
+
 #[tokio::test]
 async fn a_new_app_gets_a_memory_limit_unless_it_wants_none() {
     let hub = Hub::ready().await;
