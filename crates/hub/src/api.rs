@@ -4,7 +4,7 @@ use crate::{
     auth::{self, User},
     cloudflare, connections, cron, db, deploy_api, deployer, disk, github_app,
     live::{self, Viewer},
-    mcp, monitor, notify, oauth, passkey, project_file, projects_api, proposals, users, App, Shared, VERSION,
+    log_history, mcp, monitor, notify, oauth, passkey, project_file, projects_api, proposals, traffic, users, App, Shared, VERSION,
 };
 use axum::{
     body::{to_bytes, Body as Content},
@@ -190,6 +190,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/projects/{project}", get(projects_api::get))
         .route("/api/deploy/apps/{app}", get(deploy_api::get))
         .route("/api/deploy/apps/{app}/domains/check", post(deploy_api::check_domains))
+        .route("/api/deploy/apps/{app}/traffic", get(traffic::get))
         .route("/api/deploy/apps/{app}/deploys", get(deploy_api::deploys))
         .route("/api/alerts", get(alert_log))
         .route("/api/connections", get(connections::list).post(connections::create))
@@ -233,6 +234,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/deploy/apps/{app}/tenants/{tenant}", delete(deploy_api::drop_tenant))
         .route("/api/deploy/apps/{app}/tenants/{tenant}/use", post(deploy_api::use_tenant))
         .route("/api/deploy/apps/{app}/logs", get(deployer::logs))
+        .route("/api/deploy/apps/{app}/logs/history", get(log_history::get))
         .route("/api/deploy/apps/{app}/cron", get(cron::runs))
         .route("/api/deploy/apps/{app}/cron/{name}/run", post(cron::run))
         .route("/api/deploy/apps/{app}/backups", get(backup_runs::get).patch(backup_runs::update).post(backup_runs::start))

@@ -94,6 +94,7 @@ fn hung_up(ws: &mut Agent) -> bool {
     let mut silent = 0;
     while silent < 5 {
         match ws.read() {
+            Ok(Message::Text(text)) if is_watch(&text) => {}
             Ok(Message::Text(_)) => return false,
             Ok(Message::Close(_)) => return true,
             Ok(_) => {}

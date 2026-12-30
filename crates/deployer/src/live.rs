@@ -93,6 +93,8 @@ pub fn follow(ws: &mut Socket, tcp: &TcpStream, d: &Arc<Deployer>) -> End {
 fn talk(ws: &mut Socket, tcp: &TcpStream, d: &Arc<Deployer>) -> Result<(), End> {
     let (out, mut streams) = (&d.hub.0, Streams::default());
     let say = |ws: &mut Socket, text: String| ws.send(Message::text(text)).map_err(lost);
+    // Until this hub asks for it: an older one would end the connection.
+    d.traffic.store(false, SeqCst);
     lock(&out.queue).clear();
     let hello = serde_json::to_string(&d.hello()).map_err(lost)?;
     say(ws, hello)?;
@@ -143,8 +145,8 @@ fn take(d: &Arc<Deployer>, streams: &mut Streams, text: &str) {
         Ok(ToDeployer::Backup { ask, app, backup }) => d.backup(ask, app, backup),
         Ok(ToDeployer::Restore { ask, app, restore }) => d.restore(ask, app, restore),
         Ok(ToDeployer::CheckDomains { app }) => d.check_domains(&app),
-        Ok(ToDeployer::Watch { .. }) => {}
-        Ok(ToDeployer::FindLogs { ask, .. }) => d.hub.send(&FromDeployer::LogLines { ask, lines: vec![], more: false, error: Some("Not built yet.".into()) }),
+        Ok(ToDeployer::Watch { traffic }) => d.traffic.store(traffic, SeqCst),
+        Ok(ToDeployer::FindLogs { ask, app, find }) => d.find_logs(ask, app, find),
         Ok(ToDeployer::Archive { ask, app, archive }) => d.archive(ask, app, archive),
         Ok(ToDeployer::RestoreVolume { ask, app, volume, restore }) => d.restore_volume(ask, app, volume, restore),
         // Without the reason of the parser, which can hold a value.

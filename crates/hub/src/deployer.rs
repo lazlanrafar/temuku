@@ -5,7 +5,7 @@ use crate::{
     auth::{self, User},
     cron, deploy, lock,
     monitor::to_json,
-    App, Shared,
+    traffic, App, Shared,
 };
 use axum::{
     extract::{
@@ -23,7 +23,7 @@ use futures_util::stream::{self, Stream};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Deserialize;
 use std::{collections::HashMap, convert::Infallible, net::IpAddr, time::Duration};
-use temuku_proto::deploy::{check, Archive, Backup, Docker, Dumped, FromDeployer, Restore, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
+use temuku_proto::deploy::{check, Archive, Backup, Docker, Dumped, FindLogs, FromDeployer, LogLine, Restore, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
 use tokio::{
     sync::{
         mpsc::{self, error::TrySendError},
@@ -280,6 +280,11 @@ async fn follow(app: &Shared, server: &str, ws: &mut WebSocket, ended: &mut ones
     let (mut asks, mut next_ask) = (HashMap::<u32, oneshot::Sender<FromDeployer>>::new(), 0u32);
     // The first look also repeats what runs: the deployer may have missed it.
     let (mut look, mut again) = (true, true);
+    // An older deployer would only say that it does not know the message.
+    let new = app.blocking({ let server = server.to_string(); move |app| Ok(!deploy::older_than(&app.conn(), &server, deploy::LOGS_SINCE)?) }).await;
+    if matches!(new, Ok(true)) && !say(ws, &ToDeployer::Watch { traffic: true }).await {
+        return;
+    }
     loop {
         if std::mem::take(&mut look) {
             let again = std::mem::take(&mut again);
@@ -401,7 +406,7 @@ async fn follow(app: &Shared, server: &str, ws: &mut WebSocket, ended: &mut ones
                 }
                 continue;
             }
-            FromDeployer::Traffic { .. } => continue,
+            FromDeployer::Traffic { at, apps } => app.blocking({ let server = server.to_string(); move |app| traffic::store(app, &server, at, apps) }).await,
             FromDeployer::Apps { mut apps } => {
                 apps.truncate(2 * deploy::MAX_APPS);
                 app.blocking({ let server = server.to_string(); move |app| deploy::states(app, &server, &apps, false) }).await
@@ -566,6 +571,17 @@ pub async fn restore(app: &App, server: &str, slug: String, volume: Option<Strin
         Ok(Ok(FromDeployer::Restore { tables, .. })) => Ok(tables),
         Ok(_) => Err(("The deployer lost its connection during the restore, or it was busy with other questions.".into(), true)),
         Err(_) => Err((format!("The deployer did not answer within {} hours.", BACKUP.as_secs() / 3600), true)),
+    }
+}
+
+/// Lines of the stored log of the app `slug`, the newest first, and whether older ones match. Values are still in them.
+pub async fn find_logs(app: &App, server: &str, slug: String, find: FindLogs) -> Result<(Vec<LogLine>, bool), ApiError> {
+    let ask = Box::new(move |ask| ToDeployer::FindLogs { ask, app: slug, find });
+    match timeout(LOOK, asked(app, server, ask)?).await {
+        Ok(Ok(FromDeployer::LogLines { error: Some(why), .. })) => Err(ApiError::conflict("logs_not_read", &deploy::plain(&why))),
+        Ok(Ok(FromDeployer::LogLines { lines, more, .. })) => Ok((lines, more)),
+        Ok(_) => Err(busy()),
+        Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deployer_slow", "The deployer did not answer in time. Try again.")),
     }
 }
 

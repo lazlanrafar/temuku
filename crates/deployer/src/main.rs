@@ -11,6 +11,7 @@ mod fake;
 mod health;
 mod job;
 mod live;
+mod log_store;
 mod login;
 mod logs;
 mod network;
@@ -18,6 +19,7 @@ mod route;
 mod sandbox;
 mod state;
 mod tenant;
+mod traffic;
 mod web;
 
 use std::{env, process::ExitCode, sync::Arc};
@@ -41,6 +43,8 @@ fn start() -> Result<(), String> {
     deployer.schedule();
     deployer.watch_domains();
     deployer.watch_health();
+    deployer.keep_logs();
+    deployer.count_traffic();
     temuku_link::stay(&url, &token, &live::DOOR, "connection to the hub", |ws, tcp| live::follow(ws, tcp, &deployer))
 }
 

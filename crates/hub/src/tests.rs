@@ -23,6 +23,7 @@ mod deploy;
 mod health;
 mod mcp;
 mod oauth;
+mod observe;
 mod passkey;
 mod project_file;
 mod projects;
@@ -989,9 +990,15 @@ fn agent(addr: std::net::SocketAddr, token: &str) -> Agent {
 }
 
 /// The next text from the hub, or None once it ended the connection.
+/// Said to every deployer of 1.5.0 after its hello, see `watch_is_said_once`.
+fn is_watch(text: &str) -> bool {
+    text.starts_with("{\"type\":\"watch\"")
+}
+
 fn heard(ws: &mut Agent) -> Option<String> {
     loop {
         match ws.read() {
+            Ok(tungstenite::Message::Text(t)) if is_watch(&t) => {}
             Ok(tungstenite::Message::Text(t)) => return Some(t.to_string()),
             Ok(tungstenite::Message::Close(_)) => return None,
             Ok(_) => {}
@@ -1151,6 +1158,7 @@ const EVERYONE: &[(&str, &str)] = &[
     ("GET", "/api/deploy/apps/{app}"),
     ("GET", "/api/deploy/apps/{app}/deploys"),
     ("POST", "/api/deploy/apps/{app}/domains/check"),
+    ("GET", "/api/deploy/apps/{app}/traffic"),
     ("GET", "/api/alerts"),
     ("GET", "/api/connections"),
     ("POST", "/api/connections"),
@@ -1204,6 +1212,7 @@ const ADMINS: &[(&str, &str)] = &[
     ("DELETE", "/api/deploy/apps/{app}/tenants/{tenant}"),
     ("POST", "/api/deploy/apps/{app}/tenants/{tenant}/use"),
     ("GET", "/api/deploy/apps/{app}/logs"),
+    ("GET", "/api/deploy/apps/{app}/logs/history"),
     ("GET", "/api/deploy/apps/{app}/cron"),
     ("POST", "/api/deploy/apps/{app}/cron/{name}/run"),
     ("GET", "/api/deploy/apps/{app}/backups"),

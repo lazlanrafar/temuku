@@ -194,12 +194,12 @@ impl Deployer {
             let gone = || docker::Error::Refused { status: 404, message: "the container of the app is gone, deploy it again".into() };
             let serving = docker::find(app, &version.job)?.ok_or_else(gone)?;
             let setup = docker::setup(&serving.id)?;
-            secrets = setup.env.iter().filter_map(|e| Some(e.split_once('=')?.1.to_string())).collect();
-            secrets.extend(setup.mounts.iter().filter(|m| m.r#type == "bind").filter_map(|m| fs::read_to_string(&m.source).ok()));
+            secrets = setup.secrets();
             remove_labelled(app, &label)?;
             self.make(&name, app, version, &self.cron_container(app, version, job, &label, setup))?;
             made = true;
             docker::start(&name)?;
+            self.logs.follow(app, &label);
             docker::wait(&name, limit)
         })();
         let (outcome, exit_code, why) = match ran {

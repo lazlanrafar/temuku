@@ -37,7 +37,7 @@ done
 docker exec $NAME mkdir /t
 docker cp -q "$work/." $NAME:/t
 # With KEEP_CACHE=1 the next run takes the images and the build from the volume.
-docker exec $NAME sh -ec 'for i in traefik:v3.6 registry:2 postgres:18-alpine redis:8-alpine; do
+docker exec $NAME sh -ec 'for i in traefik:v3.8 registry:2 postgres:18-alpine redis:8-alpine; do
 	f=/cache/${i%:*}.tar
 	[ -s $f ] && docker load -qi $f || { timeout 300 docker pull -q $i; docker save -o $f $i; }
 done' >/dev/null

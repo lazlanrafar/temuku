@@ -10,7 +10,7 @@ const SHORTEST: usize = 6;
 /// A secret of 1 or 2 letters stands everywhere.
 const SHORTEST_WORD: usize = 3;
 /// The deployer cuts a longer line into pieces.
-const LONG_LINE: usize = 8 * 1024;
+pub const LONG_LINE: usize = 8 * 1024;
 
 #[derive(Default)]
 pub struct Hidden {

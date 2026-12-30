@@ -64,7 +64,7 @@ IDs match the web API (`app` is the app ID).
 | `list_deploys` | `app` | Latest 20 deploys |
 | `get_deploy` | `deploy`, `wait?` | Waits up to 50 s for completion |
 | `get_backups` | `app?` | Admin backup settings (`set`, `repository`, `public_key`, and `hub`, the newest [backup of the hub's own data](../architecture/deployer.md#hub-data); never secrets). With an `app` that is a managed database or has volumes: schedule, retention, latest 10 runs, and `last_test` |
-| `get_logs` | `app`, `lines?` | Max 500 lines / 64 KB. Env/file values are replaced with `[hidden: KEY]` ([details](#values-in-logs)) |
+| `get_logs` | `app`, `lines?`, `search?`, `since_minutes?` | Max 500 lines / 64 KB. With `search` (plain text, any case) or `since_minutes` (up to 10080) it reads the [stored log](../architecture/deployer.md#stored-logs), each line with its UTC time, and `more` says that older lines match. Env/file values are replaced with `[hidden: KEY]` ([details](#values-in-logs)) |
 | `deploy_app` | `app`, `tag` | Queues deploy immediately; notes if pending config changes are included |
 | `rollback_app` | `app`, `deploy` | Rolls back to a prior deploy |
 | `restart_app` | `app` | Restarts the app |
@@ -91,6 +91,8 @@ Redaction does not catch:
 - Derived or transformed encodings (hashes, hex with spaces, compressed/encrypted data, partial masks, reversed strings).
 - Individual fields inside a JSON env value.
 - Runtime-generated values (session tokens, database rows) or secrets from pruned deploys.
+
+A search in the stored log never answers a line that matched only inside a hidden value, and does not say that there was one.
 
 Partial substrings are intentionally left unredacted so an agent cannot probe secrets character by character. A secret of 3 to 5 characters can be found by trying all of them in a log, so use longer ones. Grant `logs` only for apps whose log output the agent is trusted to read.
 

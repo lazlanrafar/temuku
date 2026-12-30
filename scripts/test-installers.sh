@@ -54,7 +54,8 @@ docker run -d -q --name $HUB -p 127.0.0.1:$PORT:8090 -v $HUB:/data -e TEMUKU_PUB
 	-e TEMUKU_AGENT_DIR=/agents "$IMAGE" >/dev/null
 until_ok 30 curl -sf "http://127.0.0.1:$PORT/api/me" || fail "the hub does not start"
 pw=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
-api POST /api/setup -d "{\"username\":\"admin\",\"password\":\"$pw\"}" >/dev/null
+code=$(docker logs $HUB 2>&1 | sed -n 's/.*Setup code for the first account: \([A-Z0-9]*\).*/\1/p' | head -n 1)
+api POST /api/setup -d "{\"code\":\"$code\",\"username\":\"admin\",\"password\":\"$pw\"}" >/dev/null
 api POST /api/login -d "{\"login\":\"admin\",\"password\":\"$pw\"}" >/dev/null
 api POST /api/servers -d '{"name":"vps-test"}' >"$work/server.json"
 id=$(jq -r .server.id "$work/server.json")
@@ -80,8 +81,9 @@ in_it <<-'IN' >/dev/null
 	printf 'http:\n  routers:\n    panel:\n      rule: Host(`panel.test`)\n      entryPoints: [http]\n      service: noop@internal\n' >/data/coolify/proxy/dynamic/coolify.yaml
 	docker network create coolify
 	docker run -d -q --restart always --name registry -p 127.0.0.1:5000:5000 registry:2
-	docker run -d -q --restart unless-stopped --name coolify-proxy --network coolify -p 80:80 -p 443:443 \
-		-v /var/run/docker.sock:/var/run/docker.sock:ro -v /data/coolify/proxy:/traefik traefik:v3.6 --ping=true --ping.entrypoint=http \
+	docker run -d -q --restart unless-stopped --name coolify-proxy --network coolify -p 80:80 -p 443:443 -p 127.0.0.1:9100:8082 \
+		-v /var/run/docker.sock:/var/run/docker.sock:ro -v /data/coolify/proxy:/traefik traefik:v3.8 --ping=true --ping.entrypoint=http \
+		--metrics.prometheus=true --metrics.prometheus.entryPoint=metrics --entryPoints.metrics.address=:8082 \
 		--entrypoints.http.address=:80 --entrypoints.https.address=:443 --providers.file.directory=/traefik/dynamic/ --providers.file.watch=true \
 		--certificatesresolvers.letsencrypt.acme.httpchallenge=true --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=http \
 		--certificatesresolvers.letsencrypt.acme.storage=/traefik/acme.json --certificatesresolvers.letsencrypt.acme.caserver=http://127.0.0.1:9/ \
@@ -106,7 +108,9 @@ until_ok 30 connected || fail "the deployer did not connect"
 ok "the deployer installer works and the deployer is connected"
 docker exec $NAME grep -qx 'TEMUKU_ROUTES=/data/coolify/proxy/dynamic' /etc/temuku/deployer.env || fail "the route folder of Coolify was not found"
 docker exec $NAME grep -qx 'TEMUKU_NETWORK=coolify' /etc/temuku/deployer.env || fail "the network of Coolify was not found"
-ok "it found the route folder and the network of Coolify's Traefik"
+docker exec $NAME grep -qx 'TEMUKU_METRICS=http://127.0.0.1:9100/metrics' /etc/temuku/deployer.env || fail "the metrics of Coolify's Traefik were not found"
+docker exec $NAME grep -qx 'TEMUKU_TRAEFIK=coolify-proxy' /etc/temuku/deployer.env || fail "the name of Coolify's Traefik was not saved"
+ok "it found the name, the route folder, the network and the metrics of Coolify's Traefik"
 [ -z "$(docker exec $NAME ss -Hltnp | grep temuku || true)" ] || fail "a Temuku program listens on a port"
 ok "neither program listens on a port"
 [ "$(docker exec $NAME stat -c %a /etc/temuku/agent.env /etc/temuku/deployer.env | sort -u)" = 600 ] || fail "a settings file can be read by others"
@@ -152,4 +156,17 @@ docker exec -i $NAME sh -c "curl -fsSL http://host.docker.internal:$PORT/install
 ! docker exec $NAME sh -c 'grep -l . /etc/temuku/*.env' >/dev/null 2>&1 || fail "a file with a token is left"
 served_tls who.test && served label.test 200 || fail "an app stopped with the uninstall"
 ok "uninstall removes the programs and their tokens, the apps keep running"
+
+echo "==> a server without a Traefik"
+docker exec $NAME docker rm -f coolify-proxy >/dev/null
+api POST "/api/servers/$id/deployer" | jq -r .install_command >"$work/deployer"
+docker exec -i $NAME sh -c "$(cat "$work/deployer") --images 'localhost:5000/acme/*' --allow-http" >"$work/deployer.log" 2>&1 ||
+	{ cat "$work/deployer.log" >&2; fail "the deployer installer with a Traefik of its own"; }
+docker exec $NAME grep -qx 'TEMUKU_ROUTES=/etc/temuku/traefik/dynamic' /etc/temuku/deployer.env || fail "the installer did not start its own Traefik"
+docker exec $NAME grep -qx 'TEMUKU_TRAEFIK=temuku-proxy' /etc/temuku/deployer.env || fail "the name of the installer's own Traefik was not saved"
+docker exec $NAME grep -qx 'TEMUKU_METRICS=http://127.0.0.1:8082/metrics' /etc/temuku/deployer.env || fail "the installer's own Traefik gives no metrics"
+[ -z "$(docker exec $NAME ss -Hltn | awk '$4 ~ /:8082$/ && $4 !~ /^127\./')" ] || fail "the metrics can be read from outside"
+deploy v1
+until_ok 20 served_tls who.test || fail "who.test does not answer through the Traefik of the installer"
+ok "the installer starts its own Traefik, whose metrics only this server can read, and a deploy works with it"
 echo "All passed."

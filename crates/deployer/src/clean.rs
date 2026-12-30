@@ -125,7 +125,7 @@ impl Deployer {
             cert_resolver: cfg.cert_resolver.clone(),
             wildcard_resolver: cfg.wildcard_resolver.clone(),
             weekly_cleanup: cfg.weekly_cleanup,
-            metrics: false,
+            metrics: cfg.metrics.as_ref().is_some_and(|(address, path)| crate::web::get(address, false, address, path, std::time::Duration::from_secs(2)) == Ok(200)),
         }
     }
 

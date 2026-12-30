@@ -28,9 +28,10 @@ Configuration lives in `/etc/temuku/deployer.env` (`0600`):
 | `TEMUKU_CERT_RESOLVER`, `TEMUKU_WILDCARD_RESOLVER` | Traefik TLS resolvers (wildcard domains require the second) |
 | `TEMUKU_ENTRYPOINTS` | Default `http,https` |
 | `TEMUKU_PROXY` | Local Traefik endpoints (`http://127.0.0.1:80,https://127.0.0.1:443`) used to confirm route switches |
+| `TEMUKU_METRICS` | Prometheus metrics of the local Traefik, like `http://127.0.0.1:8082/metrics` (auto-detected by installer; empty when it has none) |
 | `TEMUKU_CLEANUP` | `weekly` runs cleanup Sundays at 03:00 UTC; off by default |
 
-State persists in `/var/lib/temuku-deployer` (`0700`): `apps/NAME/state.json` and `apps/NAME/files/JOB/`. Private registry logins come from `/root/.docker/config.json` via `docker login`. The installer reuses an existing Traefik instance and only starts its own if ports 80 and 443 are free.
+State persists in `/var/lib/temuku-deployer` (`0700`): `apps/NAME/state.json` and `apps/NAME/files/JOB/`. Private registry logins come from `/root/.docker/config.json` via `docker login`. The installer reuses an existing Traefik instance and only starts its own (3.8) if ports 80 and 443 are free. See [Move Traefik from 3.6 to 3.8](../guides/update-traefik.md) for a proxy that already runs.
 
 ## Deploy lifecycle
 
@@ -139,6 +140,28 @@ The hub encrypts env values, files, deploy snapshots, proposals, database passwo
 
 The hub reads both files and uses the one that the fingerprint names, so a crash between any two steps leaves a hub that reads everything. At the start it finishes step 4. A value that the hub seals while step 3 runs is refused by SQLite and not stored with the old key. A hub backup takes the key that opens its own copy of the database.
 
+## Stored logs
+
+The deployer keeps what every container of an app writes, also pre-deploy commands and scheduled jobs, in `TEMUKU_STATE/logs/APP` (folders `0700`, files `0600`), for 7 days and at most 200 MB per app. Deploys, rollbacks and failed versions do not end it.
+
+- **One thread** follows all containers and sleeps while none of them writes. An app that writes more than about 1 MB/s is read later than it writes; what Docker rotates away before that (3 x 10 MB per container) is lost.
+- **After a restart** of the deployer it goes on after the last stored line, without a gap while Docker still has the lines, and without storing one twice.
+- **Hidden values**: env values, files and their lines of 6 characters or more are written as `[hidden]`. The hub hides what else it knows when it answers. A container whose env cannot be read is not stored.
+- **Long lines** are cut at 8 KB.
+- **Little space**: nothing is stored below the free space that a pull needs (1 GB and 5%). It goes on when there is room.
+- **Removing** an app with its data deletes its logs. Otherwise they age out, and an app with the same project and name shows them again until then.
+- **Search**: plain text in any case and a time window, the newest line first, at most 5 seconds. A page ends after `limit` lines, but never inside of a millisecond, so it can hold more; `before` with the time of its last line gives the next one. An answer stays below 750 KB: when a millisecond does not fit any more, the page ends before it.
+
+## Requests per app
+
+With `TEMUKU_METRICS` set, the deployer reads the metrics of Traefik at the start of every minute and sends requests, 4xx, 5xx and the estimated 50th and 95th percentile of each app with a route. It does so only after the hub sent `watch`. An app that nobody asked is sent with 0, so a missing minute means that nothing was measured.
+
+- Counted per router (`addrouterslabels`), a request that waits for a restarting app counts once, and an answer of Traefik itself counts too: `429` over a rate limit as 4xx, `503` during maintenance as 5xx. Counted per service, every retry counts.
+- After a restart of the proxy its counters begin at 0 again; the deployer notices and counts only what is new.
+- The hub keeps minutes for 24 hours and hours for 30 days. Response times of an hour are the average of its minutes, weighted by requests.
+
+[Move Traefik from 3.6 to 3.8](../guides/update-traefik.md#metrics) says how to switch the metrics on.
+
 ## Docker cleanup
 
 Cleanup removes deployer-tracked images beyond the active + 4 rollback versions and failed containers. It never touches volumes (except `DELETE` with `data: true` on managed databases) or named images from other container tools.
@@ -166,6 +189,8 @@ The deployer connects to `GET /api/deployer/live` over TLS with `Authorization: 
 - `hello`: verifies protocol version and reports server public IPs (`addresses`) and running container IPs (`address`, on the network of the app).
 - `run`: executes or returns cached results for a job ID (CUID2 string since v1.1.0; pre-1.1.0 deployers are rejected).
 - `check_domains` (v1.3.0+; viewers may ask too, once in 10 s per app, else `429 too_soon`), `run_cron`, `docker`, `tenant`, `backup` (`others` in v1.0.3+, `globals` and `copy` in v1.5.0+), `archive` and `restore_volume` (v1.5.0+), `restore` (`sandbox` in v1.5.0+), `remove` (`data: true` in v0.6.1+): RPC messages handled concurrently (up to 4 background ops).
+- `watch` (v1.5.0+): sent once after `hello`; the deployer then sends `traffic` every minute.
+- `find_logs` (v1.5.0+): searches the [stored log](#stored-logs) of one app.
 - **Log streams**: max 4 per server, 500-line backlog, 64 KB/s cap (drops and counts overflow). Always follows the app's newest container without blocking deploys.
 
 ## Hub API
@@ -193,6 +218,8 @@ Env values, files, and deploy snapshots are [encrypted](#encryption-key). The la
 | `POST /api/deploy/apps/{id}/token` (admin) | `{days}` (1 to 365) | `{token, expires_at}` (shown once) |
 | `DELETE /api/deploy/apps/{id}/token` (admin) | | `204` |
 | `GET /api/deploy/apps/{id}/logs` (admin) | | SSE (`log`, `end`) |
+| `GET /api/deploy/apps/{id}/logs/history?text=&from=&before=&limit=` (admin) | | `LogPage`, newest first; `from`, `before` in ms, `limit` 1 to 500 (200). More than `limit` when lines share a millisecond; `400 invalid_search`; `409 deployer_outdated` (< 1.5.0), `deployer_offline`, `logs_not_read` |
+| `GET /api/deploy/apps/{id}/traffic?range=24h\|7d\|30d` | | `Traffic`: a point per minute for `24h`, else per hour |
 | `GET /api/deploy/apps/{id}/cron` (admin) | | `CronRuns[]` |
 | `POST /api/deploy/apps/{id}/domains/cloudflare` (admin) | `{domain}` | `200 {added}` (A/AAAA records, DNS only); `409 dns_record_exists`, `cloudflare_not_set`, `no_address`, `cloudflare_no_zone` |
 | `POST /api/deploy/apps/{id}/domains/check` | | `202`; `400 no_domains`; `409 deployer_outdated` (< 1.3.0), `deployer_offline` |
@@ -242,7 +269,11 @@ type Activity = { id: string; at: number; by: string; app: string | null; what: 
 type CiDeploy = { id: string; status: Deploy['status']; finished: boolean; message: string }
 type DeployerDocker = { logins: { registry: string; login: 'present' | 'missing' | 'helper' | 'invalid' }[]
   unused: { images: number; containers: number; bytes: number; untagged: number; untagged_bytes: number; build_cache_bytes: number } | null
-  entrypoints: string[]; cert_resolver: string; wildcard_resolver: string; weekly_cleanup: boolean }
+  entrypoints: string[]; cert_resolver: string; wildcard_resolver: string; weekly_cleanup: boolean
+  metrics: boolean }       // the deployer can read the metrics of the proxy
+type LogPage = { lines: { at: number; text: string }[]; more: boolean }   // at: unix ms
+type Traffic = { metrics: boolean   // whether any app of the server was measured in the last 10 minutes
+  points: { t: number; requests: number; client_errors: number; server_errors: number; p50: number | null; p95: number | null }[] } // ms
 type CronRuns = { name: string; next: number[]   // next 3 runs, unix seconds
   runs: { started: number; secs: number; outcome: 'running' | 'ok' | 'failed' | 'time_limit' | 'skipped'; exit_code: number | null; log: string }[] }
 type Backups = { available: boolean

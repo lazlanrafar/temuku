@@ -21,6 +21,7 @@ mod health;
 mod hub_backup;
 mod listen;
 mod live;
+mod log_history;
 mod managed;
 mod mcp;
 mod monitor;
@@ -34,6 +35,7 @@ mod proposals;
 mod redact;
 mod references;
 mod tenants;
+mod traffic;
 #[cfg(test)]
 mod tests;
 mod users;

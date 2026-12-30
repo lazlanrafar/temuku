@@ -11,7 +11,7 @@ CONF=/etc/temuku/deployer.env
 UNIT=/etc/systemd/system/temuku-deployer.service
 STATE=/var/lib/temuku-deployer
 TRAEFIK=/etc/temuku/traefik
-TRAEFIK_IMAGE=traefik:v3.6
+TRAEFIK_IMAGE=traefik:v3.8
 
 die() { echo "temuku: $*" >&2; exit 1; }
 saved() { [ ! -f "$CONF" ] || sed -n "s/^TEMUKU_$1=//p" "$CONF"; }
@@ -20,6 +20,38 @@ saved() { [ ! -f "$CONF" ] || sed -n "s/^TEMUKU_$1=//p" "$CONF"; }
 flag() {
   docker inspect -f '{{range .Config.Entrypoint}}{{println .}}{{end}}{{range .Config.Cmd}}{{println .}}{{end}}' "$traefik" |
     awk -v want="--$1=" 'index(tolower($0), want) == 1 { v = substr($0, length(want) + 1) } END { print v }'
+}
+
+# Where the deployer reads the metrics of the Traefik that runs here. Nothing when it has none, or none that this server reaches.
+find_metrics() {
+  docker inspect -f '{{range .Config.Entrypoint}}{{println .}}{{end}}{{range .Config.Cmd}}{{println .}}{{end}}' "$traefik" |
+    grep -iE '^--metrics\.prometheus(=|\.|$)' | grep -qviE '^--metrics\.prometheus=false$' || return 0
+  point=$(flag metrics.prometheus.entrypoint)
+  point=$(echo "${point:-traefik}" | tr '[:upper:]' '[:lower:]')
+  port=$(flag "entrypoints.$point.address")
+  port=${port:-:8080}
+  port=${port##*:}
+  port=${port%/tcp}
+  if [ "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$traefik")" = host ]; then
+    at=127.0.0.1:$port
+  else
+    at=$(docker port "$traefik" "$port/tcp" 2>/dev/null | head -n1)
+    case "$at" in
+      '') return 0 ;;
+      127.*) ;;
+      *)
+        echo "temuku: warning: Traefik shows its metrics on $at, maybe also to the internet. Publish that port on 127.0.0.1 only" >&2
+        at=$(echo "$at" | sed -E 's/^(0\.0\.0\.0|\[::\]):/127.0.0.1:/') ;;
+    esac
+  fi
+  # A Traefik that just started needs a moment. One that asks for a password gives nothing.
+  for _ in 1 2 3 4 5 6; do
+    if curl -fsS -m 5 "http://$at/metrics" 2>/dev/null | grep '^traefik_' >/dev/null; then
+      echo "http://$at/metrics"
+      return 0
+    fi
+    sleep 1
+  done
 }
 
 flag_names() {
@@ -51,7 +83,7 @@ read_traefik() {
     [ -n "$routes" ] || die "the folder $inside of $name is not a folder of this server. Pass it with --routes"
   fi
   if [ -z "$network" ]; then
-    networks=$(docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{println $n}}{{end}}' "$traefik" | grep -vxE 'bridge|host|none|' || true)
+    networks=$(docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{println $n}}{{end}}' "$traefik" | grep -vxE 'bridge|host|none|temuku-net-.*|' || true)
     case "$networks" in
       '') die "$name is on no network of its own. Connect it to one, then pass --network" ;;
       *"
@@ -87,11 +119,19 @@ start_traefik() {
   echo "temuku: no Traefik found, starting one"
   mkdir -p "$TRAEFIK/dynamic"
   docker network inspect temuku >/dev/null 2>&1 || docker network create temuku >/dev/null
-  # Without the Docker socket: every route comes from the deployer's files.
-  docker run -d --name temuku-proxy --restart unless-stopped --network temuku -p 80:80 -p 443:443 -p 443:443/udp \
+  # Metrics are extra: another program on that port must not stop the install.
+  set -- -p 127.0.0.1:8082:8082
+  if ss -Hltn 2>/dev/null | awk '{ print $4 }' | grep -qE ':8082$'; then set --; fi
+  # Without the Docker socket: every route comes from the deployer's files. The metrics are on the entrypoint `traefik`,
+  # which no route gets unless it names it, and only this server and the apps on the network reach them. Counted per router:
+  # per service every retry of a request would count too.
+  docker run -d --name temuku-proxy --restart unless-stopped --network temuku -p 80:80 -p 443:443 -p 443:443/udp "$@" \
     --security-opt no-new-privileges --cap-drop ALL --cap-add NET_BIND_SERVICE --log-opt max-size=10m --log-opt max-file=3 \
     -v "$TRAEFIK:/traefik" "$TRAEFIK_IMAGE" \
     --entrypoints.http.address=:80 --entrypoints.https.address=:443 --entrypoints.https.http3 \
+    --entrypoints.traefik.address=:8082 --metrics.prometheus=true --metrics.prometheus.entrypoint=traefik \
+    --metrics.prometheus.addrouterslabels=true --metrics.prometheus.addserviceslabels=false --metrics.prometheus.addentrypointslabels=false \
+    --metrics.prometheus.buckets=0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10 \
     --providers.file.directory=/traefik/dynamic --providers.file.watch=true \
     --certificatesresolvers.letsencrypt.acme.httpchallenge=true --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=http \
     --certificatesresolvers.letsencrypt.acme.storage=/traefik/acme.json --global.sendanonymoususage=false --global.checknewversion=false >/dev/null || {
@@ -184,11 +224,22 @@ main() {
   chmod 755 "$tmp/deployer"
   "$tmp/deployer" --version >/dev/null || die "the deployer does not run on this machine"
 
+  find_traefik
   if [ -z "$routes" ] || [ -z "$network" ] || [ -z "$entrypoints" ]; then
-    find_traefik
     [ -n "$traefik" ] || start_traefik
     read_traefik
   fi
+  # Joins the network of every isolated project. A name set by hand stays while there is such a container.
+  proxy_name=$(saved TRAEFIK)
+  if [ -z "$proxy_name" ] || ! docker inspect "$proxy_name" >/dev/null 2>&1; then
+    proxy_name=''
+    [ -z "$traefik" ] || proxy_name=$(docker inspect -f '{{.Name}}' "$traefik")
+    proxy_name=${proxy_name#/}
+  fi
+  # Looked up at every run, so that metrics that were switched on later are found. An address set by hand stays.
+  metrics=''
+  [ -z "$traefik" ] || metrics=$(find_metrics)
+  [ -n "$metrics" ] || metrics=$(saved METRICS)
   for value in "$routes" "$network" "$entrypoints" "$resolver" "$wildcard"; do
     case "$value" in *[!A-Za-z0-9/.,_-]*) die "unexpected characters in $value" ;; esac
   done
@@ -205,6 +256,8 @@ main() {
     [ -z "$resolver" ] || echo "TEMUKU_CERT_RESOLVER=$resolver"
     [ -z "$wildcard" ] || echo "TEMUKU_WILDCARD_RESOLVER=$wildcard"
     [ -z "$proxy" ] || echo "TEMUKU_PROXY=$proxy"
+    [ -z "$proxy_name" ] || echo "TEMUKU_TRAEFIK=$proxy_name"
+    [ -z "$metrics" ] || echo "TEMUKU_METRICS=$metrics"
     [ -z "$cleanup" ] || echo "TEMUKU_CLEANUP=$cleanup"
   } > "$tmp/env"
   install -m 600 "$tmp/env" "$CONF"
@@ -264,6 +317,7 @@ U
   fi
   echo "temuku: deployer installed. It may run: $images"
   echo "temuku: routes go to $routes, on the network $network${resolver:+, certificates from $resolver}"
+  if [ -n "$metrics" ]; then echo "temuku: requests per app are counted from $metrics"; else echo "temuku: the Traefik here gives no metrics, so requests per app are not counted"; fi
   echo "temuku: for a private registry run: docker login ghcr.io"
 }
 
