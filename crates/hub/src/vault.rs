@@ -215,6 +215,10 @@ pub fn rotate(config: &Config, conn: &mut Connection, now: i64) -> Result<usize,
         let Some(old) = old else {
             return Err(ApiError::conflict("key_missing", &format!("{} is not the key of this database, so nothing was changed.", file.display())));
         };
+        // Left by a rotation that was cut off before its last step: `next` is the only file with the key, and `write` removes it.
+        if matching(&file, known.as_deref()).is_none() {
+            swap(&next, &file).map_err(fixed)?;
+        }
         // The old key takes its own place first: a file that cannot be replaced must show before the database changes.
         write(&next, &old, &file).and_then(|()| swap(&next, &file)).map_err(fixed)?;
         let mut new = Zeroizing::new([0; 32]);
