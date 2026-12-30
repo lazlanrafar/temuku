@@ -43,7 +43,7 @@ pub struct Config {
     stop_secs: u32,
     memory_mb: Option<u32>,
     milli_cpus: Option<u32>,
-    volumes: Vec<Volume>,
+    pub volumes: Vec<Volume>,
     pre_deploy: Vec<String>,
     command: Vec<String>,
     restart: Restart,

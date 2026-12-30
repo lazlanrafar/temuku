@@ -1052,6 +1052,7 @@ name = "temuku-deployer"
 version = "1.5.0"
 dependencies = [
  "data-encoding",
+ "flate2",
  "libc",
  "rustls",
  "serde",
@@ -1059,6 +1060,7 @@ dependencies = [
  "temuku-age",
  "temuku-link",
  "temuku-proto",
+ "temuku-s3",
  "tungstenite",
 ]
 
@@ -1084,7 +1086,9 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "temuku-age",
+ "temuku-link",
  "temuku-proto",
+ "temuku-s3",
  "tokio",
  "tower",
  "tungstenite",
@@ -1106,6 +1110,17 @@ version = "1.5.0"
 dependencies = [
  "serde",
  "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "temuku-s3"
+version = "1.5.0"
+dependencies = [
+ "aws-lc-rs",
+ "data-encoding",
+ "temuku-link",
+ "temuku-proto",
  "zeroize",
 ]
 

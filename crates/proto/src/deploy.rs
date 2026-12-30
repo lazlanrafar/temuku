@@ -41,7 +41,8 @@ pub enum ToDeployer {
     /// that knows the answer asks.
     Archive { ask: u32, app: String, archive: Archive },
     /// One backup of a volume put back: the app stops, what is in the volume now is kept in another volume, and the app
-    /// starts again on every path. Answered with `restore`, `tables` is the number of files. Only a hub that knows it asks.
+    /// starts again on every path. Answered with `restore`, `tables` is the number of files. With `sandbox` it is the weekly
+    /// test, which reads the file to its end and changes nothing. Only a hub that knows it asks.
     RestoreVolume { ask: u32, app: String, volume: String, restore: Restore },
 }
 
@@ -95,6 +96,7 @@ impl fmt::Debug for Bucket {
 pub struct Archive {
     pub recipient: String,
     pub repository: String,
+    /// As in `Backup`.
     pub release: u64,
     pub token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -182,7 +184,7 @@ pub struct Backup {
     pub recipient: String,
     /// `owner/name`.
     pub repository: String,
-    /// The id of the release on GitHub.
+    /// The id of the release on GitHub. 0: GitHub made none, so the files only go to the bucket of `copy`.
     pub release: u64,
     pub token: String,
     pub dumps: Vec<Dump>,
@@ -191,7 +193,8 @@ pub struct Backup {
     /// off, because a deployer before 1.0.3 refuses fields it does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub others: Option<String>,
-    /// Also `pg_dumpall --globals-only` as this asset: roles, their passwords and grants. Left out for a deployer before 1.5.0.
+    /// Also `pg_dumpall --globals-only` as this asset, `globals.sql.age` or `globals.HHMMSS.sql.age`: roles, their passwords
+    /// and grants. The entry of the answer is named `globals` and has this asset. Left out for a deployer before 1.5.0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub globals: Option<String>,
     /// Every file also goes there. A copy that fails does not fail the backup. Left out for a deployer before 1.5.0.
@@ -846,21 +849,56 @@ pub mod check {
     }
 
     /// The new database is a restored name of its own owner's kind: a backup of `postgres` is restored by the superuser only
-    /// into `postgres_restored_...`, one of a project only by a project role into another name. The weekly test has none.
+    /// into `postgres_restored_...`, one of a project only by a project role into another name. The weekly test has none, and
+    /// in a sandbox any owner, because that Postgres holds nothing else.
     pub fn restore(r: &super::Restore) -> bool {
         let postgres = r.owner == "postgres";
         let into = |d: &str| restored(d) && d.starts_with("postgres_restored_") == postgres;
-        repository(&r.repository)
-            && job_token(&r.token)
-            && r.asset > 0
-            && r.identity.starts_with("AGE-SECRET-KEY-1")
-            && r.sha256.len() == 64
-            && secret(&r.sha256)
-            && r.database.as_deref().is_none_or(into)
-            && match postgres {
-                true => r.mark.is_empty(),
-                false => tenant_name(&r.owner) && secret(&r.mark),
+        download(r)
+            && match &r.sandbox {
+                Some(s) => r.database.is_none() && foreign(&r.owner) && s.globals.as_ref().is_none_or(|(id, sha256)| *id > 0 && sha256.len() == 64 && secret(sha256)),
+                None => {
+                    r.database.as_deref().is_none_or(into)
+                        && match postgres {
+                            true => r.mark.is_empty(),
+                            false => tenant_name(&r.owner) && secret(&r.mark),
+                        }
+                }
             }
+    }
+
+    /// A volume has no owner and no database.
+    pub fn restore_volume(volume: &str, r: &super::Restore) -> bool {
+        name(volume) && download(r) && r.owner.is_empty() && r.mark.is_empty() && r.database.is_none()
+    }
+
+    fn download(r: &super::Restore) -> bool {
+        repository(&r.repository) && job_token(&r.token) && r.asset > 0 && r.identity.starts_with("AGE-SECRET-KEY-1") && r.sha256.len() == 64 && secret(&r.sha256)
+    }
+
+    /// The host of `https://HOST`: a name, without a port, a path or a user. An address like 10.0.0.1 is none, and TLS makes
+    /// the host prove its name, so the keys and the files never go to another place.
+    pub fn endpoint(url: &str) -> Option<&str> {
+        url.strip_prefix("https://").filter(|host| !host.starts_with('*') && domain(host))
+    }
+
+    /// Every part is safe in a URL and a header as it is.
+    pub fn bucket(b: &super::Bucket) -> bool {
+        let word = |s: &str, most: usize, more: &[u8]| (1..=most).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || more.contains(&b));
+        endpoint(&b.endpoint).is_some()
+            && word(&b.region, 40, b"-")
+            && word(&b.name, 63, b".-")
+            && b.name.len() >= 3
+            && !b.name.contains("..")
+            && word(&b.access_key, 256, b"_-")
+            && word(&b.secret_key, 256, b"_-+/=")
+            && b.prefix.len() <= 400
+            && b.prefix.split('/').all(object)
+    }
+
+    /// The name of a file of a backup, as one part of a path.
+    pub fn object(s: &str) -> bool {
+        (1..=200).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) && !s.starts_with('.')
     }
 
     /// `owner/name` as GitHub allows them. Checked before it becomes part of a URL.
@@ -884,16 +922,42 @@ pub mod check {
         github_token(token) || app
     }
 
+    /// Nothing, or the `.HHMMSS` of another backup of the same day.
+    fn time(m: &str) -> bool {
+        m.is_empty() || (m.len() == 7 && m.starts_with('.') && m[1..].bytes().all(|b| b.is_ascii_digit()))
+    }
+
+    /// `NAME{end}` or `NAME.HHMMSS{end}`.
+    fn asset(asset: &str, name: &str, end: &str) -> bool {
+        asset.strip_prefix(name).and_then(|a| a.strip_suffix(end)).is_some_and(time)
+    }
+
+    /// Where the files of a backup go: a release, or without one at least the bucket.
+    fn upload(repository_: &str, release: u64, token: &str, copy: Option<&super::Bucket>) -> bool {
+        repository(repository_) && copy.is_none_or(bucket) && if release == 0 { copy.is_some() } else { job_token(token) }
+    }
+
+    /// Either volumes, each once, or the data of Redis.
+    pub fn archive(a: &super::Archive) -> bool {
+        let mut seen = std::collections::HashSet::new();
+        upload(&a.repository, a.release, &a.token, a.copy.as_ref())
+            && a.recipient.starts_with("age1")
+            && match &a.redis {
+                Some(file) => a.volumes.is_empty() && asset(file, "dump", ".rdb.age"),
+                None => (1..=20).contains(&a.volumes.len()) && a.volumes.iter().all(|v| name(&v.name) && asset(&v.asset, &v.name, ".tar.gz.age") && seen.insert(&v.name)),
+            }
+    }
+
     /// `postgres` or the database of a project, each once, each with an asset of its own name that is safe in a URL. A
     /// restored database names its owner role.
     pub fn backup(b: &super::Backup) -> bool {
-        let time = |m: &str| m.is_empty() || (m.len() == 7 && m.starts_with('.') && m[1..].bytes().all(|b| b.is_ascii_digit()));
-        let asset = |d: &super::Dump| d.asset.strip_prefix(&d.database).and_then(|a| a.strip_suffix(".dump.age")).is_some_and(time);
+        let asset = |d: &super::Dump| asset(&d.asset, &d.database, ".dump.age");
+        let globals = |file: &str| self::asset(file, "globals", ".sql.age");
         let mut seen = std::collections::HashSet::new();
-        repository(&b.repository)
-            && job_token(&b.token)
+        upload(&b.repository, b.release, &b.token, b.copy.as_ref())
             && b.recipient.starts_with("age1")
             && b.others.as_deref().is_none_or(time)
+            && b.globals.as_deref().is_none_or(globals)
             && (1..=100).contains(&b.dumps.len())
             && b.dumps.iter().all(|d| {
                 let named = match &d.owner {
@@ -1082,6 +1146,54 @@ mod tests {
         assert!(!digest("sha256:0a") && !digest(&format!("sha256:{}", "0A".repeat(32))));
     }
 
+    fn bucket() -> Bucket {
+        Bucket { endpoint: "https://abc123.eu.r2.cloudflarestorage.com".into(), region: "auto".into(), name: "temuku-backups".into(), access_key: "0a1b".into(), secret_key: "a/b+c=".into(), prefix: "backup/abcd1234/p-db-7/2026-12-30".into() }
+    }
+
+    #[test]
+    fn a_bucket_is_one_https_host_and_safe_names() {
+        assert!(check::bucket(&bucket()));
+        let changes: [fn(&mut Bucket); 13] = [
+            |b| b.endpoint = "http://abc.example.com".into(),
+            |b| b.endpoint = "https://abc.example.com/temuku".into(),
+            |b| b.endpoint = "https://abc.example.com:9000".into(),
+            |b| b.endpoint = "https://key@abc.example.com".into(),
+            |b| b.endpoint = "https://127.0.0.1".into(),
+            |b| b.endpoint = "https://localhost".into(),
+            |b| b.region = String::new(),
+            |b| b.name = "a/b".into(),
+            |b| b.name = "a..b".into(),
+            |b| b.access_key = "a\r\nX: y".into(),
+            |b| b.secret_key = String::new(),
+            |b| b.prefix = "backup/../x".into(),
+            |b| b.prefix = "/x".into(),
+        ];
+        for (i, change) in changes.iter().enumerate() {
+            let mut bad = bucket();
+            change(&mut bad);
+            assert!(!check::bucket(&bad), "{i}: {bad:?}");
+        }
+        assert!(!format!("{:?}", bucket()).contains("a/b+c="));
+    }
+
+    #[test]
+    fn an_archive_holds_volumes_or_redis() {
+        let volume = |name: &str, asset: &str| ArchivedVolume { name: name.into(), asset: asset.into() };
+        let a = |volumes: Vec<ArchivedVolume>, redis: Option<&str>| Archive { recipient: "age1abc".into(), repository: "acme/backups".into(), release: 7, token: "github_pat_11A_b".into(), copy: Some(bucket()), volumes, redis: redis.map(String::from) };
+        assert!(check::archive(&a(vec![volume("data", "data.tar.gz.age"), volume("up-loads", "up-loads.031500.tar.gz.age")], None)));
+        assert!(check::archive(&a(vec![], Some("dump.rdb.age"))) && check::archive(&a(vec![], Some("dump.031500.rdb.age"))));
+        for bad in [
+            a(vec![], None),
+            a(vec![volume("data", "data.tar.gz.age")], Some("dump.rdb.age")),
+            a(vec![volume("data", "data.dump.age")], None),
+            a(vec![volume("../x", "../x.tar.gz.age")], None),
+            a(vec![volume("data", "data.tar.gz.age"), volume("data", "data.031500.tar.gz.age")], None),
+            a(vec![], Some("data.rdb.age")),
+        ] {
+            assert!(!check::archive(&bad), "{bad:?}");
+        }
+    }
+
     #[test]
     fn a_backup_names_only_safe_databases_assets_and_tokens() {
         let dump = |database: &str, asset: &str| Dump { database: database.into(), asset: asset.into(), owner: None };
@@ -1116,6 +1228,16 @@ mod tests {
             change(&mut bad);
             assert!(!check::backup(&bad), "{bad:?}");
         }
+        // The roles, and a second copy. Without a release only that copy is made, and no token is needed.
+        let mut more = ok.clone();
+        (more.globals, more.copy) = (Some("globals.031500.sql.age".into()), Some(bucket()));
+        assert!(check::backup(&more));
+        (more.release, more.token) = (0, String::new());
+        assert!(check::backup(&more));
+        more.copy = None;
+        assert!(!check::backup(&more), "nowhere to go");
+        (more.release, more.token, more.globals) = (7, ok.token.clone(), Some("globals.dump.age".into()));
+        assert!(!check::backup(&more));
         // A token of an hour that the hub made with its GitHub App.
         let mut app = ok.clone();
         app.token = "ghs_16C7e42F292c6912E7710c838347Ae178B4a".into();
@@ -1193,6 +1315,19 @@ mod tests {
             bad.sha256 = sha256;
             assert!(!check::restore(&bad));
         }
+        // In a sandbox any owner that is safe in SQL and as an argument, with the roles of the same backup.
+        let mut own = r("Legacy_app", "", None);
+        own.sandbox = Some(Sandbox { globals: Some((8, "5f".repeat(32))) });
+        assert!(check::restore(&own));
+        own.owner = "-c x".into();
+        assert!(!check::restore(&own));
+        (own.owner, own.sandbox) = ("postgres".into(), Some(Sandbox { globals: Some((0, "5f".repeat(32))) }));
+        assert!(!check::restore(&own));
+        (own.sandbox, own.database) = (Some(Sandbox::default()), Some("postgres_restored_20261219".into()));
+        assert!(!check::restore(&own), "never into a database that stays");
+        // A volume.
+        assert!(check::restore_volume("data", &r("", "", None)));
+        assert!(!check::restore_volume("../x", &r("", "", None)) && !check::restore_volume("data", &r("shop", "", None)));
         let asked = ToDeployer::Restore { ask: 1, app: "db".into(), restore: r("shop", &mark, None) };
         let shown = format!("{asked:?}");
         assert!(!shown.contains("github_pat") && !shown.contains("AGE-SECRET"), "{shown}");

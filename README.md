@@ -19,7 +19,7 @@ The name comes from Bali, where a *temuku* divides irrigation water across rice 
 - Visual project canvas for container apps, managed Postgres and Redis, and variable references between services.
 - Automatic HTTPS through Traefik (reusing an existing Traefik instance if present), health-checked cutovers, and instant rollbacks from local images.
 - GitHub Actions deploys with per-image tokens, scheduled cron jobs, and encrypted environment variables and config files.
-- Daily backups of managed Postgres and the hub's own data, encrypted with age to a private GitHub repository. Postgres backups get a weekly restore test.
+- Backups of managed Postgres and Redis, app volumes and the hub's own data every 6 hours (or 1, 12 or 24), encrypted with age to a private GitHub repository, with an optional second copy in a [locked S3 bucket](docs/guides/backup-bucket.md). Databases and volumes get a weekly restore test.
 - On-demand Docker cleanup that previews what will be removed and how much space it frees.
 
 ### Access and AI agents
@@ -178,11 +178,11 @@ curl -fsSL https://temuku.example.com/install.sh | sudo sh
 
 ### Backing up hub data
 
-Once you connect a repository under **Hub settings > Backups**, the hub backs up its own data every day after 03:00 UTC. It uploads `temuku.db` and `temuku.key`, both encrypted, and keeps the newest 14 days that worked. Details are in [docs/architecture/deployer.md](docs/architecture/deployer.md#hub-data).
+Once you connect a repository under **Hub settings > Backups**, the hub backs up its own data every 6 hours from 03:00 UTC, and to the [bucket of the second copy](docs/guides/backup-bucket.md) when you set one. It uploads `temuku.db` and `temuku.key`, both encrypted, and keeps the newest 14 days that worked. Details are in [docs/architecture/deployer.md](docs/architecture/deployer.md#hub-data).
 
 **Download the private key on the same page now and keep it offline.** Only that key opens the backups. The hub's own copy is lost together with the hub, and Temuku cannot recover it.
 
-The daily copy can be a day old. Also stop the hub and back up your data volume or `/var/lib/temuku` before upgrading, since older hub versions cannot read newer database schemas.
+The newest copy can be 6 hours old. Also stop the hub and back up your data volume or `/var/lib/temuku` before upgrading, since older hub versions cannot read newer database schemas.
 
 Include `temuku.key` alongside the database. Environment variables, files, tokens of the hub settings, and two-step login secrets are encrypted with this key; without it they cannot be recovered, and the hub will never regenerate it. Anyone with both files can decrypt all secrets, so store backups securely. To store the key separately (for example, on another volume), set `TEMUKU_KEY_FILE`.
 
@@ -206,7 +206,7 @@ If you set `TEMUKU_KEY_FILE` on a native install, add it to that command too.
 
 You need [age](https://github.com/FiloSottile/age), access to the backup repository, and the private key you downloaded (`temuku-backup-key.txt`).
 
-1. In the backup repository, open the newest `backup/KEY8/hub/YYYY-MM-DD` release that has both files. Download `temuku.db.age` and `temuku.key.age`. If names contain a time (`temuku.HHMMSS.db.age`), take two files with the same time.
+1. In the backup repository, or in the [bucket](docs/guides/backup-bucket.md#restore-from-the-bucket-by-hand), open the newest `backup/KEY8/hub/YYYY-MM-DD` release that has both files. Download `temuku.db.age` and `temuku.key.age`. If names contain a time (`temuku.HHMMSS.db.age`), take two files with the same time.
 2. Decrypt both:
 
    ```sh

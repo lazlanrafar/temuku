@@ -63,16 +63,24 @@ struct Answer {
     body: BufReader<UnixStream>,
 }
 
-fn open(method: &str, path: &str, headers: &str, body: Option<Vec<u8>>, timeout: Duration) -> Result<Answer> {
+fn dial() -> std::io::Result<UnixStream> {
     #[cfg(not(test))]
-    let mut s = UnixStream::connect(SOCKET)?;
+    return UnixStream::connect(SOCKET);
     #[cfg(test)]
-    let mut s = UnixStream::connect(crate::fake::socket())?;
+    UnixStream::connect(crate::fake::socket())
+}
+
+fn open(method: &str, path: &str, headers: &str, body: Option<Vec<u8>>, timeout: Duration) -> Result<Answer> {
+    let mut s = dial()?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(QUICK))?;
     let body = body.unwrap_or_default();
     write!(s, "{method} /v1.44{path} HTTP/1.0\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n", body.len())?;
     s.write_all(&body)?;
+    answered(s)
+}
+
+fn answered(s: UnixStream) -> Result<Answer> {
     let mut body = BufReader::with_capacity(32 * 1024, s);
     let mut line = String::new();
     body.by_ref().take(1024).read_line(&mut line)?;
@@ -398,7 +406,7 @@ pub struct Endpoint {
     pub aliases: Vec<String>,
 }
 
-pub fn create(name: &str, container: &Create) -> Result<()> {
+pub fn create(name: &str, container: &impl Serialize) -> Result<()> {
     send("POST", &format!("/containers/create?name={name}"), Some(bytes(container)?), QUICK).map(drop)
 }
 
@@ -868,7 +876,7 @@ pub fn remove_volumes(app: &str) -> Result<usize> {
     let wanted = BTreeMap::from([(APP.to_string(), app.to_string()), (MANAGED.to_string(), "true".to_string())]);
     // As `volume` checks it: one with other labels or options could hide a folder of the server.
     let ours = found.volumes.unwrap_or_default().into_iter().filter(|v| {
-        v.name.strip_prefix(&format!("temuku-{app}-")).is_some_and(check::name) && v.labels.as_ref() == Some(&wanted) && v.driver == "local" && v.options.as_ref().is_none_or(|o| o.is_empty())
+        v.name.strip_prefix(&format!("temuku-{app}-")).is_some_and(|n| check::name(n.split_once(BEFORE).map_or(n, |(name, _)| name))) && v.labels.as_ref() == Some(&wanted) && v.driver == "local" && v.options.as_ref().is_none_or(|o| o.is_empty())
     });
     let mut removed = 0;
     for v in ours {
@@ -879,6 +887,71 @@ pub fn remove_volumes(app: &str) -> Result<usize> {
         removed += 1;
     }
     Ok(removed)
+}
+
+/// In the name of a volume that keeps what a restore replaced: `temuku-APP-data-before-20261230031500`.
+pub const BEFORE: &str = "-before-";
+
+pub fn remove_volume(name: &str) -> Result<()> {
+    match send("DELETE", &format!("/volumes/{name}"), None, Duration::from_secs(60)) {
+        Err(e) if e.missing() => Ok(()),
+        other => other.map(drop),
+    }
+}
+
+/// Freezes every process of a container where it is, and lets them go on.
+pub fn pause(id: &str) -> Result<()> {
+    send("POST", &format!("/containers/{id}/pause"), None, QUICK).map(drop)
+}
+
+pub fn unpause(id: &str) -> Result<()> {
+    send("POST", &format!("/containers/{id}/unpause"), None, QUICK).map(drop)
+}
+
+/// A folder of a container as a tar with owners and modes, also of one that was never started. Docker ends it like a whole
+/// one when it breaks off, so the reader has to look for the end of the tar. Docker locks the container meanwhile.
+pub fn pack(id: &str, path: &str, silence: Duration) -> Result<impl Read> {
+    Ok(open("GET", &format!("/containers/{id}/archive?path={path}"), "", None, silence)?.body)
+}
+
+/// Unpacks the tar that `write` gives into a folder of a container, with its owners and modes. Docker does that shut into
+/// the files of the container. When `write` fails the tar never ends, so Docker refuses it, and the error is that of `write`.
+pub fn unpack(id: &str, path: &str, limit: Duration, write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> Result<()> {
+    let mut s = dial()?;
+    s.set_read_timeout(Some(limit))?;
+    s.set_write_timeout(Some(limit))?;
+    write!(s, "PUT /v1.44/containers/{id}/archive?path={path} HTTP/1.1\r\nHost: docker\r\nContent-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+    let mut to = std::io::BufWriter::with_capacity(64 << 10, Chunks { to: &s, broke: false });
+    let written = write(&mut to).and_then(|()| to.flush());
+    // Docker may refuse it before it took all of it, and then its answer says why.
+    let refused = to.get_ref().broke;
+    // Without what is left in the buffer: that would be another chunk.
+    drop(to.into_parts());
+    match written {
+        Err(e) if !refused => return Err(Error::Stopped(e.to_string())),
+        Err(_) => {}
+        Ok(()) => s.write_all(b"0\r\n\r\n")?,
+    }
+    answered(s).map(drop)
+}
+
+/// A body whose length nobody knows yet, in pieces.
+struct Chunks<'a> {
+    to: &'a UnixStream,
+    broke: bool,
+}
+
+impl Write for Chunks<'_> {
+    /// Never empty from a BufWriter: that would be the end of the body.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let sent = write!(self.to, "{:x}\r\n", buf.len()).and_then(|()| self.to.write_all(buf)).and_then(|()| self.to.write_all(b"\r\n"));
+        self.broke |= sent.is_err();
+        sent.map(|()| buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 // ---- logs

@@ -7,7 +7,9 @@
 //! A restore (D44) goes the other way: the file comes from api.github.com into such a file without a name, and only when its
 //! SHA-256 is the one the deployer saw at the upload does it go through age with the private key of the hub into the stdin
 //! of pg_restore in the running container. It goes into a new database, never over one. Only the encrypted file is on the
-//! disk, never a plain byte.
+//! disk, never a plain byte. The weekly test restores into a Postgres of its own, see `sandbox`.
+//!
+//! With a bucket in the job every file also goes there, after GitHub and whatever GitHub said (TEMUKU-089).
 use crate::{
     docker,
     job::Deployer,
@@ -16,15 +18,15 @@ use crate::{
 };
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
 use data_encoding::HEXLOWER;
 use temuku_age::{digest, Identity, Recipient, Zeroizing};
-use temuku_proto::deploy::{check, Backup, Dumped, FromDeployer, Restore};
+use temuku_proto::deploy::{check, Backup, Bucket, Dumped, FromDeployer, Restore};
 
 /// The hosts that ever get the token: uploads go to one, downloads are asked from the other.
 const UPLOADS: &str = "uploads.github.com";
@@ -52,6 +54,74 @@ const NET: Duration = Duration::from_secs(120);
 const SPOOL: &str = "dump.age";
 const UNSAFE: &str = "Not backed up: its name or the name of its owner holds more than letters, digits, _ and -, which Temuku does not pass to pg_dump. Rename it, or back it up by hand.";
 
+/// An encrypted file, its size and its hex SHA-256, or why there is none.
+pub type Files = Result<(File, u64, String), String>;
+
+/// Where the files of one job go. The token and the keys are only borrowed from the job, which wipes them.
+pub struct Target<'a> {
+    pub repository: &'a str,
+    pub release: u64,
+    pub token: &'a str,
+    pub copy: Option<&'a Bucket>,
+}
+
+impl Target<'_> {
+    /// GitHub first, then the bucket: neither keeps the file from the other.
+    pub fn send(&self, name: &str, asset: &str, file: Files) -> Dumped {
+        let mut dumped = Dumped { database: name.into(), bytes: 0, error: None, asset_id: None, sha256: None, owner: None, asset: None, copy_error: None };
+        let (mut file, bytes, sha256) = match file {
+            Ok(file) => file,
+            Err(e) => return Dumped { error: Some(e), ..dumped },
+        };
+        match self.upload(asset, &mut file, bytes) {
+            Ok(id) => (dumped.bytes, dumped.asset_id) = (bytes, Some(id)),
+            Err(e) => dumped.error = Some(e),
+        }
+        if let Some(bucket) = self.copy {
+            let copied = file.seek(SeekFrom::Start(0)).map_err(|e| format!("The file cannot be read again ({e}).")).and_then(|_| temuku_s3::put(&connect, bucket, asset, &mut file, bytes, &sha256).map_err(|e| e.to_string()));
+            match (copied, &mut dumped.error) {
+                (Err(e), _) => dumped.copy_error = Some(e),
+                (Ok(()), Some(error)) => *error += " The copy in the bucket worked.",
+                _ => {}
+            }
+        }
+        dumped.sha256 = dumped.error.is_none().then_some(sha256);
+        dumped
+    }
+
+    /// Sends the file to the release as `asset`, and returns the id that GitHub gave it. GitHub's answer is not passed on, only
+    /// its status.
+    fn upload(&self, asset: &str, file: &mut File, size: u64) -> Result<u64, String> {
+        if self.release == 0 {
+            return Err("GitHub made no release for it.".into());
+        }
+        let broke = |e: io::Error| format!("The upload of {asset} to GitHub broke off ({e}).");
+        let mut s = connect(UPLOADS).map_err(|e| format!("GitHub could not be reached from the server ({e})."))?;
+        // Names passed `check`, so they are safe in the path and the token in a header.
+        let head = Zeroizing::new(format!(
+            "POST /repos/{}/releases/{}/assets?name={asset} HTTP/1.1\r\nHost: uploads.github.com\r\nAuthorization: Bearer {}\r\nAccept: application/vnd.github+json\r\n\
+         X-GitHub-Api-Version: 2022-11-28\r\nUser-Agent: temuku-deployer\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n",
+            self.repository, self.release, self.token
+        ));
+        file.seek(SeekFrom::Start(0)).map_err(broke)?;
+        s.write_all(head.as_bytes()).map_err(broke)?;
+        io::copy(&mut Read::by_ref(file).take(size), &mut s).map_err(broke)?;
+        s.flush().map_err(broke)?;
+        let (status, _, _, body) = temuku_link::answer(s, UPLOADS, &broke)?;
+        match status {
+            201 => {
+                let mut text = String::new();
+                body.take(64 << 10).read_to_string(&mut text).map_err(broke)?;
+                serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["id"].as_u64()).ok_or_else(|| "GitHub's answer to the upload cannot be read.".into())
+            }
+            401 => Err("GitHub does not accept the backup token any more. Save the repository with a new token, or connect GitHub again, in the hub settings.".into()),
+            403 | 404 => Err(format!("GitHub refused the upload (HTTP {status}). Check that the backup token or the GitHub App may still write to the repository.")),
+            422 => Err(format!("The release already holds a file named {asset}.")),
+            code => Err(format!("GitHub answered the upload with HTTP {code}.")),
+        }
+    }
+}
+
 impl Deployer {
     pub fn backup(self: &Arc<Self>, ask: u32, app: String, backup: Backup) {
         self.answer(move |d| match d.run_backup(&app, &backup) {
@@ -67,50 +137,69 @@ impl Deployer {
         let to = recipient.ok_or("The hub asked for a backup with a name, a key or a token that is not allowed.")?;
         let Ok(_one) = self.backing.try_lock() else { return Err("Another backup runs on this server. Try again when it ends.".into()) };
         let container = serving(&self.cfg.state, app)?;
-        let mut dumps: Vec<Dumped> = b.dumps.iter().map(|d| self.dumped(&container, b, &d.database, d.owner.as_deref(), &d.asset, &to)).collect();
+        let target = Target { repository: &b.repository, release: b.release, token: &b.token, copy: b.copy.as_ref() };
+        let dumped = |database: &str, owner: Option<&str>, asset: &str| target.send(database, asset, self.dump(&container, database, owner, &to));
+        let mut dumps: Vec<Dumped> = b.dumps.iter().map(|d| dumped(&d.database, d.owner.as_deref(), &d.asset)).collect();
+        if let Some(asset) = &b.globals {
+            // As the superuser: only that one may read the passwords. It runs nothing that a database holds.
+            let cmd = ["pg_dumpall", "--globals-only", "--no-password", "--username=postgres"].map(String::from);
+            dumps.push(Dumped { asset: Some(asset.clone()), ..target.send("globals", asset, self.output(&container, &cmd, "pg_dumpall", "the roles", &to)) });
+        }
         let others = databases(&container).into_iter().filter(|(n, _)| !b.dumps.iter().any(|d| d.database == *n));
         let Some(time) = &b.others else { return Ok((dumps, others.map(|(n, _)| n).collect())) };
         for (name, owner) in others.filter(|(n, _)| n != check::TEST_DATABASE) {
             // As the role that owns it, from `datdba`: the superuser only for a database that the superuser owns.
             let asset = format!("{name}{time}.dump.age");
             dumps.push(match check::foreign(&name) && check::foreign(&owner) {
-                true => Dumped { owner: Some(owner.clone()), asset: Some(asset.clone()), ..self.dumped(&container, b, &name, Some(&owner), &asset, &to) },
+                true => Dumped { owner: Some(owner.clone()), asset: Some(asset.clone()), ..dumped(&name, Some(&owner), &asset) },
                 false => Dumped { database: name, bytes: 0, error: Some(UNSAFE.into()), asset_id: None, sha256: None, owner: None, asset: None, copy_error: None },
             });
         }
         Ok((dumps, vec![]))
     }
 
-    /// One database dumped as `owner`, or as the role of its name, and uploaded as `asset`.
-    fn dumped(&self, container: &str, b: &Backup, database: &str, owner: Option<&str>, asset: &str, to: &Recipient) -> Dumped {
-        let done = self.dump(container, database, owner, to).and_then(|(mut file, bytes, sha256)| upload(b, asset, &mut file, bytes).map(|id| (bytes, id, sha256)));
-        match done {
-            Ok((bytes, id, sha256)) => Dumped { database: database.into(), bytes, error: None, asset_id: Some(id), sha256: Some(sha256), owner: None, asset: None, copy_error: None },
-            Err(e) => Dumped { database: database.into(), bytes: 0, error: Some(e), asset_id: None, sha256: None, owner: None, asset: None, copy_error: None },
-        }
-    }
-
     /// pg_dump of one database, encrypted into a file that has no name on disk. `postgres` as the superuser; the database
     /// of a project, or one that Temuku did not make, as its owner, never as the superuser, because its owner can put
     /// functions and settings there that run in every session. The image trusts every role on its socket. Names passed
     /// `check::backup` or `check::foreign`, so neither is an option or a connection string.
-    fn dump(&self, container: &str, database: &str, owner: Option<&str>, to: &Recipient) -> Result<(File, u64, String), String> {
-        let file = spool(&self.cfg.state).map_err(|e| format!("No file for the backup can be made in {} ({e}).", self.cfg.state.display()))?;
+    fn dump(&self, container: &str, database: &str, owner: Option<&str>, to: &Recipient) -> Files {
         let user = owner.unwrap_or(database);
         let cmd = ["pg_dump", "--format=custom", "--no-password", LOCK_WAIT].map(String::from).into_iter().chain([format!("--username={user}"), format!("--dbname={database}")]).collect::<Vec<_>>();
-        let mut out = docker::exec_output(container, &cmd, false, SILENCE).map_err(|e| format!("pg_dump could not run. {e}."))?;
+        self.output(container, &cmd, &format!("pg_dump of {database}"), database, to).map_err(|e| match e.contains("row-level security") {
+            // Its owner may not read all of a table with FORCE ROW LEVEL SECURITY, and a dump without those rows is no backup.
+            true => format!("{e} The role {user} may not read every row of its own tables. Run as postgres, then back up again: ALTER ROLE {} BYPASSRLS;", ident(user)),
+            false => e,
+        })
+    }
+
+    /// What a command in the container writes, encrypted. `name` is the command in messages, `of` what it backs up.
+    pub fn output(&self, container: &str, cmd: &[String], name: &str, of: &str, to: &Recipient) -> Files {
+        let mut out = docker::exec_output(container, cmd, false, SILENCE).map_err(|e| format!("{} could not run. {e}.", cmd[0]))?;
+        let mut ended = Ok((0, String::new()));
+        let file = self.encrypted(of, |file| {
+            let encrypted = temuku_age::encrypt(to, &mut out, file);
+            // Dropping the stream ends the command at its next write.
+            if encrypted.is_ok() {
+                ended = out.end();
+            }
+            encrypted
+        })?;
+        match ended.map_err(|e| format!("{name} did not end. {e}."))? {
+            (0, _) => Ok(file),
+            (code, said) => Err(format!("{name} ended with exit code {code}. {said}").trim_end().to_string()),
+        }
+    }
+
+    /// What `write` encrypts, in a file that has no name on the disk, with its size and hex SHA-256.
+    pub fn encrypted(&self, of: &str, write: impl FnOnce(&mut dyn Write) -> Result<(), temuku_age::Error>) -> Files {
+        let file = spool(&self.cfg.state).map_err(|e| format!("No file for the backup can be made in {} ({e}).", self.cfg.state.display()))?;
         let mut capped = Capped::new(BufWriter::with_capacity(256 << 10, &file), file.as_raw_fd());
-        let encrypted = temuku_age::encrypt(to, &mut out, &mut capped);
+        let encrypted = write(&mut capped);
         let (written, stop, sha256) = capped.end();
         if let Some(why) = stop {
-            // Dropping the stream ends pg_dump at its next write.
-            return Err(format!("The backup of {database} stopped: {why}"));
+            return Err(format!("The backup of {of} stopped: {why}"));
         }
-        let (code, said) = out.end().map_err(|e| format!("pg_dump of {database} did not end. {e}."))?;
-        if code != 0 {
-            return Err(format!("pg_dump of {database} ended with exit code {code}. {said}").trim_end().to_string());
-        }
-        encrypted.map_err(|e| format!("The backup of {database} could not be written ({e})."))?;
+        encrypted.map_err(|e| format!("The backup of {of} stopped: {e}."))?;
         Ok((file, written, sha256))
     }
 
@@ -122,22 +211,28 @@ impl Deployer {
         });
     }
 
-    /// One backup file into a new database of its owner, or for the weekly test into `TEST_DATABASE`, which is dropped on
-    /// every path, as is a new database whose restore failed. Returns the tables it holds. Nothing is made before the file
+    /// One backup file into a new database of its owner, or for the weekly test of a hub before 1.5.0 into `TEST_DATABASE`,
+    /// which is dropped on every path, as is a new database whose restore failed. Returns the tables it holds. Nothing is made before the file
     /// is on the disk and checked.
     pub fn run_restore(&self, app: &str, r: &Restore) -> Result<u64, String> {
         let key = (check::name(app) && check::restore(r)).then(|| r.identity.parse::<Identity>().ok()).flatten();
         let key = key.ok_or("The hub asked for a restore with a name, a key or a token that is not allowed.")?;
         let Ok(_one) = self.backing.try_lock() else { return Err("Another backup or restore runs on this server. Try again when it ends.".into()) };
+        if let Some(sandbox) = &r.sandbox {
+            return self.sandboxed(app, r, sandbox, &key);
+        }
         let container = serving(&self.cfg.state, app)?;
-        let file = fetch(&self.cfg.state, r)?;
+        let file = fetch(&self.cfg.state, r, r.asset, &r.sha256)?;
         let (into, test) = (r.database.as_deref().unwrap_or(check::TEST_DATABASE), r.database.is_none());
         let testing = self.cfg.state.join("backup").join(format!("{TESTING}{app}"));
         if test {
-            state::private_dir(testing.parent().unwrap_or(&self.cfg.state)).and_then(|()| File::create(&testing)).map_err(|e| format!("No file can be made in {} ({e}).", self.cfg.state.display()))?;
+            dir(&self.cfg.state).and_then(|_| File::create(&testing)).map_err(|e| format!("No file can be made in {} ({e}).", self.cfg.state.display()))?;
         }
         let made = psql(&container, &made(r, into)).map_err(|e| format!("The database {into} could not be made: {e} A database of that name may be there already, or the role {} was not made by Temuku.", r.owner));
-        let restored = made.clone().and_then(|()| restore_into(&container, r, &key, into, &file)).and_then(|()| tables(&container, &r.owner, into));
+        let restored = made.clone().and_then(|()| {
+            let cmd = ["pg_restore", "--no-owner", "--no-privileges", "--single-transaction", "--exit-on-error", "--no-password"].map(String::from);
+            fed(&container, &cmd.into_iter().chain([format!("--username={}", r.owner), format!("--dbname={into}")]).collect::<Vec<_>>(), &key, &file)
+        }).and_then(|()| tables(&container, &r.owner, into));
         if test || (made.is_ok() && restored.is_err()) {
             if let Err(e) = psql(&container, &format!("{SAFE_PATH}DROP DATABASE IF EXISTS {} WITH (FORCE);\n", ident(into))) {
                 return Err(format!("{} The database {into} could not be dropped: {e}", restored.err().unwrap_or_default()).trim_start().to_string());
@@ -150,7 +245,7 @@ impl Deployer {
 
 /// The container of the version of `app` that serves, while it runs. The lock of the app only to find it: a deploy of the
 /// database never waits for a dump or a restore.
-fn serving(state: &Path, app: &str) -> Result<String, String> {
+pub fn serving(state: &Path, app: &str) -> Result<String, String> {
     let folder = Folder::lock(state, app).map_err(|e| format!("The state of {app} cannot be read ({e})."))?;
     let current = folder.load().ok().and_then(|s| s.current).ok_or_else(|| format!("{app} was not deployed yet."))?;
     let running = docker::find(app, &current.job).map_err(|e| e.to_string())?.filter(|c| c.state == "running");
@@ -158,7 +253,7 @@ fn serving(state: &Path, app: &str) -> Result<String, String> {
 }
 
 /// psql as the superuser in `postgres`, the SQL on its stdin. Never in a database whose content came from a dump.
-fn psql(container: &str, sql: &str) -> Result<(), String> {
+pub fn psql(container: &str, sql: &str) -> Result<(), String> {
     match docker::exec(container, &PSQL.map(String::from), &[], Some(sql.as_bytes()), PSQL_LIMIT) {
         Ok(0) => Ok(()),
         Ok(code) => Err(format!("psql ended with exit code {code}: Postgres refused a statement.")),
@@ -182,28 +277,28 @@ fn made(r: &Restore, into: &str) -> String {
     sql + &format!("CREATE DATABASE {database} OWNER {owner} TEMPLATE template0;\nREVOKE ALL ON DATABASE {database} FROM PUBLIC;\n")
 }
 
-/// The checked file through age into pg_restore, connected as the owner (for `postgres` as the superuser, whose own data
-/// it is), in one transaction: a file that is cut short or not for this key leaves the database empty, and so does a disk
-/// that runs low meanwhile. Sequential and from stdin, so the plain dump is only ever in memory, 64 KiB at a time.
-fn restore_into(container: &str, r: &Restore, key: &Identity, into: &str, file: &File) -> Result<(), String> {
-    let body = Watched { from: BufReader::with_capacity(64 << 10, file), fd: file.as_raw_fd(), read: 0, looked: 0 };
-    let cmd = ["pg_restore", "--no-owner", "--no-privileges", "--single-transaction", "--exit-on-error", "--no-password"].map(String::from);
-    let cmd = cmd.into_iter().chain([format!("--username={}", r.owner), format!("--dbname={into}")]).collect::<Vec<_>>();
-    let mut input = docker::exec_output(container, &cmd, true, SILENCE).map_err(|e| format!("pg_restore could not run. {e}."))?;
+/// The checked file through age into the stdin of a command, for a restore pg_restore as the owner (for `postgres` as the
+/// superuser, whose own data it is), in one transaction: a file that is cut short or not for this key leaves the database
+/// empty, and so does a disk that runs low meanwhile. Sequential and from stdin, so the plain dump is only ever in memory,
+/// 64 KiB at a time.
+pub fn fed(container: &str, cmd: &[String], key: &Identity, file: &File) -> Result<(), String> {
+    let name = &cmd[0];
+    let body = Watched::new(BufReader::with_capacity(64 << 10, file), file.as_raw_fd());
+    let mut input = docker::exec_output(container, cmd, true, SILENCE).map_err(|e| format!("{name} could not run. {e}."))?;
     let fed = temuku_age::decrypt(key, body, &mut input);
-    let (code, said) = input.close(RESTORE_END).map_err(|e| format!("pg_restore did not end. {e}."))?;
+    let (code, said) = input.close(RESTORE_END).map_err(|e| format!("{name} did not end. {e}."))?;
     let why = match fed {
         Ok(()) if code == 0 => return Ok(()),
         Ok(()) => String::new(),
         Err(temuku_age::Error::Invalid(why)) => format!("The backup file does not open with the backup key: {why}."),
         Err(temuku_age::Error::Io(e)) => format!("The restore broke off ({e})."),
     };
-    let ended = if code == 0 { String::new() } else { format!(" pg_restore ended with exit code {code}. {said}") };
+    let ended = if code == 0 { String::new() } else { format!(" {name} ended with exit code {code}. {said}") };
     Err(format!("{why}{ended}").trim().to_string())
 }
 
 /// The tables of the restored database, counted as its owner. A dump of a database without a table restores to none.
-fn tables(container: &str, owner: &str, database: &str) -> Result<u64, String> {
+pub fn tables(container: &str, owner: &str, database: &str) -> Result<u64, String> {
     const COUNT: &str = "SET search_path = pg_catalog, pg_temp; SELECT pg_catalog.count(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                          WHERE c.relkind IN ('r', 'p') AND n.nspname <> 'information_schema' AND n.nspname NOT LIKE 'pg\\_%'";
     let counted = query(container, owner, database, COUNT, 64).and_then(|text| text.trim().parse().map_err(|_| format!("psql answered {:?}.", text.trim())));
@@ -248,11 +343,11 @@ pub fn drop_tests(state: &Path) {
     }
 }
 
-/// The file of `r` from GitHub into a file without a name under the state folder, and only when its SHA-256 is the one
+/// A file of the backup of `r` from GitHub into a file without a name under the state folder, and only when its SHA-256 is the one
 /// that the deployer saw when it uploaded it, so a file that was put in its place never reaches pg_restore. Refused before
 /// it starts when its size would leave less than `MIN_FREE`, and stopped like a dump when the disk runs low.
-fn fetch(state: &Path, r: &Restore) -> Result<File, String> {
-    let (mut body, size) = download(r)?;
+pub fn fetch(state: &Path, r: &Restore, asset: u64, expected: &str) -> Result<File, String> {
+    let (mut body, size) = download(r, asset)?;
     let mut file = spool(state).map_err(|e| format!("No file for the restore can be made in {} ({e}).", state.display()))?;
     if let Some(why) = size.and_then(|n| too_full(file.as_raw_fd(), n)) {
         return Err(format!("The backup file was not downloaded: {why}"));
@@ -264,7 +359,7 @@ fn fetch(state: &Path, r: &Restore) -> Result<File, String> {
         return Err(format!("The download of the backup file stopped: {why}"));
     }
     copied.map_err(|e| format!("The download of the backup file broke off ({e})."))?;
-    if sha256 != r.sha256 {
+    if sha256 != expected {
         return Err("The backup file on GitHub is not the one that was uploaded: its SHA-256 differs, so it was not restored. Somebody who may write to the repository may have replaced it.".into());
     }
     file.seek(SeekFrom::Start(0)).map_err(|e| format!("The backup file cannot be read again ({e})."))?;
@@ -274,11 +369,11 @@ fn fetch(state: &Path, r: &Restore) -> Result<File, String> {
 /// The file of a release from api.github.com with the token, and its size when the answer says it. GitHub answers with a
 /// redirect to a signed URL on a host for files: exactly one hop is followed, only to those hosts over TLS, and without
 /// the token.
-fn download(r: &Restore) -> Result<(Box<dyn Read>, Option<u64>), String> {
+fn download(r: &Restore, asset: u64) -> Result<(Box<dyn Read>, Option<u64>), String> {
     let head = Zeroizing::new(format!(
         "GET /repos/{}/releases/assets/{} HTTP/1.1\r\nHost: {API}\r\nAuthorization: Bearer {}\r\nAccept: application/octet-stream\r\n\
          X-GitHub-Api-Version: 2022-11-28\r\nUser-Agent: temuku-deployer\r\nConnection: close\r\n\r\n",
-        r.repository, r.asset, r.token
+        r.repository, asset, r.token
     ));
     let (status, location, size, body) = get(API, &head)?;
     let (host, path) = match status {
@@ -303,91 +398,27 @@ fn file_host(location: &str) -> Option<(&'static str, &str)> {
     path.bytes().all(|b| b.is_ascii_graphic()).then_some((host, path))
 }
 
-/// The status, the Location, the Content-Length and the body as it comes.
-type Answer = (u16, String, Option<u64>, Box<dyn Read>);
-
 /// One request without a body.
-fn get(host: &str, head: &str) -> Result<Answer, String> {
+fn get(host: &str, head: &str) -> Result<temuku_link::Answer, String> {
     let broke = |e: io::Error| format!("The download from {host} broke off ({e}).");
     let mut s = connect(host).map_err(|e| format!("{host} could not be reached from the server ({e})."))?;
     s.write_all(head.as_bytes()).and_then(|()| s.flush()).map_err(broke)?;
-    answer(s, host, &broke)
-}
-
-/// The answer to a request that was sent. Only the status and the headers of `Answer` are read.
-fn answer(s: Box<dyn temuku_link::Stream>, host: &str, broke: &dyn Fn(io::Error) -> String) -> Result<Answer, String> {
-    let mut from = BufReader::with_capacity(64 << 10, s);
-    let (mut status, mut location, mut length, mut chunked) = (None, String::new(), None, false);
-    for n in 0..=100 {
-        let mut line = String::new();
-        if Read::by_ref(&mut from).take(8 << 10).read_line(&mut line).map_err(broke)? == 0 {
-            return Err(broke(io::ErrorKind::UnexpectedEof.into()));
-        }
-        let line = line.trim_end();
-        match (n, line.split_once(':')) {
-            (0, _) => status = line.split(' ').nth(1).and_then(|c| c.parse::<u16>().ok()),
-            _ if line.is_empty() => break,
-            (100, _) => return Err(format!("{host} answered with too many headers.")),
-            (_, Some((key, value))) => match key.to_ascii_lowercase().as_str() {
-                "location" => location = value.trim().to_string(),
-                "content-length" => length = value.trim().parse::<u64>().ok(),
-                "transfer-encoding" => chunked = value.trim().eq_ignore_ascii_case("chunked"),
-                _ => {}
-            },
-            _ => {}
-        }
-    }
-    let status = status.ok_or_else(|| format!("The answer of {host} cannot be read."))?;
-    Ok(match (chunked, length) {
-        (true, _) => (status, location, None, Box::new(Chunked { from, left: 0, done: false })),
-        (false, Some(n)) => (status, location, Some(n), Box::new(from.take(n))),
-        (false, None) => (status, location, None, Box::new(from)),
-    })
-}
-
-/// A body in `Transfer-Encoding: chunked`, which an HTTP/1.1 server may send.
-struct Chunked<R> {
-    from: R,
-    left: u64,
-    done: bool,
-}
-
-impl<R: BufRead> Read for Chunked<R> {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if self.left == 0 && !self.done {
-            // The end of the chunk before, then the size of this one.
-            let mut line = String::new();
-            while line.trim().is_empty() {
-                line.clear();
-                if Read::by_ref(&mut self.from).take(1024).read_line(&mut line)? == 0 {
-                    return Err(io::ErrorKind::UnexpectedEof.into());
-                }
-            }
-            let size = line.trim().split(';').next().unwrap_or_default().trim();
-            self.left = u64::from_str_radix(size, 16).map_err(|_| io::Error::other("a chunk size that cannot be read"))?;
-            self.done = self.left == 0;
-        }
-        if self.done || buf.is_empty() {
-            return Ok(0);
-        }
-        let n = Read::by_ref(&mut self.from).take(self.left).read(buf)?;
-        if n == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        self.left -= n as u64;
-        Ok(n)
-    }
+    temuku_link::answer(s, host, &broke)
 }
 
 /// A file for one encrypted dump in the state folder, mode 0600, whose name is gone as soon as it is open.
 fn spool(state: &Path) -> io::Result<File> {
-    let dir = state.join("backup");
-    state::private_dir(&dir)?;
+    let path = dir(state)?.join(SPOOL);
     clean(state);
-    let path = dir.join(SPOOL);
     let file = OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path)?;
     fs::remove_file(&path)?;
     Ok(file)
+}
+
+/// The folder of the backups below the state folder, made when it is not there.
+pub fn dir(state: &Path) -> io::Result<PathBuf> {
+    let dir = state.join("backup");
+    state::private_dir(&dir).map(|()| dir)
 }
 
 /// What a deployer that died between making and unnaming the file left. Also called at the start.
@@ -442,11 +473,17 @@ impl<W: Write> Write for Capped<W> {
 }
 
 /// The backup file on its way from the disk into pg_restore, stopped when the disk runs low as the database grows.
-struct Watched<R> {
+pub struct Watched<R> {
     from: R,
     fd: i32,
     read: u64,
     looked: u64,
+}
+
+impl<R> Watched<R> {
+    pub fn new(from: R, fd: i32) -> Self {
+        Watched { from, fd, read: 0, looked: 0 }
+    }
 }
 
 impl<R: Read> Read for Watched<R> {
@@ -464,7 +501,7 @@ impl<R: Read> Read for Watched<R> {
 }
 
 /// Why to stop when `more` bytes would leave less than `MIN_FREE` on the disk of `fd`.
-fn too_full(fd: i32, more: u64) -> Option<String> {
+pub fn too_full(fd: i32, more: u64) -> Option<String> {
     match free(fd) {
         Ok(free) if free < MIN_FREE.saturating_add(more) => Some(format!("only {} MB are free on the disk, and the database needs room.", free >> 20)),
         Err(e) => Some(format!("the free space of the disk cannot be read ({e}).")),
@@ -490,37 +527,8 @@ fn free(fd: i32) -> io::Result<u64> {
     Ok(s.f_bavail as u64 * s.f_frsize as u64)
 }
 
-/// Sends the file to the release as `asset`, and returns the id that GitHub gave it. GitHub's answer is not passed on, only
-/// its status.
-fn upload(b: &Backup, asset: &str, file: &mut File, size: u64) -> Result<u64, String> {
-    let broke = |e: io::Error| format!("The upload of {asset} to GitHub broke off ({e}).");
-    let mut s = connect(UPLOADS).map_err(|e| format!("GitHub could not be reached from the server ({e})."))?;
-    // Names passed `check::backup`, so they are safe in the path and the token in a header.
-    let head = Zeroizing::new(format!(
-        "POST /repos/{}/releases/{}/assets?name={asset} HTTP/1.1\r\nHost: uploads.github.com\r\nAuthorization: Bearer {}\r\nAccept: application/vnd.github+json\r\n\
-         X-GitHub-Api-Version: 2022-11-28\r\nUser-Agent: temuku-deployer\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n",
-        b.repository, b.release, b.token
-    ));
-    file.seek(SeekFrom::Start(0)).map_err(broke)?;
-    s.write_all(head.as_bytes()).map_err(broke)?;
-    io::copy(&mut Read::by_ref(file).take(size), &mut s).map_err(broke)?;
-    s.flush().map_err(broke)?;
-    let (status, _, _, body) = answer(s, UPLOADS, &broke)?;
-    match status {
-        201 => {
-            let mut text = String::new();
-            body.take(64 << 10).read_to_string(&mut text).map_err(broke)?;
-            serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v| v["id"].as_u64()).ok_or_else(|| "GitHub's answer to the upload cannot be read.".into())
-        }
-        401 => Err("GitHub does not accept the backup token any more. Save the repository with a new token, or connect GitHub again, in the hub settings.".into()),
-        403 | 404 => Err(format!("GitHub refused the upload (HTTP {status}). Check that the backup token or the GitHub App may still write to the repository.")),
-        422 => Err(format!("The release already holds a file named {asset}.")),
-        code => Err(format!("GitHub answered the upload with HTTP {code}.")),
-    }
-}
-
-/// A GitHub host over TLS. A test build talks plain HTTP to the address in `TEMUKU_E2E_UPLOADS` instead, whatever the host,
-/// and to nothing without it, so no test ever reaches GitHub. The request names the host all the same.
+/// A GitHub host or the bucket over TLS. A test build talks plain HTTP to the address in `TEMUKU_E2E_UPLOADS` instead, whatever the host,
+/// and to nothing without it, so no test ever reaches either. The request names the host all the same.
 fn connect(host: &str) -> io::Result<Box<dyn temuku_link::Stream>> {
     #[cfg(any(test, feature = "e2e"))]
     {
@@ -536,13 +544,14 @@ fn connect(host: &str) -> io::Result<Box<dyn temuku_link::Stream>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::{
         fake::{container, Fake},
         state::{State, Version},
     };
     use std::{
+        io::BufRead,
         net::TcpListener,
         sync::{Mutex, OnceLock},
         thread,
@@ -550,8 +559,9 @@ mod tests {
     use crate::tenant::PSQL;
     use temuku_proto::deploy::{Dump, Restart};
 
-    /// Uploads that the fake GitHub took: path, authorization and body. A file named `refused.*` gets 500.
-    type Taken = Mutex<Vec<(String, String, Vec<u8>)>>;
+    /// Uploads that the fake GitHub took: path, authorization and body. A file named `refused.*` gets 500. A PUT is one for the
+    /// bucket, with its host before the path: it refuses `locked.*`, which is there already, and what ends in `none`.
+    pub type Taken = Mutex<Vec<(String, String, Vec<u8>)>>;
     /// Downloads that it was asked for: host, path, authorization (empty without one) and accept.
     type Asked = Mutex<Vec<(String, String, String, String)>>;
 
@@ -563,7 +573,7 @@ mod tests {
     const PLAIN: &str = "PGDMP the dump of a project ";
 
     /// The file of every download: a dump, encrypted for this identity.
-    fn file() -> &'static (temuku_age::Identity, Vec<u8>) {
+    pub fn file() -> &'static (temuku_age::Identity, Vec<u8>) {
         static FILE: OnceLock<(temuku_age::Identity, Vec<u8>)> = OnceLock::new();
         FILE.get_or_init(|| {
             let identity = temuku_age::Identity::generate().unwrap();
@@ -611,11 +621,11 @@ mod tests {
         changed
     }
 
-    fn sha256(bytes: &[u8]) -> String {
+    pub fn sha256(bytes: &[u8]) -> String {
         HEXLOWER.encode(digest::digest(&digest::SHA256, bytes).as_ref())
     }
 
-    fn github() -> &'static Taken {
+    pub fn github() -> &'static Taken {
         static TAKEN: OnceLock<Taken> = OnceLock::new();
         TAKEN.get_or_init(|| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -650,6 +660,20 @@ mod tests {
                     let mut body = vec![0; length];
                     from.read_exact(&mut body).unwrap();
                     let path = first.split(' ').nth(1).unwrap().to_string();
+                    if first.starts_with("HEAD ") {
+                        let _ = write!(&s, "HTTP/1.1 {}\r\n\r\n", if path.contains("/locked.") { "200 OK\r\nContent-Length: 5" } else { "404 Not Found" });
+                        continue;
+                    }
+                    if first.starts_with("PUT ") {
+                        let answer = match () {
+                            _ if path.contains("/locked.") => "409 Conflict\r\n\r\n<Error><Code>ObjectLocked</Code></Error>",
+                            _ if path.starts_with("/none/") => "404 Not Found\r\n\r\n<Error><Code>NoSuchBucket</Code></Error>",
+                            _ => "200 OK\r\nContent-Length: 0\r\n\r\n",
+                        };
+                        github().lock().unwrap().push((format!("PUT {host}{path}"), auth, body));
+                        let _ = write!(&s, "HTTP/1.1 {answer}");
+                        continue;
+                    }
                     let mut taken = github().lock().unwrap();
                     taken.push((path.clone(), auth, body));
                     let answer = if path.contains("name=refused") { "500 No".to_string() } else { format!("201 Created\r\nContent-Length: 12\r\n\r\n{{\"id\": {:>4}}}", 1000 + taken.len()) };
@@ -660,7 +684,7 @@ mod tests {
         })
     }
 
-    fn serving(fake: &Fake) {
+    pub fn serving(fake: &Fake) {
         let version = Version { job: "1".into(), image: "ghcr.io/acme/pg".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always, cron: vec![], network: None, health: None };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
     }
@@ -671,7 +695,7 @@ mod tests {
     }
 
     /// No file of a backup is left in the state folder.
-    fn nothing_left(fake: &Fake) {
+    pub fn nothing_left(fake: &Fake) {
         let dir = fake.deployer.cfg.state.join("backup");
         assert_eq!(fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 0, "a file stayed in {}", dir.display());
     }
@@ -714,6 +738,18 @@ mod tests {
         let mut plain = vec![];
         temuku_age::decrypt(&identity, &body[..], &mut plain).unwrap();
         assert_eq!(plain, "PGDMP my-shop ".repeat(1000).as_bytes());
+    }
+
+    #[test]
+    fn says_what_to_do_when_the_owner_may_not_read_its_own_rows() {
+        github();
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
+        serving(&fake);
+        let identity = temuku_age::Identity::generate().unwrap();
+        let b = backup(&identity, &[("forced", "forced.dump.age")]);
+        let (dumps, _) = fake.deployer.run_backup("shop", &b).unwrap();
+        let error = dumps[0].error.as_deref().unwrap();
+        assert!(error.contains("row-level security policy for table \"t\"") && error.ends_with("Run as postgres, then back up again: ALTER ROLE \"forced\" BYPASSRLS;"), "{error}");
     }
 
     #[test]
@@ -769,6 +805,50 @@ mod tests {
         // One at a time.
         let _held = fake.deployer.backing.lock().unwrap();
         assert!(fake.deployer.run_backup("shop", &ok).unwrap_err().starts_with("Another backup runs"));
+    }
+
+    pub fn bucket(name: &str) -> Bucket {
+        Bucket { endpoint: "https://acme.r2.cloudflarestorage.com".into(), region: "auto".into(), name: name.into(), access_key: "0a1b".into(), secret_key: "s3cret-bucket-key".into(), prefix: "backup/abcd1234/shop-7/2026-12-30".into() }
+    }
+
+    #[test]
+    fn every_file_also_goes_to_the_bucket_and_neither_keeps_it_from_the_other() {
+        let taken = github();
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], |_| None);
+        serving(&fake);
+        let identity = temuku_age::Identity::generate().unwrap();
+        let mut b = backup(&identity, &[("copy", "copy.dump.age"), ("refused", "refused.dump.age"), ("locked", "locked.dump.age"), ("broken", "broken.dump.age")]);
+        (b.globals, b.copy) = (Some("globals.sql.age".into()), Some(bucket("copies")));
+        let (dumps, _) = fake.deployer.run_backup("shop", &b).unwrap();
+        let said: Vec<_> = dumps.iter().map(|d| (d.database.as_str(), d.error.as_deref(), d.copy_error.as_deref())).collect();
+        assert_eq!(said, [
+            ("copy", None, None),
+            ("refused", Some("GitHub answered the upload with HTTP 500. The copy in the bucket worked."), None),
+            ("locked", None, Some("The bucket already holds a file of that name, and it is never replaced. The next backup gets another name.")),
+            ("broken", Some("pg_dump of broken ended with exit code 1. pg_dump: error: database \"broken\" does not exist"), None),
+            ("globals", None, None),
+        ]);
+        assert_eq!((dumps[4].asset.as_deref(), dumps[4].asset_id.is_some()), (Some("globals.sql.age"), true));
+        nothing_left(&fake);
+        let execs = fake.execs.lock().unwrap();
+        assert!(execs.iter().any(|(e, _)| e["Cmd"] == serde_json::json!(["pg_dumpall", "--globals-only", "--no-password", "--username=postgres"])));
+        drop(execs);
+        // The same encrypted bytes, signed, without the secret key.
+        let taken = taken.lock().unwrap();
+        let (_, _, first) = taken.iter().find(|(p, ..)| p.ends_with("?name=copy.dump.age")).unwrap();
+        let (_, auth, copy) = taken.iter().find(|(p, ..)| p == "PUT acme.r2.cloudflarestorage.com/copies/backup/abcd1234/shop-7/2026-12-30/copy.dump.age").unwrap();
+        assert!(first == copy && !first.is_empty());
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=0a1b/") && !auth.contains("s3cret"), "{auth}");
+        drop(taken);
+
+        // A bucket that is not there never fails the backup. Without a release only the copy is made.
+        let mut b = backup(&identity, &[("alone", "alone.dump.age")]);
+        b.copy = Some(bucket("none"));
+        let (dumps, _) = fake.deployer.run_backup("shop", &b).unwrap();
+        assert_eq!((dumps[0].error.as_deref(), dumps[0].copy_error.as_deref()), (None, Some("There is no bucket of that name at this endpoint. Check both.")));
+        (b.release, b.copy) = (0, Some(bucket("copies")));
+        let (dumps, _) = fake.deployer.run_backup("shop", &b).unwrap();
+        assert_eq!((dumps[0].error.as_deref(), dumps[0].copy_error.as_deref()), (Some("GitHub made no release for it. The copy in the bucket worked."), None));
     }
 
     /// With the SHA-256 of the file that the fake GitHub serves for `asset`, as the hub would have it from the upload.
@@ -829,6 +909,48 @@ mod tests {
         assert!(made.iter().all(|i| i.contains(&format!("DROP DATABASE IF EXISTS \"{test}\" WITH (FORCE);\nCREATE DATABASE \"{test}\""))), "dropped before it is made");
         assert!(made[0].contains("OWNER \"postgres\"") && !made[0].contains("rolsuper"), "{}", made[0]);
         assert!(!fake.deployer.cfg.state.join("backup/testing-shop").exists());
+    }
+
+    #[test]
+    fn the_weekly_test_runs_in_a_postgres_of_its_own_that_is_always_removed() {
+        use temuku_proto::deploy::Sandbox;
+        github();
+        let asked = std::sync::Arc::new(Mutex::new(vec![]));
+        let (seen, mut start) = (asked.clone(), 0);
+        let fake = Fake::start(vec![container("1", "temuku-shop-live", "running", "Up")], move |a| {
+            seen.lock().unwrap().push(a.to_string());
+            start += i32::from(a.ends_with("/temuku-sandbox/start"));
+            (start == 3 && a.ends_with("/temuku-sandbox/start")).then_some("no memory left")
+        });
+        serving(&fake);
+        let gone = || assert_eq!(fake.containers.lock().unwrap().len(), 1, "the container of the test stayed");
+        // A database that Temuku did not make, with the roles of its backup.
+        let mut r = restore(7, "keeper", None);
+        (r.mark, r.sandbox) = (String::new(), Some(Sandbox { globals: Some((8, r.sha256.clone())) }));
+        assert_eq!(fake.deployer.run_restore("shop", &r), Ok(3));
+        gone();
+        {
+            let execs = fake.execs.lock().unwrap();
+            let cmds: Vec<_> = execs.iter().map(|(e, _)| e["Cmd"].as_array().unwrap().iter().filter_map(|a| a.as_str()).collect::<Vec<_>>().join(" ")).collect();
+            assert_eq!(cmds[1], "psql -X -q --no-password --username=postgres --dbname=postgres", "the roles, without a stop at an error");
+            assert_eq!(cmds[3], "pg_restore --single-transaction --exit-on-error --no-password --username=postgres --dbname=temuku_restore_test");
+            assert_eq!((execs[1].1.as_str(), execs[3].1.as_str()), (PLAIN, PLAIN));
+            assert_eq!(execs[2].1, "CREATE DATABASE \"temuku_restore_test\" OWNER \"keeper\" TEMPLATE template0;\n");
+            // Nothing of it in the real Postgres.
+            let asked = asked.lock().unwrap();
+            assert!(asked.iter().filter(|a| a.ends_with("/exec")).all(|a| a == "POST /containers/temuku-sandbox/exec"), "{asked:?}");
+        }
+        // Without the roles its owner is made. A file that was changed, and a container that does not start.
+        r.sandbox = Some(Sandbox::default());
+        r.asset = 5;
+        r.sha256 = sha256(&changed());
+        let e = fake.deployer.run_restore("shop", &r).unwrap_err();
+        assert!(e.starts_with("The backup file does not open with the backup key"), "{e}");
+        assert!(fake.execs.lock().unwrap().iter().any(|(_, sql)| sql.starts_with("CREATE ROLE \"keeper\";\nCREATE DATABASE")));
+        gone();
+        assert_eq!(fake.deployer.run_restore("shop", &r).unwrap_err(), "The Postgres for the test did not start. Docker says: no memory left.");
+        gone();
+        nothing_left(&fake);
     }
 
     #[test]

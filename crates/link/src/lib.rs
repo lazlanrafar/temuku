@@ -1,9 +1,12 @@
 //! The WebSocket that a program on a server opens to the hub: where it may go, its limits and its retries.
 //! What the messages mean is up to the caller.
+mod http;
+
+pub use http::{answer, Answer};
 use rustls::{pki_types::ServerName, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::{
     io::{self, ErrorKind, Read, Write},
-    net::{IpAddr, TcpStream, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpStream, ToSocketAddrs},
     sync::Arc,
     thread::sleep,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -176,11 +179,41 @@ pub fn connect(hub: &str, token: &str, door: &Door) -> Result<(Socket, TcpStream
     }
 }
 
-/// TLS to port 443 of `host`, which must show a certificate for that name from the same public roots as the hub: for a
+/// Where clouds answer a machine with its credentials or settings, besides the link-local 169.254.169.254: Alibaba,
+/// Azure, Oracle, AWS, Google and Scaleway.
+const METADATA: [IpAddr; 6] = [
+    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
+    IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
+    IpAddr::V4(Ipv4Addr::new(192, 0, 0, 192)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V6(Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
+    IpAddr::V6(Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 0x42)),
+];
+
+/// An address that Temuku never calls, whatever an admin saved: link-local ones and the metadata services of clouds.
+/// Private and loopback addresses are fine, because receivers that somebody hosts beside the hub have them.
+pub fn forbidden(ip: IpAddr) -> bool {
+    let ip = match ip.to_canonical() {
+        // An IPv4 address behind NAT64.
+        IpAddr::V6(v6) if v6.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] => IpAddr::V4(Ipv4Addr::from(u128::from(v6) as u32)),
+        ip => ip,
+    };
+    METADATA.contains(&ip)
+        || match ip {
+            IpAddr::V4(v4) => v4.is_link_local(),
+            IpAddr::V6(v6) => v6.is_unicast_link_local(),
+        }
+}
+
+/// TLS to port 443 of `host`, which must not lead to a `forbidden` address and must show a certificate for that name from the same public roots as the hub: for a
 /// program that sends a secret to one known host. `timeout` holds for each read and write.
 pub fn https(host: &str, timeout: Duration) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
-    let tcp = (host, 443)
-        .to_socket_addrs()?
+    let found: Vec<_> = (host, 443).to_socket_addrs()?.collect();
+    if found.iter().any(|a| forbidden(a.ip())) {
+        return Err(io::Error::other(format!("{host} leads to a link-local or cloud metadata address, which Temuku never calls")));
+    }
+    let tcp = found
+        .into_iter()
         .find_map(|a| TcpStream::connect_timeout(&a, IO_TIMEOUT).ok())
         .ok_or_else(|| io::Error::other(format!("cannot reach {host}")))?;
     tcp.set_read_timeout(Some(timeout))?;
@@ -242,6 +275,14 @@ mod tests {
         }
         assert!(check_hub("http://10.0.0.5:8090", true).is_ok());
         assert!(check_hub("ftp://10.0.0.5", true).is_err());
+    }
+
+    #[test]
+    fn https_never_calls_a_metadata_address() {
+        // An address resolves to itself, so nothing is asked of DNS.
+        for host in ["169.254.169.254", "100.100.100.200", "fd00:ec2::254", "::ffff:169.254.169.254"] {
+            assert!(https(host, IO_TIMEOUT).err().unwrap().to_string().contains("which Temuku never calls"), "{host}");
+        }
     }
 
     #[test]

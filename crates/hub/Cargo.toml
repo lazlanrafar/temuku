@@ -8,6 +8,8 @@ repository.workspace = true
 [dependencies]
 temuku-proto.workspace = true
 temuku-age.workspace = true
+temuku-s3.workspace = true
+temuku-link.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 flate2.workspace = true

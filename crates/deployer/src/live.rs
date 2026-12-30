@@ -147,8 +147,8 @@ fn take(d: &Arc<Deployer>, streams: &mut Streams, text: &str) {
         Ok(ToDeployer::CheckDomains { app }) => d.check_domains(&app),
         Ok(ToDeployer::Watch { traffic }) => d.traffic.store(traffic, SeqCst),
         Ok(ToDeployer::FindLogs { ask, app, find }) => d.find_logs(ask, app, find),
-        Ok(ToDeployer::Archive { ask, .. }) => d.hub.send(&FromDeployer::Archive { ask, files: vec![], error: Some("Not built yet.".into()) }),
-        Ok(ToDeployer::RestoreVolume { ask, .. }) => d.hub.send(&FromDeployer::Restore { ask, tables: 0, error: Some("Not built yet.".into()) }),
+        Ok(ToDeployer::Archive { ask, app, archive }) => d.archive(ask, app, archive),
+        Ok(ToDeployer::RestoreVolume { ask, app, volume, restore }) => d.restore_volume(ask, app, volume, restore),
         // Without the reason of the parser, which can hold a value.
         Err(_) => {
             eprintln!("the hub sent a message that this version does not know");

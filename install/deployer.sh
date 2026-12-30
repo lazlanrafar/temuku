@@ -274,6 +274,8 @@ Wants=network-online.target
 [Service]
 EnvironmentFile=$CONF
 ExecStart=$BIN
+# An app that stands still for its backup goes on, also when the deployer is not started again.
+ExecStopPost=$BIN unpause
 Restart=always
 RestartSec=5
 MemoryMax=128M
