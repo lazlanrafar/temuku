@@ -9,7 +9,7 @@ import { join, normalize } from 'node:path'
 import { agentsMock } from './mock-agents'
 import { deployMock } from './mock-deploy'
 import { visible } from './src/access'
-import type { AlertEvent, AlertKind, BackupSettings, DiskItem, Group, Growth, Report, ServerDetail, ServerGroup, ServerSummary, Settings, User, WatchedApp } from './src/types'
+import type { AlertEvent, AlertKind, AuditEntry, BackupSettings, BucketSettings, DiskItem, Group, Growth, Report, ServerDetail, ServerGroup, ServerSummary, Settings, User, WatchedApp } from './src/types'
 
 const GB = 1024 ** 3
 const MB = 1024 ** 2
@@ -38,6 +38,12 @@ let settings: Settings = { telegram_token_set: false, telegram_chat_id: '', ping
 let backups: BackupSettings = { set: false, repository: null, public_key: null, key_downloaded_at: null, key_downloaded_by: null, app: null, via_app: false,
   hub: { at: now() - 3 * 3600, ok: true, message: '', bytes: 421_888, tag: 'hub-mock', worked_at: now() - 3 * 3600 } }
 
+let bucket: BucketSettings = { set: false, endpoint: '', region: 'auto', name: '', error: '', worked_at: null }
+const audit: AuditEntry[] = Array.from({ length: 130 }, (_, i) => {
+  const [by, what] = ([['admin', 'Logged in.'], ['admin', 'Changed the hub settings.'], ['', 'A login failed: wrong username or password.'], ['admin', 'Invited viewer.'], ['viewer', 'Logged in with a passkey.'], ['admin', 'Made a new agent token for web-1.'], ['admin', 'Downloaded the private key of the backups.']] as const)[i % 7]!
+  return { id: `aud_${String(999 - i)}`, at: now() - 900 - i * 9000, by, address: i % 7 === 3 ? '2001:db8:85a3::8a2e:370:7334' : '198.51.100.24', what }
+})
+
 const g = (kind: Group['kind'], name: string, cpu_pct: number, mb: number, project?: string, app?: string): Group =>
   ({ kind, name, cpu_pct, mem_bytes: mb * MB, project, app })
 const groups = [
@@ -61,7 +67,7 @@ const summary = (id: string, name: string, over: Partial<ServerSummary>): Server
 const empty = { cpu_pct: null, mem_used: null, mem_total: null, disk_used: null, disk_total: null, top: null, agent_version: null, last_seen: null }
 const found: Record<string, string[]> = {}
 let servers = [
-  summary('srv_a', 'coolify-main', { addresses: ['203.0.113.7', '2001:db8::7'], public_address: '', disk_used: 171 * GB, alerts: ['disk', 'app'], apps_down: ['Shop / worker', 'nightly-report'], disk_full_days: 5.2 }),
+  summary('srv_a', 'coolify-main', { addresses: ['203.0.113.7', '2001:db8::7'], public_address: '', disk_used: 171 * GB, alerts: ['disk', 'app', 'health'], apps_down: ['Shop / worker', 'nightly-report'], disk_full_days: 5.2 }),
   summary('srv_b', 'web-1', { addresses: [], public_address: '', outdated: true, agent_version: '0.0.9', cpu_pct: 92, disk_full_days: 18.4, created_at: now() - 86400, muted_until: now() + 5400 }),
   summary('srv_c', 'backup-sg', { status: 'offline', last_seen: now() - 5400, alerts: ['offline'], cpu_pct: 3 }),
 ]
@@ -95,6 +101,7 @@ const events: AlertEvent[] = process.env.EMPTY ? [] : [
   event(0, A!, 'app', 'app Shop / worker is down', 2.1, null, 'Shop / worker'),
   event(0, B!, 'cpu', 'CPU 96% used for 10 minutes (limit 90%). Largest: Shop / api', 5, 14),
   event(0, A!, 'app', 'app nightly-report is down', 25, null, 'nightly-report'),
+  event(0, A!, 'health', 'shop / worker is failing: It restarted 6 times in the last 10 minutes. The last exit code was 1.', 0.4, null, 'shop/worker'),
   event(0, A!, 'domain', 'shop / web: the certificate of shop.example.com ends on 2026-12-30 and was not renewed.', 30, 95, 'shop.example.com'),
   ...Array.from({ length: 170 }, (_, i) => event(i, [A!, B!, C!][i % 3]!, (['mem', 'cpu', 'offline', 'disk_soon'] as const)[i % 4]!, ['RAM 93% used (limit 90%). Largest: Shop / api, 1.4 GB', 'CPU 97% used for 10 minutes (limit 90%)', 'no report for 2 minutes', 'SSD full in about 6 days'][i % 4]!, 27 + i * 9, 4 + i * 7)),
   event(0, A!, 'disk', 'disk 87% used (limit 85%). Largest: shop_postgres-data', 700, null),
@@ -298,6 +305,19 @@ async function apiRoute(req: Request, url: URL): Promise<Response> {
     if (body.repository.endsWith('/public')) return fail(400, 'public_repository', `${body.repository} is public. Backups go only to a private repository.`)
     backups = { ...backups, set: true, repository: body.repository, public_key: backups.public_key ?? 'age1mockmockmockmockmockmockmockmockmockmockmockmockmockmockmo' }
     return Response.json(backups)
+  }
+  if (url.pathname === '/api/settings/bucket') {
+    if (req.method === 'PUT') {
+      if (!/^https:\/\/[^/]+$/.test(body.endpoint)) return fail(400, 'invalid_endpoint', 'Write the endpoint as https://HOST, without a path.')
+      if (body.name === 'refused') return fail(400, 'bucket_refused', 'The bucket refused the test upload: 403 AccessDenied. Check the keys and what they may do.')
+      bucket = { set: true, endpoint: body.endpoint, region: body.region || 'auto', name: body.name, error: body.name === 'failing' ? '503 SlowDown: the bucket asked to slow down.' : '', worked_at: now() - 7200 }
+    }
+    if (req.method === 'DELETE') return (bucket = { set: false, endpoint: '', region: 'auto', name: '', error: '', worked_at: null }), none()
+    return Response.json(bucket)
+  }
+  if (key === 'GET /audit') {
+    const from = url.searchParams.has('before') ? audit.findIndex((a) => a.id === url.searchParams.get('before')) + 1 : 0
+    return Response.json(audit.slice(from, from + 100))
   }
   // GitHub cannot be reached from here: open /settings?section=backups&github=created&code=x&state=y to walk the rest.
   if (key === 'POST /settings/backups/github/start') return fail(409, 'public_url_not_https', 'GitHub sends you back only to an https address. Set TEMUKU_PUBLIC_URL to one, or use a token instead.')

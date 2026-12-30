@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { appIcon, countChanges, findProjects, fromAddress, insert, isLocal, look, offers, refsIn, splitImage, tunnel, typing, waiting, type Service } from './projects'
+import { appIcon, countChanges, findProjects, fromAddress, insert, isLocal, look, offers, readProjectFile, refsIn, splitImage, tunnel, typing, waiting, type Service } from './projects'
 import type { Project, ProjectSummary } from './types'
 
 test('finds references, but not plain or other shell ones', () => {
@@ -80,6 +80,21 @@ test('a stopped app says how it ended', () => {
   expect(look(of('stopped', 1))).toEqual(['Stopped, exit code 1', 'warn'])
   expect(look(of('stopped', null))).toEqual(['Stopped', 'warn'])
   expect(look(of('running', null))).toEqual(['Online', 'ok'])
+})
+
+test('maintenance shows once it is deployed, and never hides a failure', () => {
+  const of = (status: string, changes: { what: string }[] = []) => ({ app: { status, exit_code: null, latest: null, config: { maintenance: true, changes } } }) as unknown as Service
+  expect(look(of('running'))).toEqual(['Maintenance', 'warn'])
+  expect(look(of('running', [{ what: 'maintenance' }]))).toEqual(['Online', 'ok'])
+  expect(look(of('failing'))).toEqual(['Failing', 'bad'])
+})
+
+test('takes a project file and nothing else', () => {
+  const file = { temuku: 1, name: 'shop', services: [{ name: 'db', kind: 'postgres' }] }
+  expect(readProjectFile(JSON.stringify(file))).toEqual({ ...file, shared: [] } as never)
+  expect(readProjectFile('{"temuku":1,"name":"shop"}').services).toEqual([])
+  for (const bad of ['', 'null', '[]', '{"name":"shop","services":[]}', '{"temuku":1,"name":"x","services":{}}']) expect(() => readProjectFile(bad)).toThrow('not a project file')
+  expect(() => readProjectFile('{"temuku":2,"name":"shop","services":[]}')).toThrow('newer Temuku')
 })
 
 test('finds projects by their name, server and services', () => {

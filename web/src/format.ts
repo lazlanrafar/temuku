@@ -12,6 +12,11 @@ export function bytes(n: number): string {
 
 export const rate = (n: number) => `${bytes(n)}/s`
 
+/** A count on an axis: nothing between whole numbers. */
+export const whole = (n: number) => (Number.isInteger(n) ? n.toLocaleString('en-US') : '')
+/** Milliseconds, as seconds from one on. */
+export const millis = (n: number) => (n < 1000 ? `${Math.round(n)} ms` : `${(n / 1000).toFixed(1)} s`)
+
 /** Small shares keep one decimal, so a quiet app does not read as 0%. */
 export function pct(n: number): string {
   if (n > 0 && n < 0.05) return '<0.1%'
@@ -36,11 +41,19 @@ export function ago(t: number, now: number): string {
   return now - t < 60 ? 'just now' : `${duration(now - t)} ago`
 }
 
+/** A log line without the colour codes of a terminal. */
+export const uncoloured = (line: string) => line.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '')
+
 const full = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
 const day = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short' })
 const clock = new Intl.DateTimeFormat('en-GB', { hour: '2-digit', minute: '2-digit' })
+const exact = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' })
 const dated = new Intl.DateTimeFormat('en-GB', { day: 'numeric', month: 'short', year: 'numeric' })
 export const dateTime = (t: number) => full.format(t * 1000)
+/** With seconds, for a log line. In milliseconds. */
+export const logTime = (at: number) => exact.format(at)
+/** Milliseconds as the value of a datetime-local field, which has no time zone. */
+export const localInput = (at: number) => new Date(at - new Date(at).getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
 export const date = (t: number) => dated.format(t * 1000)
 export const axisTime = (t: number, span: number) => (span > 86400 ? day : clock).format(t * 1000)
 
