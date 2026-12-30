@@ -414,7 +414,9 @@ fn main() {
     title("setup");
     fs::create_dir_all(ROUTES).unwrap();
     sh("docker network create coolify; docker run -d --restart always --name registry -p 127.0.0.1:5000:5000 registry:2");
-    sh("docker run -d --restart always --name coolify-proxy --network coolify -p 80:80 -p 443:443 -v /var/run/docker.sock:/var/run/docker.sock:ro -v /data/coolify/proxy:/traefik traefik:v3.6 \
+    sh("docker run -d --restart always --name coolify-proxy --network coolify -p 80:80 -p 443:443 -p 443:443/udp -v /var/run/docker.sock:/var/run/docker.sock:ro -v /data/coolify/proxy:/traefik traefik:v3.8 \
+        --entrypoints.https.http3 --entrypoints.https.http2.maxconcurrentstreams=250 \
+        --entrypoints.http.forwardedheaders.trustedips=10.0.0.0/8 --entrypoints.https.forwardedheaders.trustedips=10.0.0.0/8 \
         --log.level=DEBUG --ping=true --ping.entrypoint=http --api.dashboard=true --api.insecure=false --entrypoints.http.address=:80 --entrypoints.https.address=:443 \
         --entrypoints.http.http.encodequerysemicolons=true --entrypoints.https.http.encodequerysemicolons=true --providers.file.directory=/traefik/dynamic/ --providers.file.watch=true \
         --certificatesresolvers.letsencrypt.acme.httpchallenge=true --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=http \
@@ -639,7 +641,7 @@ fn main() {
         let (volumes, images) = (sh("docker volume ls -q | sort"), sh("docker images -q --filter dangling=false | wc -l"));
         assert_eq!(ask(3, true).unused, Some(Unused::default()));
         assert!(!has("c1") && (3..=7).all(|n| has(&format!("c{n}"))), "the current version and the 4 before it stay");
-        assert!(has("foreign") && sh("docker image inspect -f ok traefik:v3.6 registry:2") == "ok\nok", "images of somebody else stay");
+        assert!(has("foreign") && sh("docker image inspect -f ok traefik:v3.8 registry:2") == "ok\nok", "images of somebody else stay");
         assert_eq!(sh("docker volume ls -q | sort"), volumes, "no volume is touched");
         assert_eq!(sh("docker images -q --filter dangling=false | wc -l").parse::<u32>().unwrap() + 1, images.parse::<u32>().unwrap());
         assert_eq!(t.one("tidy", "tidy.test", &[201]), 201);

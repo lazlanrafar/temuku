@@ -27,9 +27,10 @@ Configuration lives in `/etc/temuku/deployer.env` (`0600`):
 | `TEMUKU_CERT_RESOLVER`, `TEMUKU_WILDCARD_RESOLVER` | Traefik TLS resolvers (wildcard domains require the second) |
 | `TEMUKU_ENTRYPOINTS` | Default `http,https` |
 | `TEMUKU_PROXY` | Local Traefik endpoints (`http://127.0.0.1:80,https://127.0.0.1:443`) used to confirm route switches |
+| `TEMUKU_METRICS` | Prometheus metrics of the local Traefik, like `http://127.0.0.1:8082/metrics` (auto-detected by installer; empty when it has none) |
 | `TEMUKU_CLEANUP` | `weekly` runs cleanup Sundays at 03:00 UTC; off by default |
 
-State persists in `/var/lib/temuku-deployer` (`0700`): `apps/NAME/state.json` and `apps/NAME/files/JOB/`. Private registry logins come from `/root/.docker/config.json` via `docker login`. The installer reuses an existing Traefik instance and only starts its own if ports 80 and 443 are free.
+State persists in `/var/lib/temuku-deployer` (`0700`): `apps/NAME/state.json` and `apps/NAME/files/JOB/`. Private registry logins come from `/root/.docker/config.json` via `docker login`. The installer reuses an existing Traefik instance and only starts its own (3.8) if ports 80 and 443 are free. See [Move Traefik from 3.6 to 3.8](../guides/update-traefik.md) for a proxy that already runs.
 
 ## Deploy lifecycle
 

@@ -35,7 +35,7 @@ up() {
 		run pebble --network coolify -e PEBBLE_VA_ALWAYS_VALID=1 -e PEBBLE_VA_NOSLEEP=1 ghcr.io/letsencrypt/pebble:2.9.0
 		docker cp -q pebble:/test/certs/pebble.minica.pem /pebble/
 		run traefik --network coolify -p 80:80 -p 443:443 -v /routes:/routes -v /pebble:/pebble:ro -e LEGO_CA_CERTIFICATES=/pebble/pebble.minica.pem \
-			traefik:v3.6 --ping=true --entrypoints.http.address=:80 --entrypoints.https.address=:443 \
+			traefik:v3.8 --ping=true --entrypoints.http.address=:80 --entrypoints.https.address=:443 \
 			--providers.file.directory=/routes --providers.file.watch=true \
 			--certificatesresolvers.le.acme.caserver=https://pebble:14000/dir --certificatesresolvers.le.acme.email=admin@example.com \
 			--certificatesresolvers.le.acme.storage=/tmp/acme.json --certificatesresolvers.le.acme.httpchallenge.entrypoint=http
