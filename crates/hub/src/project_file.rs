@@ -207,7 +207,9 @@ fn import_into(app: &App, user: &User, file: ProjectFile, project: impl FnOnce(&
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let project = project(&tx)?;
-    // MERGE isolated (TEMUKU-096): if let Some(isolated) = file.isolated { projects::set_isolated(&tx, &project, isolated)?; }
+    if let Some(isolated) = file.isolated {
+        projects::set_isolated(&tx, &project.id, isolated)?;
+    }
     let missing = put(app, &tx, user, &project, &file)?;
     deploy::note(&tx, &project.server_id, Some(&project.name), &deploy::actor(&tx, user)?, "project file imported", app.now())?;
     let mut different: BTreeSet<String> = projects::refresh(app, &tx, &project.id)?.into_iter().collect();

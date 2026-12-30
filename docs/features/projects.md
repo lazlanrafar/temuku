@@ -85,6 +85,7 @@ type Service =
   | { kind: 'external'; name: string; icon: string; container: string | null; env: Var[] }
 ```
 
+- **Commands are written out** as they are (start, pre-deploy, scheduled jobs). Keep secrets in variables, never in a command.
 - **Import into a project** changes and adds services as pending changes, in one transaction, and deploys nothing. Services, variables, files and volumes that the file does not name stay. The project keeps its name.
 - **What the file names wins**: a reference in it takes the place of the value that is set, a setting in `config` that of the current one. Settings, a `tag` of `null` and an `isolated` that the file leaves out stay as they are.
 - **Import as a new project** creates it on the given server. Its databases get passwords of their own, and domains must be free there.
