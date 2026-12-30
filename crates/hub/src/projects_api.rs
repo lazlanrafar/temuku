@@ -240,6 +240,9 @@ pub async fn create_app(
     .await
 }
 
+/// One app without a limit can take the memory of the whole server.
+const NEW_APP_MEMORY_MB: u32 = 512;
+
 /// The one way to a new app, for the web app and for proposals. The caller works out afterwards what waits.
 pub fn add_app(app: &App, conn: &Connection, user: &User, project: &Project, mut body: Map<String, Value>) -> Result<String, ApiError> {
     let mut place = |key: &str| match body.remove(key) {
@@ -253,6 +256,8 @@ pub fn add_app(app: &App, conn: &Connection, user: &User, project: &Project, mut
     }
     let image = text(&mut body, "image")?.unwrap_or_default();
     let tag = text(&mut body, "tag")?;
+    // Not in `Config::default`, which also reads what was stored before. A null keeps it without a limit.
+    body.entry("memory_mb").or_insert(NEW_APP_MEMORY_MB.into());
     let config = deploy::Config::default().with(body, &[])?;
     let id = projects::add_service(conn, &project.id, &name, x, y)?;
     deploy::create(conn, project, &id, &name, &image, tag.as_deref(), &config)?;
