@@ -166,6 +166,8 @@ If the hub's own host goes down, it cannot send alerts. Add a check at a service
 ### Upgrade notes
 
 - `1.5` encrypts the secrets of two-step login with `temuku.key`. Without that file, two-step login no longer works (a passkey or `reset-password` still does).
+- `1.5` backs up apps with volumes and Redis by itself, every 6 hours from 03:00 UTC, once a backup repository is connected and the deployer is updated. An app with volumes stands still while they are read, usually for less than a second and never longer than 2 minutes. Turn its backups off first if it cannot stand that.
+- `1.5` cannot be undone by starting an older image. To go back, restore the copy of `temuku.db` and `temuku.key` that you made before the update.
 - `1.5` no longer follows redirects of the ping URL. If yours answers with one (for example from `http` to `https`), save the address it leads to.
 - `1.5` takes the address of a visitor from `X-Forwarded-For` only behind a proxy. If your proxy serves the hub at an `http://` address, set `TEMUKU_BEHIND_PROXY=1`.
 - Upgrading from `0.7` or older to `1.0` over HTTPS renames the session cookie, so everyone signs in again once.

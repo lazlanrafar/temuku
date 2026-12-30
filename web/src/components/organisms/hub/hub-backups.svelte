@@ -183,7 +183,7 @@
       </p>
     {:else}
       <p class="text-muted-ink text-xs">
-        The hub backs up its own data every day too.
+        The hub backs up its own data every 6 hours too.
         {saved.hub ? `Last backup: ${when(saved.hub.at, store.now)} (${bytes(saved.hub.bytes)}).` : 'The first backup comes within a few minutes.'}
       </p>
     {/if}

@@ -1348,6 +1348,23 @@ async fn volumes_and_redis_are_backed_up_tested_and_restored() {
     assert!(run["databases"][0]["note"].as_str().unwrap().contains("temuku-p-files-data-before-"));
     let activity = hub.json("GET", &format!("/api/servers/{server}/deploy/activity"), Value::Null).await.to_string();
     assert!(activity.contains("restore of the volume data from backup/"), "{activity}");
+
+    // An app stands still for its volumes, so one that failed waits for its next time and not for the next hour.
+    hub.app.conn().execute("UPDATE backups SET outcome = 'failed' WHERE kind = 'backup'", []).unwrap();
+    let runs = async |app: &str| view(&hub, app).await["runs"].as_array().unwrap().len();
+    let before = (runs(&files).await, runs(&cache).await);
+    tick(sunday + 2 * 3600).await.unwrap();
+    assert_eq!(copied(&mut ws, |_| json!({})).await["app"], "p-cache");
+    ended(&hub, &cache).await;
+    tick(sunday + 2 * 3600 + 60).await.unwrap();
+    assert_eq!((runs(&files).await, runs(&cache).await), (before.0, before.1 + 1));
+    for n in 0..2 {
+        tick(sunday + 6 * 3600 + n * 60).await.unwrap();
+        copied(&mut ws, |_| json!({})).await;
+        ended(&hub, &files).await;
+        ended(&hub, &cache).await;
+    }
+    assert_eq!((runs(&files).await, runs(&cache).await), (before.0 + 1, before.1 + 2));
 }
 
 // ---- the backup of the hub itself

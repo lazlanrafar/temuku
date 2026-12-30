@@ -33,7 +33,7 @@ Do not keep the Cloudflare login on the hub. The lock protects from the hub, not
 
 - A failed copy never fails the backup. The run shows it at the file, and the settings show the last reason.
 - When the copies of a service fail for a whole day, its `backup` alert opens.
-- When GitHub is away the files still go to the bucket. The run counts as failed and is tried again after an hour.
+- When GitHub is away the files still go to the bucket. The run counts as failed and is tried again after an hour (volumes at their next time), each time with new files in the bucket. Repair GitHub soon, or the bucket grows faster.
 - Nothing in the bucket is replaced. Another backup of the same day gets the time in its name, such as `shop.090000.dump.age`.
 
 ## Restore from the bucket by hand

@@ -591,6 +591,8 @@ pub fn forget(conn: &Connection, app: &str, now: i64) -> rusqlite::Result<()> {
 /// Runs as long as the hub.
 pub async fn schedule(app: Shared) {
     let _ = app.blocking(restarted).await;
+    // The deployers connect again first: a backup that is due would count as failed without them, and open an alert.
+    tokio::time::sleep(Duration::from_secs(180)).await;
     let mut every = tokio::time::interval(Duration::from_secs(60));
     loop {
         every.tick().await;
@@ -642,7 +644,7 @@ fn sunday(now: i64) -> bool {
     ((now - AT).div_euclid(DAY) + 4).rem_euclid(7) == 0
 }
 
-/// The services whose backup is due and has not started yet or failed an hour ago, and on Sundays those whose first
+/// The services whose backup is due and has not started yet or failed an hour ago (volumes wait for their next time), and on Sundays those whose first
 /// backup of the day ended and whose weekly test has not worked yet. Nothing without backup settings.
 fn due(app: &App) -> Result<(Vec<String>, Vec<String>), ApiError> {
     if !backups::load(&app.conn())?.set {
@@ -669,18 +671,22 @@ fn due(app: &App) -> Result<(Vec<String>, Vec<String>), ApiError> {
         // Backups that were turned on count as a run, so the first one comes at the next time too. A run that is due decides
         // the alert itself.
         let last = last.unwrap_or(0);
-        let is_due = last.max(since) < due_since(now, hours) || (failed == Some(true) && last >= since && now - last >= AGAIN);
+        let is_new = last.max(since) < due_since(now, hours);
+        let is_again = failed == Some(true) && last >= since && now - last >= AGAIN;
         let is_late = now - since.max(worked.unwrap_or(0)) > late(hours);
-        if running || !(is_due || is_late) {
+        if running || !(is_new || is_again || is_late) {
             continue;
         }
         let Some(row) = deploy::by_id(&tx, &id)? else { continue };
+        // An app stands still for a backup of its volumes: one that always fails must not do that every hour.
+        let is_due = is_new || (is_again && kind(&row) != Some(Kind::Volumes));
         // Volumes and Redis wait quietly for a deployer that knows them, and a volume for its first deploy.
         if kind(&row) != Some(Kind::Postgres) && (deploy::older_than(&tx, &row.server_id, ARCHIVES_SINCE)? || (kind(&row) == Some(Kind::Volumes) && volumes(app, &tx, &row)?.is_empty())) {
             continue;
         }
         match is_due {
             true => due.push(id),
+            false if !is_late => {}
             false => changed.extend(evaluate(&tx, &row, Some(format!("no backup worked for {} hours.", late(hours) / HOUR)), now)?),
         }
     }
