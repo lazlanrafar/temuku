@@ -423,6 +423,8 @@ pub struct Container {
 pub struct State {
     pub running: bool,
     pub restarting: bool,
+    #[serde(default)]
+    pub paused: bool,
     pub exit_code: i64,
     pub started_at: String,
     pub health: Option<Health>,
@@ -438,6 +440,13 @@ pub struct Health {
 #[serde(rename_all = "PascalCase")]
 pub struct NetworkSettings {
     pub networks: Option<HashMap<String, Attached>>,
+}
+
+impl Container {
+    /// On that network, once Docker gave it one.
+    pub fn address(&self, network: &str) -> Option<String> {
+        self.network_settings.networks.as_ref()?.get(network).map(|n| n.ip.clone()).filter(|ip| !ip.is_empty())
+    }
 }
 
 #[derive(Deserialize, Clone)]

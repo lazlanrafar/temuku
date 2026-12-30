@@ -186,7 +186,7 @@ async fn what_waits_is_named() {
     assert_eq!(
         waits(&seen),
         [
-            "image changed", "tag changed", "domains removed", "memory_mb added", "port changed", "volumes added",
+            "image changed", "tag changed", "domains removed", "memory_mb changed", "port changed", "volumes added",
             "env:DSN changed", "env:GOES removed", "env:MODE changed", "env:NEW added", "file:/etc/x added",
         ]
     );

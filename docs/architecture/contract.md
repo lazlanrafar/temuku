@@ -129,6 +129,7 @@ type BackupSettings = { set: boolean; repository: string | null
 - Machine totals are sampled every 10 s and groups every 5 min (kept 24 h); hourly averages are kept 30 d. Full server reports persist once per minute.
 - Default thresholds: CPU 90% (10 min), RAM 90% (2 min), disk 85%, offline 120 s. Notifications name the top consumer.
 - Labeled project apps (`project/app`) are watched automatically after 30 min; other containers and services require opt-in. Missing for 5 min opens an `app` alert (excluding offline gaps and unnamed 12-hex containers). Unwatched apps unseen for 7 d are pruned; turning watching off silently resolves open alerts.
+- An app that runs but does not work opens a `health` alert after 2 minutes ([deployer.md](deployer.md#health-while-it-serves)).
 - Scheduled job failures open a `cron` alert ([deployer.md](deployer.md#scheduled-jobs)); backup or restore-test failures, two intervals without a successful backup, or a day of failed copies in the bucket open a `backup` alert ([deployer.md](deployer.md#backups)). A failed backup of the hub's own data only notifies ([deployer.md](deployer.md#hub-data)).
 - SSD forecast uses 3 to 14 days of hourly averages since the last drop. `disk_soon` opens at 7 days or fewer, resolves at 10 days or more, and stays suppressed while `disk` is open.
 - Alert history is kept for 90 days. Muting suppresses notifications without stopping logging; alerts still open when mute ends are sent then.

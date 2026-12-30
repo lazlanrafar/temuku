@@ -52,9 +52,11 @@ async fn a_project_comes_back_from_its_file_without_its_values() {
     let (other, _) = super::deploy::server(&hub).await;
     let mut new = file.clone();
     new["name"] = json!("copy");
+    // A new project has a network of its own unless its file says no.
+    new["isolated"] = json!(false);
     let wanted = ["shared.KEY", "legacy.PASS", "web.ESCAPED", "web.MIXED", "web.TOKEN", "web./etc/web.yml"];
     let made = hub.json("POST", "/api/projects/file", json!({ "server_id": other, "file": new })).await;
-    assert_eq!((&made["name"], &made["server_id"], &made["missing"]), (&json!("copy"), &json!(other), &json!(wanted)));
+    assert_eq!((&made["name"], &made["server_id"], &made["isolated"], &made["missing"]), (&json!("copy"), &json!(other), &json!(false), &json!(wanted)));
     assert!(made["apps"].as_array().unwrap().iter().all(|a| a["latest"].is_null() && a["config"]["pending"] == true), "nothing was deployed");
     let copy = made["id"].as_str().unwrap();
     let password = |project: &str| count(&hub, &format!("SELECT count(DISTINCT s.secrets) FROM services s WHERE s.name = 'pg' AND s.project_id IN ('{project}', '{p}')"));

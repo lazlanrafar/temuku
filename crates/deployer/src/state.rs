@@ -47,6 +47,9 @@ pub struct Version {
     /// Its scheduled jobs, which run while it serves.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cron: Vec<CronJob>,
+    /// Port and path of its health check, asked while it serves. None without one, and from a deployer before 1.5.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<(u16, String)>,
     /// The network of its project, with those that were asked to join it. None: the one of the settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub network: Option<Network>,

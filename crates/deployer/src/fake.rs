@@ -260,7 +260,8 @@ fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, asked: &str, body: &[u8
             let state = json!({ "Running": all[i]["State"] == "running", "Restarting": false, "ExitCode": 0, "StartedAt": "", "Health": { "Status": "healthy" } });
             let body = &all[i]["Body"];
             let (config, host) = (json!({ "Env": body["Env"] }), body.get("HostConfig").cloned().unwrap_or(json!({})));
-            return (200, json!({ "RestartCount": 0, "State": state, "NetworkSettings": { "Networks": {} }, "Config": config, "HostConfig": host }));
+            let networks = all[i].get("NetworkSettings").cloned().unwrap_or(json!({ "Networks": {} }));
+            return (200, json!({ "RestartCount": 0, "State": state, "NetworkSettings": networks, "Config": config, "HostConfig": host }));
         }
         _ => return (400, json!({ "message": asked })),
     }
