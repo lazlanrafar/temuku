@@ -43,6 +43,11 @@ pub fn make(choice: &str) -> Result<Made, ApiError> {
     Ok(Made { kind, image, tag, config: Config::default().with(settings, &paths)?, secrets })
 }
 
+/// What `make` was asked for, to ask for the same again.
+pub fn choice<'a>(kind: &'a str, image: &str) -> &'a str {
+    if image == "docker.io/pgvector/pgvector" { "pgvector" } else { kind }
+}
+
 /// 192 random bits as hex: nothing in a URL, a config file or SQL needs to be escaped.
 pub fn password() -> String {
     random_hex(24)
@@ -93,9 +98,12 @@ pub fn offers(kind: &str, name: &str, slug: &str, tenant: bool) -> BTreeMap<Stri
     pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
 
-/// People may rename it and change its memory. Everything else is made by the hub.
+/// The settings that people may change. Everything else is made by the hub.
+pub const CHANGEABLE: [&str; 1] = ["memory_mb"];
+
+/// People may also rename it.
 pub fn check_change(body: &Map<String, Value>) -> Result<(), ApiError> {
-    match body.keys().find(|k| !["name", "memory_mb"].contains(&k.as_str())) {
+    match body.keys().find(|k| *k != "name" && !CHANGEABLE.contains(&k.as_str())) {
         Some(key) => Err(refused(&format!("{} is set by Temuku for a database it runs. Only the name and the memory can change.", crate::deploy::plain(key)))),
         None => Ok(()),
     }
@@ -114,7 +122,7 @@ mod tests {
         for choice in ["postgres", "pgvector", "redis"] {
             let made = make(choice).unwrap();
             let password = made.secrets.env.get("POSTGRES_PASSWORD").or(made.secrets.env.get("REDISCLI_AUTH")).unwrap().clone();
-            assert_eq!(password.len(), 48);
+            assert_eq!((password.len(), super::choice(made.kind, made.image)), (48, choice));
             let (health, after) = extras(Some(made.kind));
             let args = serde_json::to_string(&(made.config.fields(), health, after)).unwrap();
             assert!(!args.contains(&password), "{choice}: {args}");

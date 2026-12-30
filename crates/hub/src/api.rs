@@ -4,7 +4,7 @@ use crate::{
     auth::{self, User},
     cloudflare, connections, cron, db, deploy, deploy_api, deployer, disk, github_app,
     live::{self, Viewer},
-    mcp, monitor, notify, oauth, passkey, projects, projects_api, proposals, users, App, Shared, VERSION,
+    mcp, monitor, notify, oauth, passkey, project_file, projects, projects_api, proposals, users, App, Shared, VERSION,
 };
 use axum::{
     body::{to_bytes, Body as Content},
@@ -210,6 +210,8 @@ pub fn router(app: Shared) -> Router {
         .route("/api/projects/{project}", patch(projects_api::update).delete(projects_api::delete))
         .route("/api/projects/{project}/shared", put(projects_api::set_shared))
         .route("/api/projects/{project}/shared/env", get(projects_api::shared_env))
+        .route("/api/projects/file", post(project_file::create))
+        .route("/api/projects/{project}/file", get(project_file::get).post(project_file::import))
         .route("/api/projects/{project}/layout", patch(projects_api::layout))
         .route("/api/projects/{project}/apps", post(projects_api::create_app))
         .route("/api/projects/{project}/externals", post(projects_api::create_external))

@@ -1,0 +1,13 @@
+# Known vulnerabilities that scripts/audit.sh lets pass: advisory, last day, reason. After that day the check fails again.
+# All of these: css-what 7 and domutils 3 come with svgo 4.1, the newest one, which has no release with the repaired
+# major versions yet. Astro uses svgo only for its SVG optimizer, which the site does not turn on, and nothing of it is
+# part of the built site.
+GHSA-4x64-245j-54h4 2027-03-31 css-what in svgo, build of the site only
+GHSA-2xp8-p559-r942 2027-03-31 css-what in svgo, build of the site only
+GHSA-9j36-46c5-8qff 2027-03-31 css-what in svgo, build of the site only
+GHSA-42h4-gpjh-8xhf 2027-03-31 domutils in svgo, build of the site only
+GHSA-qx47-vpjg-465w 2027-03-31 domutils in svgo, build of the site only
+GHSA-f3vc-4w2g-4762 2027-03-31 domutils in svgo, build of the site only
+GHSA-5pwf-qwq7-cwxj 2027-03-31 domutils in svgo, build of the site only
+GHSA-pvqx-4ghw-x6gp 2027-03-31 domutils in svgo, build of the site only
+GHSA-67qx-9g9r-35qr 2027-03-31 domutils in svgo, build of the site only
