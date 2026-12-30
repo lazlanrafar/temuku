@@ -159,21 +159,24 @@ fn change_env(
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let (server, project, owner, title) = find(&tx)?;
-    let mut secrets = projects::secrets(app, &tx, owner.clone())?;
-    let mut different = Vec::new();
-    if let Some(what) = projects::edit("env", &mut secrets.env, change.set, &change.remove) {
-        projects::set_secrets(app, &tx, owner, &secrets)?;
-        different = projects::refresh(app, &tx, &project)?;
-        let by = deploy::actor(&tx, user)?;
-        deploy::note(&tx, &server, Some(&title), &by, &what, app.now())?;
-        deploy::tell(&tx, &server, Some(&title), &by, &what, "env", app.now())?;
-    }
+    let changed = change_vars(app, &tx, &server, owner, &title, &deploy::actor(&tx, user)?, change)?;
+    let different = if changed { projects::refresh(app, &tx, &project)? } else { Vec::new() };
     tx.commit()?;
     for id in different {
         deploy::publish(app, &conn, &id)?;
     }
     projects::changed(app, &server, &project);
     Ok(())
+}
+
+/// The one way to other variables of what is no app, also for a project file. The caller works out afterwards what waits.
+pub fn change_vars(app: &App, conn: &Connection, server: &str, owner: Owner, title: &str, by: &str, change: EnvChange) -> Result<bool, ApiError> {
+    let mut secrets = projects::secrets(app, conn, owner.clone())?;
+    let Some(what) = projects::edit("env", &mut secrets.env, change.set, &change.remove) else { return Ok(false) };
+    projects::set_secrets(app, conn, owner, &secrets)?;
+    deploy::note(conn, server, Some(title), by, &what, app.now())?;
+    deploy::tell(conn, server, Some(title), by, &what, "env", app.now())?;
+    Ok(true)
 }
 
 #[derive(Deserialize)]

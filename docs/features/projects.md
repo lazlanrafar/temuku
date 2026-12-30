@@ -62,6 +62,26 @@ Editing service settings marks affected services `pending` (including downstream
 - `changes` reports diff keys (`env:KEY`, `file:PATH`, `image`, `tag`, etc.) without exposing secret values.
 - `POST /api/projects/{id}/discard` reverts pending edits back to the running deploy's config (`409 not_deployed` for named undeployed apps).
 
+## Project file
+
+A project as one JSON file, to keep in git, copy to another server or bring back (`crates/hub/src/project_file.rs`). It holds services, settings, references and the names of variables and files. It never holds a value: only a variable made of nothing but references is written out, one that mixes a reference with other text is only a name.
+
+```ts
+type ProjectFile = { temuku: 1; name: string; isolated: boolean; shared: Var[]; services: Service[] }   // sorted by name
+type Var = { key: string; value?: string }   // value only when it is nothing but references
+type Service =
+  | { kind: 'app'; name: string; image: string; tag: string | null; config: AppConfig; env: Var[]; files: string[] }   // config: the settings only
+  | { kind: 'postgres' | 'pgvector' | 'redis'; name: string; config: { memory_mb: number | null } }
+  | { kind: 'external'; name: string; icon: string; container: string | null; env: Var[] }
+```
+
+- **Import into a project** changes and adds services as pending changes, in one transaction, and deploys nothing. Services, variables, files and volumes that the file does not name stay. The project keeps its name.
+- **What the file names wins**: a reference in it takes the place of the value that is set, a setting in `config` that of the current one. Settings, a `tag` of `null` and an `isolated` that the file leaves out stay as they are.
+- **Import as a new project** creates it on the given server. Its databases get passwords of their own, and domains must be free there.
+- **`missing`** in the answer names each variable and file without a value, as `web.TOKEN`, `shared.KEY` or `web./etc/app.yml`. Nothing is stored for them, so an app that is deployed before they are set runs without them. Import the same file again to see what is still missing.
+- **Rules** are those of the other routes, with the same error codes. Also refused: another `temuku` number (`400 other_version`), an unknown field (`400 invalid_file`), a value that is more than references (`400 value_in_file`), and a service that is of another kind in the project (`409 other_kind`).
+- **Not in the file**: values, the content of files, places on the canvas, data, backups, deploy tokens and whether the project is shared. Like every request, an import takes at most 64 KB.
+
 ## Hub API
 
 Users who can view a server can view its projects; all mutations require admin. Secret values are never returned in project responses.
@@ -76,6 +96,9 @@ Users who can view a server can view its projects; all mutations require admin. 
 | `PUT /api/projects/{id}/shared` | `{set: {KEY: value}, remove: [KEY]}` | `Project` |
 | `GET /api/projects/{id}/shared/env` | | `{env: {KEY: value}}` (audited) |
 | `PATCH /api/projects/{id}/layout` | `{services: [{id, x, y}]}` | `204` (`-20000` to `20000`, does not mark pending) |
+| `GET /api/projects/{id}/file` | | `ProjectFile` (admin, in the activity log) |
+| `POST /api/projects/{id}/file` | `ProjectFile` | `Project & {missing: string[]}` |
+| `POST /api/projects/file` | `{server_id, file: ProjectFile}` | `Project & {missing: string[]}` of the new project; `409 name_taken` |
 | `POST /api/projects/{id}/apps` | `NewApp & {tag?, x?, y?}` or `{name, managed, x?, y?}` | `DeployApp`; `409 deployer_outdated` (< 0.6.1) |
 | `POST /api/deploy/apps/{id}/password` | | `{deploy: Deploy \| null, users: string[]}` |
 | `GET /api/deploy/apps/{id}/tenants` | | `Tenant[]` |
