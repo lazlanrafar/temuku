@@ -132,7 +132,7 @@ type BackupSettings = { set: boolean; repository: string | null
 - Alert history is kept for 90 days. Muting suppresses notifications without stopping logging; alerts still open when mute ends are sent then.
 - Disk growth compares the newest scan against the first scan of each day (up to 30 days), omitting unchanged items and folders present in only one scan.
 - Notifications deliver independently to Telegram and the webhook (10 s timeout, no redirects, private/loopback allowed for self-hosted receivers; link-local and cloud metadata addresses refused, also when a name leads there). Discord receives `{"content", "allowed_mentions": {"parse": []}}`, Slack receives `{"text"}`, and custom webhooks receive `{"event": "opened" | "resolved" | "test", "kind", "server", "subject", "message", "at"}`. Non-alert events (`deploy`, `connection`, `backup`) pace at 1 per 5 s per channel (max 50 queued per actor/app).
-- Telegram tokens, webhook URLs, and ping URLs are encrypted at rest in the database.
+- Telegram tokens, webhook URLs, ping URLs, and TOTP secrets are encrypted at rest in the database ([key and rotation](deployer.md#encryption-key)).
 
 ### Backups, IDs, and environment
 

@@ -1513,12 +1513,12 @@ fn data_of_v0_3_0_becomes_the_first_user() {
     .unwrap();
     drop(conn);
     let conn = db::open(&dir).unwrap();
-    let user: (String, bool, String, Vec<u8>, i64) = conn
+    let user: (String, bool, String, String, i64) = conn
         .query_row("SELECT username, admin, password_hash, totp_secret, totp_last_step FROM users JOIN user_sessions ON user_id = id WHERE expires_at = 99", [], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .unwrap();
-    assert_eq!(user, ("admin".into(), true, "hash".into(), vec![1], 7));
+    assert_eq!(user, ("admin".into(), true, "hash".into(), "01".into(), 7));
     assert_eq!(monitor::servers(&conn, None).unwrap().len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }

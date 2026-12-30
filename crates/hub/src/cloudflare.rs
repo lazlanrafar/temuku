@@ -66,9 +66,10 @@ pub async fn save(State(app): State<Shared>, Body(body): Body<Token>) -> Result<
         if !token.is_empty() && ask(app, &token, "/zones?per_page=1", None)?.as_array().is_none_or(Vec::is_empty) {
             return Err(ApiError::bad("cloudflare_no_zone", "This token sees no zone. Give it Zone Read and DNS Edit on the zones of your domains."));
         }
-        let conn = app.conn();
-        conn.execute("UPDATE settings SET cloudflare_token = ?", [notify::sealed(app, &conn, "cloudflare_token", &token)?])?;
-        Ok(())
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE settings SET cloudflare_token = ?", [notify::sealed(app, &tx, "cloudflare_token", &token)?])?;
+        Ok(tx.commit()?)
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)

@@ -832,13 +832,15 @@ async fn put_settings(State(app): State<Shared>, Body(body): Body<NewSettings>) 
         return Err(ApiError::bad("invalid_webhook_url", "Use a webhook URL that starts with http:// or https:// and does not lead to a link-local or cloud metadata address."));
     }
     app.blocking(move |app| {
-        let conn = app.conn();
-        let seal = |column, plain: Option<String>| plain.map(|plain| notify::sealed(app, &conn, column, &plain)).transpose();
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let seal = |column, plain: Option<String>| plain.map(|plain| notify::sealed(app, &tx, column, &plain)).transpose();
         let (token, webhook_url, ping_url) = (seal("telegram_token", token)?, seal("webhook_url", webhook_url)?, seal("ping_url", Some(ping_url))?);
-        conn.execute(
+        tx.execute(
             "UPDATE settings SET telegram_token = coalesce(?, telegram_token), webhook_url = coalesce(?, webhook_url), telegram_chat_id = ?, ping_url = ?",
             params![token, webhook_url, chat_id, ping_url],
         )?;
+        tx.commit()?;
         drop(conn);
         load_settings(app)
     })

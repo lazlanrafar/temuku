@@ -615,6 +615,9 @@ ALTER TABLE settings ADD COLUMN bucket_error TEXT NOT NULL DEFAULT '';
 ALTER TABLE settings ADD COLUMN bucket_worked_at INTEGER;
 -- The addresses that a deployer with this token connected from, the newest last: a stolen token shows up as another one.
 ALTER TABLE deployers ADD COLUMN seen_from TEXT NOT NULL DEFAULT '[]';
+-- TOTP secrets are sealed: a blob is, and text is the hex of an older one that the hub seals at the start.
+UPDATE users SET totp_secret = hex(totp_secret) WHERE totp_secret IS NOT NULL;
+UPDATE users SET totp_pending = hex(totp_pending) WHERE totp_pending IS NOT NULL;
 "];
 
 /// The migration after which `cuid_ids` runs.

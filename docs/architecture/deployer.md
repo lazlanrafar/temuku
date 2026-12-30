@@ -91,6 +91,19 @@ The hub backs up its own data once a day after 03:00 UTC while a backup reposito
 - **Failures**: retries every hour. Telegram and the webhook get the first failure and the first success after it (event `backup`, `server` null). **Hub settings > Backups** shows the newest result. It opens no alert, because a `backup` alert belongs to a server.
 - **Restore**: follow "Restore the hub on a new server" in the [README](../../README.md#update-and-remove). It needs the private key downloaded beforehand.
 
+### Encryption key
+
+The hub encrypts env values, files, deploy snapshots, proposals, database passwords, the secrets of its settings, and TOTP secrets with ChaCha20-Poly1305 (`aws-lc-rs`) and `temuku.key` (or `TEMUKU_KEY_FILE`). Each value is bound to its table, row, and column. `SEALED` in `crates/hub/src/vault.rs` lists the columns, and a test fails when a column of bytes is neither there nor marked as no secret.
+
+`temuku-hub rotate-key` runs beside the hub and gives every value a new key:
+
+1. It takes the write lock of the database and replaces the key file with a copy of itself, which shows whether the file can be replaced.
+2. It writes the new key to `temuku.key.new` and syncs it to the disk.
+3. One transaction encrypts every value again and changes the fingerprint of the key in the database.
+4. `temuku.key.new` takes the place of `temuku.key`. The old key is overwritten and not kept.
+
+The hub reads both files and uses the one that the fingerprint names, so a crash between any two steps leaves a hub that reads everything. At the start it finishes step 4. A value that the hub seals while step 3 runs is refused by SQLite and not stored with the old key. A hub backup takes the key that opens its own copy of the database.
+
 ## Docker cleanup
 
 Cleanup removes deployer-tracked images beyond the active + 4 rollback versions and failed containers. It never touches volumes (except `DELETE` with `data: true` on managed databases) or named images from other container tools.
@@ -121,7 +134,7 @@ The deployer connects to `GET /api/deployer/live` over TLS with `Authorization: 
 
 Deploy states: `queued`, `running`, `succeeded`, `failed`, `superseded`. Each app runs one job and queues at most one next job. Priority: human > CI > AI agent (human stops/rollbacks block CI with `409 stop_waiting` / `rollback_waiting`). Queued jobs time out after 15 min; running jobs after 30 min.
 
-Env values, files, and deploy snapshots encrypt with ChaCha20-Poly1305 (`aws-lc-rs`) using `temuku.key` (or `TEMUKU_KEY_FILE`). The last 20 deploy specs are retained for rollback.
+Env values, files, and deploy snapshots are [encrypted](#encryption-key). The last 20 deploy specs are retained for rollback.
 
 | Method and path | Body | Result |
 |---|---|---|

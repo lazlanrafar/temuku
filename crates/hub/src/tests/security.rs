@@ -226,3 +226,29 @@ async fn an_address_that_always_changes_is_told_twice_and_not_for_ever() {
     }
     assert_eq!(told, 2);
 }
+
+/// Enabled before 1.5.0: the code of the same phone works before and after the hub sealed the secret.
+#[tokio::test]
+async fn an_old_two_factor_secret_is_sealed_and_still_works() {
+    let hub = Hub::ready().await;
+    let secret = hub.json("POST", "/api/totp/start", Value::Null).await["secret"].as_str().unwrap().to_owned();
+    let raw = || hub.app.conn().query_row("SELECT typeof(totp_secret), totp_secret, typeof(totp_pending) FROM users", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, rusqlite::types::Value>(1)?, r.get::<_, String>(2)?))).unwrap();
+    assert_eq!((raw().0.as_str(), raw().2.as_str()), ("null", "blob"));
+    let bits: String = secret.bytes().map(|c| format!("{:05b}", if c.is_ascii_uppercase() { c - b'A' } else { c - b'2' + 26 })).collect();
+    let hex: String = bits.as_bytes().chunks(8).map(|b| format!("{:02X}", b.iter().fold(0u8, |n, b| n << 1 | (b - b'0')))).collect();
+    hub.app.conn().execute("UPDATE users SET totp_secret = ?, totp_pending = NULL", [&hex]).unwrap();
+    let login = async |offset| hub.with("").call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD, "code": auth::current_code(&secret, offset) })).await.status().as_u16();
+    assert_eq!(login(-1).await, 204);
+    auth::seal_totp(&hub.app).unwrap();
+    let (kind, stored, _) = raw();
+    let rusqlite::types::Value::Blob(sealed) = stored else { panic!("{kind}") };
+    assert!(sealed.len() == 20 + 28 && !sealed.windows(4).any(|w| hex.contains(&w.iter().map(|b| format!("{b:02X}")).collect::<String>())));
+    assert_eq!(login(1).await, 204);
+    // The key belongs to it now. Without the key only a reset or a passkey helps, and a stranger learns nothing of that.
+    std::fs::remove_file(hub.app.config.data_dir.join("temuku.key")).unwrap();
+    assert_eq!(login(0).await, 409);
+    let wrong = hub.with("").call("POST", "/api/login", json!({ "login": "admin", "password": "wrong", "code": "123456" })).await;
+    assert_eq!(code(wrong).await, "invalid_login");
+    auth::reset_password(&mut hub.app.conn(), None, "another password").unwrap();
+    assert_eq!(hub.with("").call("POST", "/api/login", json!({ "login": "admin", "password": "another password" })).await.status(), 204);
+}

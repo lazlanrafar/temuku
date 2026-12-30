@@ -35,7 +35,13 @@ fn rows(conn: &Connection) -> BTreeMap<String, Vec<String>> {
 async fn a_hub_of_1_0_keeps_every_row_link_name_and_secret_with_its_new_ids() {
     // The values are sealed by a hub with the key, at the places of their old numbers.
     let sealer = Hub::fresh();
-    let seal = |place: &str, plain: &str| vault::seal(&sealer.app, &sealer.app.conn(), place, plain.as_bytes()).unwrap();
+    let seal = |place: &str, plain: &str| {
+        let mut conn = sealer.app.conn();
+        let tx = conn.transaction().unwrap();
+        let sealed = vault::seal(&sealer.app, &tx, place, plain.as_bytes()).unwrap();
+        tx.commit().unwrap();
+        sealed
+    };
     let project = seal("projects/21/secrets", r#"{"env":{"A":"project"},"files":{}}"#);
     let service = seal("services/31/secrets", r#"{"env":{"A":"service"},"files":{}}"#);
     let spec = seal("deploys/42/spec", "spec");

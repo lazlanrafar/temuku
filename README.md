@@ -163,6 +163,7 @@ If the hub's own host goes down, it cannot send alerts. Add a check at a service
 
 ### Upgrade notes
 
+- `1.5` encrypts the secrets of two-step login with `temuku.key`. Without that file, two-step login no longer works (a passkey or `reset-password` still does).
 - `1.5` no longer follows redirects of the ping URL. If yours answers with one (for example from `http` to `https`), save the address it leads to.
 - `1.5` takes the address of a visitor from `X-Forwarded-For` only behind a proxy. If your proxy serves the hub at an `http://` address, set `TEMUKU_BEHIND_PROXY=1`.
 - Upgrading from `0.7` or older to `1.0` over HTTPS renames the session cookie, so everyone signs in again once.
@@ -181,7 +182,23 @@ Once you connect a repository under **Hub settings > Backups**, the hub backs up
 
 The daily copy can be a day old. Also stop the hub and back up your data volume or `/var/lib/temuku` before upgrading, since older hub versions cannot read newer database schemas.
 
-If you deploy apps, include `temuku.key` alongside the database. Environment variables and files are encrypted with this key; without it they cannot be recovered, and the hub will never regenerate it. Anyone with both files can decrypt all secrets, so store backups securely. To store the key separately (for example, on a mounted secret), set `TEMUKU_KEY_FILE`.
+Include `temuku.key` alongside the database. Environment variables, files, tokens of the hub settings, and two-step login secrets are encrypted with this key; without it they cannot be recovered, and the hub will never regenerate it. Anyone with both files can decrypt all secrets, so store backups securely. To store the key separately (for example, on another volume), set `TEMUKU_KEY_FILE`.
+
+### Change the key of the stored values
+
+Do this when somebody may have seen `temuku.key`. It works while the hub runs and takes a few seconds. Something you save at that very moment can fail once; save it again:
+
+```sh
+docker exec CONTAINER /temuku-hub rotate-key
+sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub rotate-key
+```
+
+If you set `TEMUKU_KEY_FILE` on a native install, add it to that command too.
+
+- Every stored value is encrypted again with a new key, in one step. If it is cut off at any point, the hub starts and reads everything; run it again.
+- The old key is overwritten and not kept. Backups of the hub from before still need the old key, and each of them holds its own: always restore `temuku.db` and `temuku.key` of the same backup. The next daily backup has the new key. If you copy the data folder yourself, make a new copy now.
+- The new key protects what the hub stores from now on. Whoever had the old key and a copy of the database knows the values in it, so change those too: tokens, passwords, and environment variables.
+- The hub must be able to replace the file. A key on a read-only or single-file mount is refused and nothing changes.
 
 ### Restore the hub on a new server
 

@@ -249,7 +249,8 @@ fn main() -> ExitCode {
         }
         Some("healthcheck") => healthcheck(),
         Some("reset-password") => reset_password(),
-        Some(_) => Err("usage: temuku-hub [healthcheck | reset-password [USERNAME] | --version]".into()),
+        Some("rotate-key") => rotate_key(),
+        Some(_) => Err("usage: temuku-hub [healthcheck | reset-password [USERNAME] | rotate-key | --version]".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -280,6 +281,13 @@ fn reset_password() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn rotate_key() -> Result<(), Box<dyn std::error::Error>> {
+    let config = config()?;
+    let count = vault::rotate(&config, &mut db::open(&config.data_dir)?).map_err(|e| e.message)?;
+    eprintln!("Every stored value ({count}) is sealed with a new key, and the old key is gone. The hub goes on with the new one. Backups of the hub from before hold their own old key.");
+    Ok(())
+}
+
 fn serve() -> Result<(), Box<dyn std::error::Error>> {
     let app = App::new(config()?, now())?;
     if app.conn().query_row("SELECT count(*) FROM users", [], |r| r.get::<_, i64>(0))? == 0 {
@@ -290,7 +298,7 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
     if app.config.public_url.is_empty() {
         eprintln!("TEMUKU_PUBLIC_URL is not set: servers cannot be added until it is.");
     }
-    if let Err(e) = vault::check(&app).and_then(|()| notify::seal_settings(&app)) {
+    if let Err(e) = vault::check(&app).and_then(|()| notify::seal_settings(&app)).and_then(|()| auth::seal_totp(&app)) {
         eprintln!("{}", e.message);
     }
     spawn_background(&app)?;

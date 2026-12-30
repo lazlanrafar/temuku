@@ -1,7 +1,7 @@
 //! Passwords, sessions, TOTP, links and the attempt limiter.
 use crate::{
     api::{with_body, ApiError, Body},
-    connections, now, users, App, Shared,
+    connections, now, users, vault, App, Shared,
 };
 use argon2::{password_hash::SaltString, Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use axum::{
@@ -12,7 +12,7 @@ use axum::{
     Extension, Json,
 };
 use hmac::{Hmac, Mac};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::Value as Sql, Connection, OptionalExtension};
 use serde::Deserialize;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -321,8 +321,9 @@ pub struct Account {
     username: String,
     /// None until the invitation is accepted.
     pub password_hash: Option<String>,
-    totp_secret: Option<Vec<u8>>,
-    totp_pending: Option<Vec<u8>>,
+    /// As stored: see `totp_open`.
+    totp_secret: Option<Sql>,
+    totp_pending: Option<Sql>,
     totp_last_step: i64,
 }
 
@@ -582,11 +583,11 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Log
         let fits = password_fits(found.as_ref().and_then(|a| a.password_hash.as_deref()), &body.password)?;
         let (Some(Account { id, password_hash: Some(hash), totp_secret, .. }), true) = (found, fits) else { return Err(wrong()) };
         let conn = app.conn();
-        if let Some(secret) = &totp_secret {
+        if let Some(stored) = &totp_secret {
             let Some(code) = body.code.filter(|c| !c.trim().is_empty()) else {
                 return Err(ApiError::unauthorized("totp_required", "Enter the code from your authenticator app."));
             };
-            use_code(&conn, &id, secret, &code)?;
+            use_code(&conn, &id, &totp_open(app, &conn, &id, SECRET, stored)?, &code)?;
         }
         Ok((new_session(&conn, &id, &hash)?.ok_or_else(wrong)?, hash))
     })
@@ -735,6 +736,37 @@ fn set_password(conn: &Connection, user: &str, hash: &str, now: i64) -> rusqlite
 
 // ---- two-factor login
 
+const SECRET: &str = "totp_secret";
+const PENDING: &str = "totp_pending";
+
+fn totp_place(user: &str, column: &str) -> String {
+    format!("users/{user}/{column}")
+}
+
+/// The secret in one of the two columns: sealed, or the hex of one from before 1.5.0.
+fn totp_open(app: &App, conn: &Connection, user: &str, column: &str, stored: &Sql) -> Result<Vec<u8>, ApiError> {
+    match stored {
+        Sql::Blob(sealed) => vault::open(app, conn, &totp_place(user, column), sealed),
+        Sql::Text(hex) => vault::decode_hex(hex).ok_or_else(|| ApiError::internal("two-factor secret", "it is damaged")),
+        _ => Err(ApiError::internal("two-factor secret", "it is neither sealed nor text")),
+    }
+}
+
+/// Seals what an older hub stored as it is.
+pub fn seal_totp(app: &App) -> Result<(), ApiError> {
+    let mut conn = app.conn();
+    let tx = conn.transaction()?;
+    for column in [SECRET, PENDING] {
+        let old: Vec<(String, Sql)> =
+            tx.prepare(&format!("SELECT id, {column} FROM users WHERE typeof({column}) = 'text'"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        for (user, stored) in old {
+            let plain = totp_open(app, &tx, &user, column, &stored)?;
+            tx.execute(&format!("UPDATE users SET {column} = ? WHERE id = ?"), params![vault::seal(app, &tx, &totp_place(&user, column), &plain)?, user])?;
+        }
+    }
+    Ok(tx.commit()?)
+}
+
 pub async fn totp_start(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<Json<serde_json::Value>, ApiError> {
     let account = own_account(&app, &user).await?;
     app.blocking(move |app| {
@@ -743,7 +775,11 @@ pub async fn totp_start(State(app): State<Shared>, Extension(user): Extension<Us
         }
         let mut secret = [0u8; 20];
         getrandom::fill(&mut secret).map_err(|e| ApiError::internal("random", e))?;
-        app.conn().execute("UPDATE users SET totp_pending = ? WHERE id = ?", params![secret, user.id])?;
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let sealed = vault::seal(app, &tx, &totp_place(&user.id, PENDING), &secret)?;
+        tx.execute("UPDATE users SET totp_pending = ? WHERE id = ?", params![sealed, user.id])?;
+        tx.commit()?;
         let secret = base32(&secret);
         let url = format!("otpauth://totp/Temuku:{}?secret={secret}&issuer=Temuku", account.username);
         Ok(Json(serde_json::json!({ "secret": secret, "otpauth_url": url })))
@@ -781,19 +817,23 @@ pub async fn totp_enable(
         if own.totp_secret.is_some() {
             return Err(already_enabled());
         }
-        let Some(secret) = own.totp_pending.clone() else {
+        let Some(pending) = own.totp_pending.clone() else {
             return Err(ApiError::conflict("totp_not_started", "Start the two-factor setup first."));
         };
         // A session left open on another computer must not lock its owner out with a phone of somebody else.
         check_password(&own, &body.password)?;
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let secret = totp_open(app, &tx, &user.id, PENDING, &pending)?;
         let step = check_code(&secret, &body.code, own.totp_last_step, now())?;
-        let done = app.conn().execute(
-            "UPDATE users SET totp_secret = ?1, totp_pending = NULL, totp_last_step = ?2 WHERE id = ?3 AND totp_pending = ?1",
-            params![secret, step, user.id],
+        let done = tx.execute(
+            "UPDATE users SET totp_secret = ?, totp_pending = NULL, totp_last_step = ? WHERE id = ? AND totp_pending = ?",
+            params![vault::seal(app, &tx, &totp_place(&user.id, SECRET), &secret)?, step, user.id, pending],
         )?;
         if done == 0 {
             return Err(ApiError::conflict("totp_not_started", "Start the two-factor setup again."));
         }
+        tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -815,12 +855,12 @@ pub async fn totp_disable(
     let account = own_account(&app, &user).await?;
     let own = account.clone();
     attempt(&app, &parts, Some(&account), false, move |app| {
-        let Some(secret) = &own.totp_secret else {
+        let Some(stored) = &own.totp_secret else {
             return Err(ApiError::conflict("totp_not_enabled", "Two-factor login is already off."));
         };
         check_password(&own, &body.password)?;
         let conn = app.conn();
-        use_code(&conn, &user.id, secret, &body.code)?;
+        use_code(&conn, &user.id, &totp_open(app, &conn, &user.id, SECRET, stored)?, &body.code)?;
         conn.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", [&user.id])?;
         Ok(StatusCode::NO_CONTENT)
     })

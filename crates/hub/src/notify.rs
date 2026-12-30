@@ -110,7 +110,7 @@ pub fn send_telegram(api: &str, token: &str, chat_id: &str, text: &str) -> Resul
 /// Not set is '', a sealed value is a blob, and text is a value from before 1.2.0 that `seal_settings` seals at the start.
 pub const SECRETS: [&str; 4] = ["telegram_token", "webhook_url", "ping_url", "cloudflare_token"];
 
-/// The value of one of the `SECRETS` to store: '' stays '' so that `<> ''` still tells whether it is set.
+/// The value of one of the `SECRETS` to store, in the transaction that does it: '' stays '' so that `<> ''` still tells whether it is set.
 pub fn sealed(app: &App, conn: &Connection, column: &str, plain: &str) -> Result<Sql, ApiError> {
     if plain.is_empty() {
         return Ok(Sql::Text(String::new()));
@@ -134,14 +134,15 @@ pub fn secret(app: &App, column: &str) -> Result<String, ApiError> {
 
 /// Seals what an older hub stored as text.
 pub fn seal_settings(app: &App) -> Result<(), ApiError> {
-    let conn = app.conn();
+    let mut conn = app.conn();
+    let tx = conn.transaction()?;
     for column in SECRETS {
-        let plain: Option<String> = conn.query_row(&format!("SELECT {column} FROM settings WHERE typeof({column}) = 'text' AND {column} <> ''"), [], |r| r.get(0)).optional()?;
+        let plain: Option<String> = tx.query_row(&format!("SELECT {column} FROM settings WHERE typeof({column}) = 'text' AND {column} <> ''"), [], |r| r.get(0)).optional()?;
         if let Some(plain) = plain {
-            conn.execute(&format!("UPDATE settings SET {column} = ?"), [sealed(app, &conn, column, &plain)?])?;
+            tx.execute(&format!("UPDATE settings SET {column} = ?"), [sealed(app, &tx, column, &plain)?])?;
         }
     }
-    Ok(())
+    Ok(tx.commit()?)
 }
 
 pub fn telegram_settings(app: &App) -> Result<Option<(String, String)>, ApiError> {

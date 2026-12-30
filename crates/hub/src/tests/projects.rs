@@ -942,9 +942,12 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     let (older, newer) = hub
         .app
         .blocking(move |app| {
-            let conn = app.conn();
-            let row = crate::deploy::find(&conn, &admin, &db_id)?;
-            Ok((crate::tenants::regenerate(app, &conn, &row, &tenant_id)?, crate::tenants::regenerate(app, &conn, &row, &tenant_id)?))
+            let mut conn = app.conn();
+            let tx = conn.transaction()?;
+            let row = crate::deploy::find(&tx, &admin, &db_id)?;
+            let both = (crate::tenants::regenerate(app, &tx, &row, &tenant_id)?, crate::tenants::regenerate(app, &tx, &row, &tenant_id)?);
+            tx.commit()?;
+            Ok(both)
         })
         .await
         .unwrap();
