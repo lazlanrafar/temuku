@@ -256,6 +256,7 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 - **Cookies and transport**: Over HTTPS, login cookies use the `__Host-` prefix (blocking sibling subdomain injection) and the hub sends HSTS.
 - **Release provenance**: Installers verify SHA-256 checksums for download integrity. Since v1.3.4 releases are built on the maintainer's computer, without signed provenance. Releases up to v1.3.3 were built by GitHub Actions; verify those with `gh attestation verify FILE --repo lazlanrafar/temuku`.
 - **Login rate limiting**: Failed logins are capped, with a separate count for browsers that signed in before, so brute-force attacks cannot lock you out. Those browsers, open sessions and passkeys also never wait behind strangers. From a new browser, restart the hub to reset counters.
+- **Audit log**: Admins can read who logged in (and from which address), and who changed users, groups, settings, servers, tokens, passkeys, two-step login, and AI connections. It never holds a value or the name typed for a failed login, and is kept for 90 days.
 - **Stolen deployer token**: You get a message when a deployer connects from another public address or machine than before, or when two programs use its token. If it was not you, make a new install command and change the secrets of its apps.
 - **Outgoing calls**: The hub never calls link-local or cloud metadata addresses, whatever URL an admin saves. Private and loopback addresses are allowed, for receivers you host yourself.
 

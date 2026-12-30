@@ -70,6 +70,7 @@ pub async fn set_deployer(State(app): State<Shared>, Extension(user): Extension<
         let (by, what) = (actor(&tx, &user)?, "new deployer token");
         deploy::note(&tx, &id, None, &by, what, app.now())?;
         deploy::tell(&tx, &id, None, &by, what, "deployer", app.now())?;
+        crate::audit::note(&tx, &user, &format!("made a new deployer token for the server \"{}\"", monitor::server(&tx, &id)?.name), app.now())?;
         tx.commit()?;
         deployer::disconnect(app, &id);
         Ok(Json(Install { install_command }))
@@ -90,6 +91,7 @@ pub async fn delete_deployer(State(app): State<Shared>, Extension(user): Extensi
             let (by, what) = (actor(&tx, &user)?, "deployer removed");
             deploy::note(&tx, &id, None, &by, what, app.now())?;
             deploy::tell(&tx, &id, None, &by, what, "deployer", app.now())?;
+            crate::audit::note(&tx, &user, &format!("removed the deployer of the server \"{}\"", monitor::server(&tx, &id)?.name), app.now())?;
         }
         tx.commit()?;
         deployer::disconnect(app, &id);

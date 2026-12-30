@@ -2,6 +2,7 @@
 use crate::{
     alerts::clip,
     api::{clean_name, parse_id, ApiError, Body},
+    audit,
     auth::{self, User},
     db,
     deploy::{self, Row},
@@ -15,6 +16,7 @@ use axum::{
 use rusqlite::{params, Connection as Db, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::net::IpAddr;
 
 const MAX_PER_USER: i64 = 20;
 /// Deploys, rollbacks and restarts of one connection.
@@ -64,7 +66,7 @@ pub fn enter(conn: &Db, token: &[u8; 32], now: i64) -> Result<Caller, ApiError> 
     conn.prepare_cached(known)?
         .query_row(params![token, now], |r| {
             let id: String = r.get(0)?;
-            let user = User { id: r.get(1)?, admin: r.get(2)?, session: *token, connection: Some(id.clone()) };
+            let user = User { id: r.get(1)?, admin: r.get(2)?, session: *token, connection: Some(id.clone()), address: None };
             Ok(Caller { user, id, rights: deploy::parsed(r, 3)? })
         })
         .optional()?
@@ -278,16 +280,19 @@ pub fn add(conn: &Db, user: &User, new: &NewConnection, token: &str, client: Opt
     let what = format!("new connection \"{}\" for {} days: {rights} on {servers}{client}", new.name, new.days);
     let by = deploy::actor(conn, user)?;
     tell(conn, &id, &by, &what, "new", new.rights.len() > 1, now)?;
+    audit::note(conn, user, &what, now)?;
     Ok(id)
 }
 
 /// Ends a connection and says why. Its open proposals go too: `proposals::settle` ends them after the commit.
-/// So do its orders that wait. Returns their apps for `ended`. For `always` see `tell`.
-pub fn end(conn: &Db, id: &str, by: &str, why: &str, always: bool, now: i64) -> rusqlite::Result<Vec<String>> {
-    let known = "SELECT c.name, u.username, coalesce(c.refresh_ends, c.expires_at) > ? FROM connections c JOIN users u ON u.id = c.user_id WHERE c.id = ?";
-    let (name, user, running): (String, String, bool) = conn.query_row(known, params![now, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+/// So do its orders that wait. Returns their apps for `ended`. For `always` see `tell`. `address` is that of a person who does it.
+pub fn end(conn: &Db, id: &str, by: &str, address: Option<IpAddr>, why: &str, always: bool, now: i64) -> rusqlite::Result<Vec<String>> {
+    let known = "SELECT c.name, u.username, coalesce(c.refresh_ends, c.expires_at) > ?, u.id FROM connections c JOIN users u ON u.id = c.user_id WHERE c.id = ?";
+    let (name, user, running, owner): (String, String, bool, String) = conn.query_row(known, params![now, id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
     if running {
-        tell(conn, id, by, &format!("connection \"{name}\" of {user} ended: {why}"), "ended", always, now)?;
+        let what = format!("connection \"{name}\" of {user} ended: {why}");
+        tell(conn, id, by, &what, "ended", always, now)?;
+        audit::record(conn, &owner, by, address, &what, now)?;
     }
     conn.execute("UPDATE proposals SET user_id = NULL WHERE connection_id = ? AND status = 'open'", [&id])?;
     let apps = deploy::drop_orders(conn, id, now)?;
@@ -298,7 +303,7 @@ pub fn end(conn: &Db, id: &str, by: &str, why: &str, always: bool, now: i64) -> 
 /// Like `end`, when the program did it. The owner answers for it, and `client` is only what it calls itself.
 pub fn end_by_program(conn: &Db, id: &str, client: &str, now: i64) -> rusqlite::Result<Vec<String>> {
     let owner: String = conn.query_row("SELECT username FROM users WHERE id = (SELECT user_id FROM connections WHERE id = ?)", [id], |r| r.get(0))?;
-    end(conn, id, &owner, &format!("the program \"{client}\" ended it itself"), false, now)
+    end(conn, id, &owner, None, &format!("the program \"{client}\" ended it itself"), false, now)
 }
 
 fn all_of(conn: &Db, user: &str) -> rusqlite::Result<Vec<String>> {
@@ -318,7 +323,7 @@ pub fn demote(conn: &Db, user: &str, now: i64) -> rusqlite::Result<Vec<String>> 
 pub fn end_all(conn: &Db, user: &str, by: &str, why: &str, now: i64) -> rusqlite::Result<Vec<String>> {
     let mut apps = Vec::new();
     for id in all_of(conn, user)? {
-        apps.extend(end(conn, &id, by, why, false, now)?);
+        apps.extend(end(conn, &id, by, None, why, false, now)?);
     }
     conn.execute("UPDATE proposals SET user_id = NULL WHERE user_id = ? AND status = 'open'", [&user])?;
     Ok(apps)
@@ -366,7 +371,8 @@ pub async fn create(State(app): State<Shared>, Extension(user): Extension<User>,
         let mut conn = app.conn();
         let tx = conn.transaction()?;
         // The body may have taken its time.
-        let user = auth::user_of(&tx, user.session)?.ok_or_else(|| ApiError::unauthorized("unauthenticated", "Log in to continue."))?;
+        let now = auth::user_of(&tx, user.session)?.ok_or_else(|| ApiError::unauthorized("unauthenticated", "Log in to continue."))?;
+        let user = User { address: user.address, ..now };
         let token = format!("tmm_{}", auth::random_hex(32));
         let id = add(&tx, &user, &new, &token, None, app.now())?;
         let connection = load(&tx, &user, Some(&id))?.pop().ok_or_else(|| ApiError::internal("connection", "the new one is gone"))?;
@@ -383,7 +389,7 @@ pub async fn delete(State(app): State<Shared>, Extension(user): Extension<User>,
         if !tx.prepare_cached("SELECT 1 FROM connections WHERE id = ? AND (? OR user_id = ?)")?.exists(params![id, user.admin, user.id])? {
             return Err(ApiError::not_found("This connection does not exist. It may have been ended."));
         }
-        let apps = end(&tx, &id, &deploy::actor(&tx, &user)?, "somebody ended it on the page AI agents", false, app.now())?;
+        let apps = end(&tx, &id, &deploy::actor(&tx, &user)?, user.address, "somebody ended it on the page AI agents", false, app.now())?;
         tx.commit()?;
         ended(app, &conn, &apps)?;
         Ok(StatusCode::NO_CONTENT)

@@ -1,7 +1,7 @@
 //! Passwords, sessions, TOTP, links and the attempt limiter.
 use crate::{
     api::{with_body, ApiError, Body},
-    connections, now, users, vault, App, Shared,
+    audit, connections, now, users, vault, App, Shared,
 };
 use argon2::{password_hash::SaltString, Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use axum::{
@@ -262,10 +262,12 @@ pub async fn attempt<T: Send + 'static>(
     f: impl FnOnce(&App) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     let device = account.and_then(|account| known_device(app, account, &parts.headers));
+    let from = caller_ip(app, &parts.headers, &parts.extensions);
+    let logged_in = parts.extensions.get::<User>().is_some();
     // A browser the user logged in with, or is logged in with now. Strangers could fill the places of others.
-    let known = device.is_some() || parts.extensions.get::<User>().is_some();
+    let known = device.is_some() || logged_in;
     let _place = account.filter(|_| known).map(|account| Place::take(app, Queue::User(account.id.clone()))).transpose()?;
-    let who = device.map_or_else(|| Who::Ip(caller_ip(app, &parts.headers, &parts.extensions)), Who::Device);
+    let who = device.map_or_else(|| Who::Ip(from), Who::Device);
     let capped = !account.is_some_and(|a| passkey || a.totp_secret.is_some());
     let now = app.now();
     crate::lock(&app.limiter).take(&who, now, capped)?;
@@ -276,6 +278,9 @@ pub async fn attempt<T: Send + 'static>(
     let result = run.await;
     if !matches!(&result, Err(e) if e.counts_as_failed_attempt()) {
         crate::lock(&app.limiter).refund(&who, now, capped);
+    } else if !logged_in {
+        // Its own failure is in the log of the hub and must not change the answer.
+        let _ = app.blocking(move |app| audit::login_failed(app, from)).await;
     }
     result
 }
@@ -318,7 +323,7 @@ fn base32(bytes: &[u8]) -> String {
 #[derive(Clone)]
 pub struct Account {
     id: String,
-    username: String,
+    pub username: String,
     /// None until the invitation is accepted.
     pub password_hash: Option<String>,
     /// As stored: see `totp_open`.
@@ -422,6 +427,8 @@ pub struct User {
     pub session: [u8; 32],
     /// The AI agent that asks for this user.
     pub connection: Option<String>,
+    /// Where the request came from, for the audit log.
+    pub address: Option<IpAddr>,
 }
 
 impl User {
@@ -436,7 +443,7 @@ impl User {
 
 pub fn user_of(conn: &Connection, session: [u8; 32]) -> rusqlite::Result<Option<User>> {
     conn.prepare_cached("SELECT u.id, u.admin FROM user_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?")?
-        .query_row(params![session, now()], |r| Ok(User { id: r.get(0)?, admin: r.get(1)?, session, connection: None }))
+        .query_row(params![session, now()], |r| Ok(User { id: r.get(0)?, admin: r.get(1)?, session, connection: None, address: None }))
         .optional()
 }
 
@@ -452,7 +459,8 @@ pub async fn require_session(State(app): State<Shared>, req: Request, next: Next
     };
     match user(&app, req.headers()).await {
         Ok(Some(user)) => {
-            req.extensions_mut().insert(user);
+            let address = Some(caller_ip(&app, req.headers(), req.extensions()));
+            req.extensions_mut().insert(User { address, ..user });
             next.run(req).await
         }
         Ok(None) => ApiError::unauthorized("unauthenticated", "Log in to continue.").into_response(),
@@ -530,6 +538,7 @@ pub struct Setup {
 /// The first visitor with the setup code becomes the admin. After that this path only says no.
 pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Setup>) -> Result<impl IntoResponse, ApiError> {
     let done = || ApiError::conflict("already_set_up", "Temuku is already set up. Log in instead.");
+    let from = caller_ip(&app, &parts.headers, &parts.extensions);
     let (token, hash) = attempt(&app, &parts, None, false, move |app| {
         if !no_user_yet(&app.conn())? {
             return Err(done());
@@ -555,6 +564,7 @@ pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Set
         if let Err(e) = fs::remove_file(app.config.data_dir.join(SETUP_CODE_FILE)) {
             eprintln!("remove the setup code: {e}");
         }
+        audit::record(&conn, &first, &username, Some(from), "made the first account", app.now())?;
         Ok((new_session(&conn, &first, &hash)?.ok_or_else(done)?, hash))
     })
     .await?;
@@ -578,10 +588,11 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Log
         })
         .await?;
     let found = account.clone();
+    let from = caller_ip(&app, &parts.headers, &parts.extensions);
     let (token, hash) = attempt(&app, &parts, account.as_ref(), false, move |app| {
         let wrong = || ApiError::unauthorized("invalid_login", "The username or the password is wrong. Try again.");
         let fits = password_fits(found.as_ref().and_then(|a| a.password_hash.as_deref()), &body.password)?;
-        let (Some(Account { id, password_hash: Some(hash), totp_secret, .. }), true) = (found, fits) else { return Err(wrong()) };
+        let (Some(Account { id, username, password_hash: Some(hash), totp_secret, .. }), true) = (found, fits) else { return Err(wrong()) };
         let conn = app.conn();
         if let Some(stored) = &totp_secret {
             let Some(code) = body.code.filter(|c| !c.trim().is_empty()) else {
@@ -589,7 +600,9 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Log
             };
             use_code(&conn, &id, &totp_open(app, &conn, &id, SECRET, stored)?, &code)?;
         }
-        Ok((new_session(&conn, &id, &hash)?.ok_or_else(wrong)?, hash))
+        let token = new_session(&conn, &id, &hash)?.ok_or_else(wrong)?;
+        audit::record(&conn, &id, &username, Some(from), "logged in with a password", app.now())?;
+        Ok((token, hash))
     })
     .await?;
     Ok(logged_in(&app, &token, &hash))
@@ -638,6 +651,7 @@ pub async fn change_password(
             return Err(ApiError::conflict("password_changed", "The password was changed at the same time. Log in again."));
         }
         tx.execute("DELETE FROM user_sessions WHERE user_id = ? AND token_hash <> ?", params![user.id, user.session])?;
+        audit::note(&tx, &user, "changed the own password, which ended the other sessions", app.now())?;
         tx.commit()?;
         app.access_changed();
         Ok(hash)
@@ -686,7 +700,8 @@ pub struct Accept {
     password: String,
 }
 
-pub async fn accept_link(State(app): State<Shared>, Body(body): Body<Accept>) -> Result<impl IntoResponse, ApiError> {
+pub async fn accept_link(State(app): State<Shared>, parts: Parts, Body(body): Body<Accept>) -> Result<impl IntoResponse, ApiError> {
+    let from = caller_ip(&app, &parts.headers, &parts.extensions);
     // Outside the attempt limits, so that strangers who use them up cannot block invitations. The token is the
     // protection, and it is checked before anything costly.
     let found = {
@@ -707,6 +722,9 @@ pub async fn accept_link(State(app): State<Shared>, Body(body): Body<Accept>) ->
                 tx.execute("UPDATE users SET username = ?, email = ? WHERE id = ?", params![username, email, account.id]).map_err(users::constraint)?;
             }
             let apps = set_password(&tx, &account.id, &hash, app.now())?;
+            let name: String = tx.query_row("SELECT username FROM users WHERE id = ?", [&account.id], |r| r.get(0))?;
+            let what = if account.password_hash.is_some() { "set a new password with a reset link" } else { "accepted the invitation" };
+            audit::record(&tx, &account.id, &name, Some(from), what, app.now())?;
             let token = new_session(&tx, &account.id, &hash)?.ok_or_else(bad_link)?;
             tx.commit()?;
             connections::ended(app, &conn, &apps)?;
@@ -833,6 +851,7 @@ pub async fn totp_enable(
         if done == 0 {
             return Err(ApiError::conflict("totp_not_started", "Start the two-factor setup again."));
         }
+        audit::note(&tx, &user, "turned two-step login on", app.now())?;
         tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
     })
@@ -862,6 +881,7 @@ pub async fn totp_disable(
         let conn = app.conn();
         use_code(&conn, &user.id, &totp_open(app, &conn, &user.id, SECRET, stored)?, &body.code)?;
         conn.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", [&user.id])?;
+        audit::note(&conn, &user, "turned two-step login off", app.now())?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -886,6 +906,7 @@ pub fn reset_password(conn: &mut Connection, username: Option<&str>, password: &
     };
     let account = account_where(&tx, "username", name)?.ok_or_else(|| ApiError::not_found("There is no user with this name."))?;
     set_password(&tx, &account.id, &hash, now())?;
+    audit::record(&tx, audit::CONSOLE, audit::CONSOLE, None, &format!("set a new password for \"{}\"", account.username), now())?;
     tx.commit()?;
     Ok(account.username)
 }

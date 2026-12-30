@@ -86,6 +86,7 @@ Browser endpoints authenticate with the `temuku_session` cookie (`HttpOnly`, `Sa
 | `POST /api/groups` (admin) | `{name, server_ids}` | `ServerGroup`; `409 name_taken` |
 | `PATCH /api/groups/{id}` (admin) | `{name?, server_ids?}` | `ServerGroup` |
 | `DELETE /api/groups/{id}` (admin) | | `204` (servers remain, group members lose access) |
+| `GET /api/audit?before=ID` (admin) | | `{id, at, by, address, what}[]`, newest first, 100 a page ([rules](#audit-log)) |
 | `GET /api/events?server=` | | SSE stream: `server` (`ServerSummary`), `live` (`Live`, 1 s updates), `server_deleted` (`{id}`) |
 
 Unknown non-`/api` paths serve `index.html` for the web app.
@@ -121,6 +122,12 @@ type BackupSettings = { set: boolean; repository: string | null
 - Passwords are checked one at a time for returning browsers, open sessions, and links, and separately one at a time for strangers. Whoever waits longer than 10 s gets `429 busy`, which is not a failed attempt. Passkeys never wait.
 - The IP comes from the last entry of `X-Forwarded-For` when the peer has a private or loopback address and a proxy is declared (`TEMUKU_BEHIND_PROXY`). Otherwise it is that of the peer.
 - Event streams are limited to 20 per login and 60 per user (`429 too_many_streams`). A browser that falls 256 events behind loses its stream, connects again, and reloads everything, as after any break.
+
+### Audit log
+
+- Holds logins, failed logins, and changes of passwords, TOTP, passkeys, invites, users, roles, groups, settings (which one, never its value), mutes, servers, agent and deployer tokens, and AI connections, downloads of the backup key, and key rotation. What happens to apps, projects, and proposals is in the activity of the server only ([deployer.md](deployer.md#hub-api)). New deployer tokens and connections are in both, because that activity goes with the server and holds no address.
+- `by` is the name at that time, `the command line` for `temuku-hub` commands, and empty for a failed login, whose typed name is never stored. `address` is an IPv4 address, an IPv6 /64, or empty.
+- Kept for 90 days. Failed logins: one entry per address in 15 minutes and 100 in 24 hours in total. Everything else: 200 in 24 hours per user. One more entry says that the rest is not listed, so nobody can fill the disk or push out older entries.
 
 ### Telemetry, alerts, and notifications
 

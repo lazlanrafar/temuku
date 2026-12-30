@@ -15,6 +15,7 @@ use std::{
 };
 use tower::ServiceExt;
 
+mod audit;
 mod backups;
 mod cloudflare;
 mod cuid;
@@ -949,7 +950,7 @@ async fn webhook_is_a_channel_of_its_own() {
 
 /// An open event stream of the first user.
 fn viewer_of(hub: &Hub) -> live::Viewer {
-    let user = auth::User { id: hub.first("users"), admin: true, session: [0; 32], connection: None };
+    let user = auth::User { id: hub.first("users"), admin: true, session: [0; 32], connection: None, address: None };
     live::Viewer::new(&hub.app, &user, None).ok().unwrap()
 }
 
@@ -1231,6 +1232,7 @@ const ADMINS: &[(&str, &str)] = &[
     ("POST", "/api/groups"),
     ("PATCH", "/api/groups/{id}"),
     ("DELETE", "/api/groups/{id}"),
+    ("GET", "/api/audit"),
 ];
 const PUBLIC: &[(&str, &str)] = &[
     ("GET", "/api/me"),

@@ -1,5 +1,5 @@
 //! Encrypts env values and files at rest. The key is a file beside the database, so a copy of the database alone tells nothing.
-use crate::{api::ApiError, App, Config};
+use crate::{api::ApiError, audit, App, Config};
 use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
 use hmac::{Hmac, Mac};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
@@ -195,7 +195,7 @@ pub fn file_of(config: &Config, copy: &Path) -> io::Result<File> {
 /// Gives every stored value a new key, also beside a hub that runs. Returns how many there are. Wherever it is cut off,
 /// one of the two files that `key` reads holds the key that the database names: the new one is on the disk before the
 /// database changes, in one transaction, and only then takes the place of the old one.
-pub fn rotate(config: &Config, conn: &mut Connection) -> Result<usize, ApiError> {
+pub fn rotate(config: &Config, conn: &mut Connection, now: i64) -> Result<usize, ApiError> {
     // FULL: a power cut must not take the commit back once the old key is gone. secure_delete: what the old key opens
     // leaves the free pages too.
     conn.execute_batch("PRAGMA synchronous = FULL; PRAGMA secure_delete = ON;")?;
@@ -222,6 +222,7 @@ pub fn rotate(config: &Config, conn: &mut Connection) -> Result<usize, ApiError>
         write(&next, &new, &file).map_err(fixed)?;
         let count = seal_again(&tx, &cipher(&old)?, &cipher(&new)?)?;
         tx.execute("UPDATE settings SET key_check = ?", [&fingerprint(&new)[..]])?;
+        audit::record(&tx, audit::CONSOLE, audit::CONSOLE, None, "gave all stored values a new key", now)?;
         tx.commit()?;
         count
     };
@@ -347,7 +348,7 @@ mod tests {
         }
 
         fn rotate(&self) -> Result<usize, ApiError> {
-            rotate(&self.config(), &mut db::open(&self.0).unwrap())
+            rotate(&self.config(), &mut db::open(&self.0).unwrap(), now())
         }
     }
 
@@ -506,7 +507,7 @@ mod tests {
         let same = || assert!(stored(&app) == before && fs::read(folder.key()).unwrap() == key);
         fs::set_permissions(&folder.0, fs::Permissions::from_mode(0o500)).unwrap();
         let mut conn = Connection::open(folder.0.join("temuku.db")).unwrap();
-        assert_eq!(rotate(&folder.config(), &mut conn).unwrap_err().code, "key_file_fixed");
+        assert_eq!(rotate(&folder.config(), &mut conn, now()).unwrap_err().code, "key_file_fixed");
         fs::set_permissions(&folder.0, fs::Permissions::from_mode(0o700)).unwrap();
         same();
         app.conn().execute("UPDATE settings SET ping_url = x'00'", []).unwrap();

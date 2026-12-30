@@ -2,6 +2,7 @@
 mod alerts;
 mod api;
 mod apps;
+mod audit;
 mod auth;
 mod backup_runs;
 mod backups;
@@ -283,7 +284,7 @@ fn reset_password() -> Result<(), Box<dyn std::error::Error>> {
 
 fn rotate_key() -> Result<(), Box<dyn std::error::Error>> {
     let config = config()?;
-    let count = vault::rotate(&config, &mut db::open(&config.data_dir)?).map_err(|e| e.message)?;
+    let count = vault::rotate(&config, &mut db::open(&config.data_dir)?, now()).map_err(|e| e.message)?;
     eprintln!("Every stored value ({count}) is sealed with a new key, and the old key is gone. The hub goes on with the new one. Backups of the hub from before hold their own old key.");
     Ok(())
 }

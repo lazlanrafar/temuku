@@ -601,10 +601,13 @@ CREATE TABLE audit (
   at INTEGER NOT NULL,
   -- The name at that time: the user may be gone later. The name that was typed for a login that failed is never stored.
   by TEXT NOT NULL,
+  -- Whose entries are counted together: the id of a user, '' for strangers. A new name gives no new count.
+  user_id TEXT NOT NULL DEFAULT '',
   address TEXT NOT NULL DEFAULT '',
   what TEXT NOT NULL
 );
 CREATE INDEX audit_at ON audit (at);
+CREATE INDEX audit_user ON audit (user_id, at);
 -- The S3 bucket for the second copy of backups. The keys are sealed. bucket_error: why the last copy failed, '' when it worked.
 ALTER TABLE settings ADD COLUMN bucket_endpoint TEXT NOT NULL DEFAULT '';
 ALTER TABLE settings ADD COLUMN bucket_region TEXT NOT NULL DEFAULT 'auto';
@@ -938,5 +941,6 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
     // They stay in the list for a while, so that somebody can see why an agent stopped.
     conn.execute("DELETE FROM connections WHERE coalesce(refresh_ends, expires_at) < ?", [now - 30 * DAY])?;
     conn.execute("DELETE FROM proposals WHERE status <> 'open' AND created_at < ?", [now - 90 * DAY])?;
+    crate::audit::forget_old(&conn, now)?;
     Ok(())
 }

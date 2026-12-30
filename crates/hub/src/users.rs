@@ -1,6 +1,7 @@
 //! Users, their links, groups of servers, and who may see which server.
 use crate::{
     api::{parse_id, ApiError, Body},
+    audit,
     auth::{self, User},
     connections, db, deploy, App, Shared,
 };
@@ -202,10 +203,15 @@ pub async fn invite(State(app): State<Shared>, Extension(user): Extension<User>,
         replace(&tx, "user_server_groups", "user_id", "group_id", &id, &groups)?;
         replace(&tx, "user_servers", "user_id", "server_id", &id, &servers)?;
         let invited = new_link(app, &tx, &id)?;
+        audit::note(&tx, &user, &format!("invited \"{username}\" as {}", role_name(body.role)), app.now())?;
         tx.commit()?;
         Ok(Json(invited))
     })
     .await
+}
+
+fn role_name(role: Role) -> &'static str {
+    if role == Role::Admin { "an admin" } else { "a viewer" }
 }
 
 pub async fn renew_link(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Invited>, ApiError> {
@@ -215,6 +221,8 @@ pub async fn renew_link(State(app): State<Shared>, Extension(user): Extension<Us
         let tx = conn.transaction()?;
         still_admin(&tx, &user)?;
         let invited = new_link(app, &tx, &id)?;
+        let kind = if invited.user.status == "active" { "password reset link" } else { "invitation" };
+        audit::note(&tx, &user, &format!("made a new {kind} for \"{}\"", invited.user.username), app.now())?;
         tx.commit()?;
         Ok(Json(invited))
     })
@@ -253,12 +261,18 @@ pub async fn update(
         if let Some(ids) = &body.server_ids {
             replace(&tx, "user_servers", "user_id", "server_id", &id, &parse_ids(ids)?)?;
         }
-        let user = load_user(&tx, &id)?;
-        let apps = if user.role == Role::Viewer { connections::demote(&tx, &id, app.now())? } else { Vec::new() };
+        let after = load_user(&tx, &id)?;
+        if after.role != before.role {
+            audit::note(&tx, &user, &format!("made \"{}\" {}", after.username, role_name(after.role)), app.now())?;
+        }
+        if (&after.group_ids, &after.server_ids) != (&before.group_ids, &before.server_ids) {
+            audit::note(&tx, &user, &format!("changed which servers \"{}\" sees", after.username), app.now())?;
+        }
+        let apps = if after.role == Role::Viewer { connections::demote(&tx, &id, app.now())? } else { Vec::new() };
         tx.commit()?;
         // Also ends the proposals of somebody who is no longer an admin.
         connections::ended(app, &conn, &apps)?;
-        Ok(Json(user))
+        Ok(Json(after))
     })
     .await
 }
@@ -268,9 +282,11 @@ pub async fn delete(State(app): State<Shared>, Extension(user): Extension<User>,
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
-        if load_user(&tx, &id)?.role == Role::Admin {
+        let gone = load_user(&tx, &id)?;
+        if gone.role == Role::Admin {
             auth::void_links(&tx)?;
         }
+        audit::note(&tx, &user, &format!("deleted the user \"{}\"", gone.username), app.now())?;
         let apps = connections::end_all(&tx, &id, &deploy::actor(&tx, &user)?, "its user was deleted", app.now())?;
         tx.execute("DELETE FROM users WHERE id = ?", [&id])?;
         keep_an_admin(&tx)?;
@@ -290,7 +306,17 @@ pub struct Profile {
 pub async fn update_me(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<Profile>) -> Result<StatusCode, ApiError> {
     app.blocking(move |app| {
         let (username, email) = (clean_username(&body.username)?, clean_email(body.email.as_deref())?);
-        app.conn().execute("UPDATE users SET username = ?, email = ? WHERE id = ?", params![username, email, user.id]).map_err(constraint)?;
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let before = load_user(&tx, &user.id)?;
+        if before.username != username {
+            audit::note(&tx, &user, &format!("changed the own name to \"{username}\""), app.now())?;
+        }
+        if before.email != email {
+            audit::note(&tx, &user, "changed the own email address", app.now())?;
+        }
+        tx.execute("UPDATE users SET username = ?, email = ? WHERE id = ?", params![username, email, user.id]).map_err(constraint)?;
+        tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -336,7 +362,7 @@ pub struct NewGroup {
     server_ids: Vec<String>,
 }
 
-pub async fn create_group(State(app): State<Shared>, Body(body): Body<NewGroup>) -> Result<Json<Group>, ApiError> {
+pub async fn create_group(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<NewGroup>) -> Result<Json<Group>, ApiError> {
     app.blocking(move |app| {
         let name = crate::api::clean_name(&body.name)?;
         let servers = parse_ids(&body.server_ids)?;
@@ -345,6 +371,7 @@ pub async fn create_group(State(app): State<Shared>, Body(body): Body<NewGroup>)
         let id: String = tx.query_row("INSERT INTO server_groups (name) VALUES (?) RETURNING id", [&name], |r| r.get(0)).map_err(constraint)?;
         replace(&tx, "server_group_servers", "group_id", "server_id", &id, &servers)?;
         let group = load_group(&tx, &id)?;
+        audit::note(&tx, &user, &format!("made the group \"{name}\""), app.now())?;
         tx.commit()?;
         Ok(Json(group))
     })
@@ -357,7 +384,7 @@ pub struct GroupPatch {
     server_ids: Option<Vec<String>>,
 }
 
-pub async fn update_group(State(app): State<Shared>, Path(id): Path<String>, Body(body): Body<GroupPatch>) -> Result<Json<Group>, ApiError> {
+pub async fn update_group(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<GroupPatch>) -> Result<Json<Group>, ApiError> {
     let id = parse_id(&id).map_err(|_| no_group())?;
     app.blocking(move |app| {
         let mut conn = app.conn();
@@ -370,6 +397,7 @@ pub async fn update_group(State(app): State<Shared>, Path(id): Path<String>, Bod
             replace(&tx, "server_group_servers", "group_id", "server_id", &id, &parse_ids(ids)?)?;
         }
         let group = load_group(&tx, &id)?;
+        audit::note(&tx, &user, &format!("changed the group \"{}\"", group.name), app.now())?;
         tx.commit()?;
         app.access_changed();
         Ok(Json(group))
@@ -377,12 +405,15 @@ pub async fn update_group(State(app): State<Shared>, Path(id): Path<String>, Bod
     .await
 }
 
-pub async fn delete_group(State(app): State<Shared>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+pub async fn delete_group(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     let id = parse_id(&id).map_err(|_| no_group())?;
     app.blocking(move |app| {
-        if app.conn().execute("DELETE FROM server_groups WHERE id = ?", [&id])? == 0 {
-            return Err(no_group());
-        }
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let group = load_group(&tx, &id)?;
+        tx.execute("DELETE FROM server_groups WHERE id = ?", [&id])?;
+        audit::note(&tx, &user, &format!("deleted the group \"{}\"", group.name), app.now())?;
+        tx.commit()?;
         app.access_changed();
         Ok(StatusCode::NO_CONTENT)
     })

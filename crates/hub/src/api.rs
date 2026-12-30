@@ -1,6 +1,6 @@
 //! Routes, errors and request rules. The contract is docs/architecture/contract.md.
 use crate::{
-    alerts, apps, backup_runs, backups,
+    alerts, apps, audit, backup_runs, backups,
     auth::{self, User},
     cloudflare, connections, cron, db, deploy_api, deployer, disk, github_app,
     live::{self, Viewer},
@@ -19,7 +19,7 @@ use axum::{
     Extension, Json, Router,
 };
 use futures_util::stream::{self, Stream};
-use rusqlite::params;
+use rusqlite::{params, types::Value as Sql};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{collections::VecDeque, convert::Infallible, fmt::Display, fs::File, io::Read, sync::Arc, time::Duration};
 use tokio::{
@@ -251,6 +251,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/settings/backups/github/start", post(github_app::start))
         .route("/api/settings/backups/github/created", post(github_app::created))
         .route("/api/settings/backups/github/installed", post(github_app::installed))
+        .route("/api/audit", get(audit::list))
         .route("/api/users", get(users::list).post(users::invite))
         .route("/api/users/{id}", patch(users::update).delete(users::delete))
         .route("/api/users/{id}/link", post(users::renew_link))
@@ -455,7 +456,7 @@ struct NewServer {
     name: String,
 }
 
-async fn create_server(State(app): State<Shared>, Body(body): Body<NewServer>) -> Result<Json<Enrolled>, ApiError> {
+async fn create_server(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<NewServer>) -> Result<Json<Enrolled>, ApiError> {
     app.blocking(move |app| {
         let name = clean_name(&body.name)?;
         let (token, install_command) = enroll_command(app)?;
@@ -465,6 +466,7 @@ async fn create_server(State(app): State<Shared>, Body(body): Body<NewServer>) -
             params![name, auth::sha256(&token), app.now()],
             |r| r.get(0),
         )?;
+        audit::note(&conn, &user, &format!("added the server \"{name}\""), app.now())?;
         let server = monitor::load_summary(&conn, monitor::server(&conn, &id)?, app.now())?;
         app.publish(&server);
         Ok(Json(Enrolled { server, install_command }))
@@ -495,6 +497,7 @@ struct ServerPatch {
 
 async fn update_server(
     State(app): State<Shared>,
+    Extension(user): Extension<User>,
     Path(id): Path<String>,
     Body(body): Body<ServerPatch>,
 ) -> Result<Json<monitor::Summary>, ApiError> {
@@ -531,6 +534,7 @@ async fn update_server(
             "UPDATE servers SET name = ?, cpu_limit = ?, mem_limit = ?, disk_limit = ?, offline_secs = ?, public_address = ? WHERE id = ?",
             params![server.name, t.cpu, t.mem, t.disk, t.offline_secs, server.public_address, id],
         )?;
+        audit::note(&tx, &user, &format!("changed the settings of the server \"{}\"", server.name), app.now())?;
         let summary = monitor::summary(&tx, server, report.as_ref(), app.now())?;
         tx.commit()?;
         app.publish(&summary);
@@ -539,12 +543,13 @@ async fn update_server(
     .await
 }
 
-async fn delete_server(State(app): State<Shared>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+async fn delete_server(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let conn = app.conn();
-        monitor::server(&conn, &id)?;
+        let server = monitor::server(&conn, &id)?;
         conn.execute("DELETE FROM servers WHERE id = ?", [&id])?;
+        audit::note(&conn, &user, &format!("deleted the server \"{}\"", server.name), app.now())?;
         live::disconnect(app, &id);
         deployer::disconnect(app, &id);
         // An error only means that no browser is listening.
@@ -555,13 +560,14 @@ async fn delete_server(State(app): State<Shared>, Path(id): Path<String>) -> Res
     .await
 }
 
-async fn rotate_token(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Enrolled>, ApiError> {
+async fn rotate_token(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Enrolled>, ApiError> {
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let (token, install_command) = enroll_command(app)?;
         let conn = app.conn();
         let server = monitor::server(&conn, &id)?;
         conn.execute("UPDATE servers SET token_hash = ? WHERE id = ?", params![auth::sha256(&token), id])?;
+        audit::note(&conn, &user, &format!("made a new agent token for the server \"{}\"", server.name), app.now())?;
         live::disconnect(app, &id);
         Ok(Json(Enrolled { server: monitor::load_summary(&conn, server, app.now())?, install_command }))
     })
@@ -729,6 +735,10 @@ struct Mute {
 }
 
 impl Mute {
+    fn verb(&self) -> &'static str {
+        if self.minutes == 0 { "unmuted" } else { "muted" }
+    }
+
     /// 0 when the mute ends.
     fn until(&self, now: i64) -> Result<i64, ApiError> {
         match self.minutes {
@@ -739,7 +749,7 @@ impl Mute {
     }
 }
 
-async fn mute_server(State(app): State<Shared>, Path(id): Path<String>, Body(body): Body<Mute>) -> Result<Json<monitor::Summary>, ApiError> {
+async fn mute_server(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Mute>) -> Result<Json<monitor::Summary>, ApiError> {
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let now = app.now();
@@ -748,6 +758,7 @@ async fn mute_server(State(app): State<Shared>, Path(id): Path<String>, Body(bod
         let tx = conn.transaction()?;
         tx.execute("UPDATE servers SET muted_until = ? WHERE id = ?", params![until, id])?;
         let summary = monitor::load_summary(&tx, monitor::server(&tx, &id)?, now)?;
+        audit::note(&tx, &user, &format!("{} the alerts of the server \"{}\"", body.verb(), summary.name), now)?;
         alerts::announce(&tx, now)?;
         tx.commit()?;
         app.publish(&summary);
@@ -756,7 +767,7 @@ async fn mute_server(State(app): State<Shared>, Path(id): Path<String>, Body(bod
     .await
 }
 
-async fn mute_all(State(app): State<Shared>, Body(body): Body<Mute>) -> Result<Json<Settings>, ApiError> {
+async fn mute_all(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<Mute>) -> Result<Json<Settings>, ApiError> {
     app.blocking(move |app| {
         let now = app.now();
         let until = body.until(now)?;
@@ -764,6 +775,7 @@ async fn mute_all(State(app): State<Shared>, Body(body): Body<Mute>) -> Result<J
             let mut conn = app.conn();
             let tx = conn.transaction()?;
             tx.execute("UPDATE settings SET muted_until = ?", [&until])?;
+            audit::note(&tx, &user, &format!("{} all alerts", body.verb()), now)?;
             alerts::announce(&tx, now)?;
             tx.commit()?;
         }
@@ -811,7 +823,7 @@ struct NewSettings {
     ping_url: String,
 }
 
-async fn put_settings(State(app): State<Shared>, Body(body): Body<NewSettings>) -> Result<Json<Settings>, ApiError> {
+async fn put_settings(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<NewSettings>) -> Result<Json<Settings>, ApiError> {
     let token = body.telegram_token.map(|t| t.trim().to_owned());
     // The token becomes part of a URL path.
     let token_ok = |t: &str| t.len() <= 128 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b":_-".contains(&b));
@@ -834,6 +846,16 @@ async fn put_settings(State(app): State<Shared>, Body(body): Body<NewSettings>) 
     app.blocking(move |app| {
         let mut conn = app.conn();
         let tx = conn.transaction()?;
+        let (old_chat, old_ping): (String, Sql) = tx.query_row("SELECT telegram_chat_id, ping_url FROM settings", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let changed = [
+            ("the Telegram token", token.is_some()),
+            ("the Telegram chat", old_chat != chat_id),
+            ("the webhook URL", webhook_url.is_some()),
+            ("the ping URL", notify::revealed(app, &tx, "ping_url", old_ping)? != ping_url),
+        ];
+        for (setting, _) in changed.iter().filter(|c| c.1) {
+            audit::note(&tx, &user, &format!("changed {setting}"), app.now())?;
+        }
         let seal = |column, plain: Option<String>| plain.map(|plain| notify::sealed(app, &tx, column, &plain)).transpose();
         let (token, webhook_url, ping_url) = (seal("telegram_token", token)?, seal("webhook_url", webhook_url)?, seal("ping_url", Some(ping_url))?);
         tx.execute(

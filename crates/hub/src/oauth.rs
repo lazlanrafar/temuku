@@ -439,7 +439,7 @@ fn exchange(app: &App, code: Code) -> Result<Value, ApiError> {
     let mut new = code.new;
     // Rights that the person lost in between.
     new.rights.retain(|right| admin || *right == Right::Read);
-    let user = User { id: code.user, admin, session: [0; 32], connection: None };
+    let user = User { id: code.user, admin, session: [0; 32], connection: None, address: None };
     let id = connections::add(&tx, &user, &new, "", Some(&code.client), now)?;
     let tokens = issue(&tx, &id, &code.client_id, &auth::random_hex(16), now)?;
     tx.commit()?;
@@ -492,7 +492,7 @@ fn refresh(app: &App, token: &str, client_id: &str) -> Result<Value, Refused> {
     let done = if !newest {
         // One of two holders stole it, and nobody can tell which one asks.
         let why = "an old token of it came back, so somebody may have stolen it. Connect again only if you know why";
-        connections::end(&tx, &id, "Temuku", why, true, now).map_err(ApiError::from).map(Err)
+        connections::end(&tx, &id, "Temuku", None, why, true, now).map_err(ApiError::from).map(Err)
     } else if !same_client {
         return Err(grant("This refresh token belongs to another client_id."));
     } else {

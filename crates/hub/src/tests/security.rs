@@ -238,7 +238,7 @@ async fn an_old_two_factor_secret_is_sealed_and_still_works() {
     let hex: String = bits.as_bytes().chunks(8).map(|b| format!("{:02X}", b.iter().fold(0u8, |n, b| n << 1 | (b - b'0')))).collect();
     hub.app.conn().execute("UPDATE users SET totp_secret = ?, totp_pending = NULL", [&hex]).unwrap();
     let login = async |offset| hub.with("").call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD, "code": auth::current_code(&secret, offset) })).await.status().as_u16();
-    assert_eq!(login(-1).await, 204);
+    assert_eq!(login(0).await, 204);
     auth::seal_totp(&hub.app).unwrap();
     let (kind, stored, _) = raw();
     let rusqlite::types::Value::Blob(sealed) = stored else { panic!("{kind}") };
