@@ -2,7 +2,7 @@
   import { onDestroy, untrack } from 'svelte'
   import { arrange, box, CARD, center, fit, linePath, reveal, within, zoomAt, type Camera, type Node } from '../../../canvas'
   import { projectHref, serviceHref } from '../../../nav'
-  import { broken, countChanges, linkedIcon, type Service } from '../../../projects'
+  import { activity, broken, countChanges, linkedIcon, type Service } from '../../../projects'
   import type { Linked } from '../../../types'
   import { isAdmin } from '../../../store.svelte'
   import Icon from '../../atoms/icon.svelte'
@@ -252,10 +252,11 @@
           </span>
           <span class="mt-auto flex min-w-0 items-end justify-between gap-2">
             {#if fresh && changes && !s.app?.latest}<span class="text-muted-ink text-sm">Ready to deploy</span>{:else}<ServiceState service={s} why={false} />{/if}
-            {#if bad}<span class="text-warn flex items-center gap-1.5 text-xs whitespace-nowrap"><Icon name="alert" /><span class={failing ? 'sr-only' : ''}>Broken reference</span></span>
-            {:else if changes && !fresh && !failing}<span class="text-muted-ink text-xs whitespace-nowrap">{changes} {changes === 1 ? 'change' : 'changes'}</span>{/if}
+            {#if changes && !fresh && !failing}<span class="text-muted-ink text-xs whitespace-nowrap">{changes} {changes === 1 ? 'change' : 'changes'}</span>{/if}
           </span>
-          {#if failing}<span class="text-muted-ink truncate text-xs" title={failing.why}>{failing.why}</span>{/if}
+          {#if bad}<span class="text-warn flex items-center gap-1.5 text-xs"><Icon name="alert" />Broken reference</span>{/if}
+          <!-- The card has room for four lines below the name: a deploy that runs takes the one of the reason. -->
+          {#if failing && !activity(s.app!)}<span class="text-muted-ink truncate text-xs" title={failing.why}>{failing.why}</span>{/if}
         </a>
         {#if s.app}<span class="absolute -top-3.5 right-4 z-20"><AgentProposalMark {project} app={s.id} /></span>{/if}
         {#each s.volumes as volume (volume)}
