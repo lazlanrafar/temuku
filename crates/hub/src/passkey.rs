@@ -3,6 +3,7 @@
 //! "none": nothing about the device is signed, the session that adds a passkey is what vouches for it.
 use crate::{
     api::{ApiError, Body},
+    audit,
     auth::{self, User},
     App, Shared,
 };
@@ -185,16 +186,21 @@ pub async fn add(State(app): State<Shared>, Extension(user): Extension<User>, Bo
                     |r| r.get(0),
                 )
                 .optional()?;
-            added.ok_or_else(|| ApiError::conflict("passkey_exists", "This passkey is already added."))
+            let added = added.ok_or_else(|| ApiError::conflict("passkey_exists", "This passkey is already added."))?;
+            audit::note(&conn, &user, &format!("added the passkey \"{name}\""), app.now())?;
+            Ok(added)
         })
         .await?;
     Ok((StatusCode::CREATED, Json(serde_json::json!({ "id": created }))))
 }
 
 pub async fn remove(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
-    app.blocking(move |app| match app.conn().execute("DELETE FROM passkeys WHERE id = ? AND user_id = ?", [&id, &user.id])? {
-        0 => Err(ApiError::not_found("There is no such passkey.")),
-        _ => Ok(StatusCode::NO_CONTENT),
+    app.blocking(move |app| {
+        let conn = app.conn();
+        let name: Option<String> = conn.query_row("DELETE FROM passkeys WHERE id = ? AND user_id = ? RETURNING name", [&id, &user.id], |r| r.get(0)).optional()?;
+        let name = name.ok_or_else(|| ApiError::not_found("There is no such passkey."))?;
+        audit::note(&conn, &user, &format!("removed the passkey \"{name}\""), app.now())?;
+        Ok(StatusCode::NO_CONTENT)
     })
     .await
 }
@@ -226,6 +232,7 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Ass
         })
         .await?;
     let account = found.as_ref().and_then(|(account, _)| account.clone());
+    let from = auth::caller_ip(&app, &parts.headers, &parts.extensions);
     let (token, hash) = auth::attempt(&app, &parts, account.as_ref(), true, move |app| {
         let (Some(account), (passkey, user, key, alg, count)) = found.ok_or_else(denied)? else { return Err(denied()) };
         let random = checked(app, &client_data, &auth_data, "webauthn.get", "")?;
@@ -243,7 +250,9 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Ass
         let hash = account.password_hash.clone().ok_or_else(denied)?;
         let conn = app.conn();
         conn.execute("UPDATE passkeys SET sign_count = ?, used_at = ? WHERE id = ?", params![now_count, app.now(), passkey])?;
-        Ok((auth::new_session(&conn, &user, &hash)?.ok_or_else(denied)?, hash))
+        let token = auth::new_session(&conn, &user, &hash)?.ok_or_else(denied)?;
+        audit::record(&conn, &user, &account.username, Some(from), "logged in with a passkey", app.now())?;
+        Ok((token, hash))
     })
     .await?;
     Ok(auth::logged_in(&app, &token, &hash))

@@ -9,13 +9,13 @@ use temuku_proto::{Disk, DiskItem, DiskKind, DiskUsage, Group, GroupKind, Report
 use serde_json::{json, Value};
 use futures_util::StreamExt;
 use std::{
-    future::IntoFuture,
     io::{Read, Write},
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 use tower::ServiceExt;
 
+mod audit;
 mod backups;
 mod cloudflare;
 mod cuid;
@@ -27,6 +27,7 @@ mod observe;
 mod passkey;
 mod project_file;
 mod projects;
+mod security;
 
 const PASSWORD: &str = "correct horse battery";
 
@@ -49,6 +50,7 @@ impl Hub {
             public_url: "https://temuku.test".into(),
             agent_dir: None,
             key_file: None,
+            behind_proxy: true,
         };
         Hub { app: App::new(config, now()).unwrap(), cookie: String::new() }
     }
@@ -426,7 +428,7 @@ async fn alerts_open_once_and_resolve() {
     assert_eq!(hub.json("GET", "/api/servers", Value::Null).await[0]["alerts"], json!(["cpu"]));
 
     // A hub that restarts with the same data says nothing new, and gives agents time to come back.
-    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, key_file: None, listen: hub.app.config.listen };
+    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, key_file: None, behind_proxy: true, listen: hub.app.config.listen };
     let restarted = App::new(config, t0 + 5000).unwrap();
     alerts::tick(&restarted, t0 + 5119).unwrap();
     assert_eq!(hub.messages().len(), 3);
@@ -483,7 +485,7 @@ async fn settings_and_telegram() {
             seen
         })
     });
-    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, key_file: None, listen: hub.app.config.listen };
+    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, key_file: None, behind_proxy: true, listen: hub.app.config.listen };
     let mut app = App::new(config, 0).unwrap();
     Arc::get_mut(&mut app).unwrap().telegram_api = format!("http://{addr}");
     app.conn().execute(r#"INSERT INTO outbox (event, next_at) VALUES ('{"message":"hello"}', 100)"#, []).unwrap();
@@ -591,7 +593,7 @@ async fn upgrades_a_v0_1_0_database() {
     .unwrap();
     drop(old);
 
-    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir, public_url: "https://temuku.test".into(), agent_dir: None, key_file: None };
+    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir, public_url: "https://temuku.test".into(), agent_dir: None, key_file: None, behind_proxy: true };
     let hub = Hub { app: App::new(config, t0 - 1000).unwrap(), cookie: "__Host-temuku_session=session".into() };
     let servers = hub.json("GET", "/api/servers", Value::Null).await;
     assert_eq!((&servers[0]["alerts"], &servers[0]["status"]), (&json!(["disk"]), &json!("online")));
@@ -783,7 +785,7 @@ async fn watched_apps() {
     }
     assert_eq!(hub.messages().len(), 4, "290 seconds since it came back");
     // A restarted hub goes on where the old one stopped.
-    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, key_file: None, listen: hub.app.config.listen };
+    let config = Config { data_dir: hub.app.config.data_dir.clone(), public_url: String::new(), agent_dir: None, key_file: None, behind_proxy: true, listen: hub.app.config.listen };
     let restarted = App::new(config, t).unwrap();
     for _ in 0..2 {
         t += 10;
@@ -949,6 +951,12 @@ async fn webhook_is_a_channel_of_its_own() {
     assert_eq!(hub.json("PUT", "/api/settings", json!({ "telegram_chat_id": "5", "ping_url": "", "webhook_url": "" })).await["webhook_set"], false);
 }
 
+/// An open event stream of the first user.
+fn viewer_of(hub: &Hub) -> live::Viewer {
+    let user = auth::User { id: hub.first("users"), admin: true, session: [0; 32], connection: None, address: None };
+    live::Viewer::new(&hub.app, &user, None).ok().unwrap()
+}
+
 // ---- live channel, over a real socket
 
 type Agent = tungstenite::WebSocket<std::net::TcpStream>;
@@ -957,7 +965,7 @@ type Agent = tungstenite::WebSocket<std::net::TcpStream>;
 async fn listen(hub: &Hub) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(axum::serve(listener, api::router(hub.app.clone())).into_future());
+    tokio::spawn(crate::listen::serve(listener, hub.app.clone(), crate::listen::CONNECTIONS, crate::listen::FIRST));
     addr
 }
 
@@ -1102,7 +1110,7 @@ async fn live_channel_refuses_abuse() {
     let hub = Hub::ready().await;
     let (_, token) = hub.enroll().await;
     let addr = listen(&hub).await;
-    let _viewer = live::Viewer::new(&hub.app, None);
+    let _viewer = viewer_of(&hub);
     let newer = serde_json::to_string(&sample(1.0, 1, 1)).unwrap().replace(r#""v":1"#, r#""v":99"#);
     for (what, messages) in [
         ("text", vec![Message::text("{}")]),
@@ -1238,6 +1246,7 @@ const ADMINS: &[(&str, &str)] = &[
     ("POST", "/api/groups"),
     ("PATCH", "/api/groups/{id}"),
     ("DELETE", "/api/groups/{id}"),
+    ("GET", "/api/audit"),
 ];
 const PUBLIC: &[(&str, &str)] = &[
     ("GET", "/api/me"),
@@ -1520,12 +1529,12 @@ fn data_of_v0_3_0_becomes_the_first_user() {
     .unwrap();
     drop(conn);
     let conn = db::open(&dir).unwrap();
-    let user: (String, bool, String, Vec<u8>, i64) = conn
+    let user: (String, bool, String, String, i64) = conn
         .query_row("SELECT username, admin, password_hash, totp_secret, totp_last_step FROM users JOIN user_sessions ON user_id = id WHERE expires_at = 99", [], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
         })
         .unwrap();
-    assert_eq!(user, ("admin".into(), true, "hash".into(), vec![1], 7));
+    assert_eq!(user, ("admin".into(), true, "hash".into(), "01".into(), 7));
     assert_eq!(monitor::servers(&conn, None).unwrap().len(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -1630,7 +1639,7 @@ async fn slow_downloads_hold_little() {
     std::fs::create_dir_all(&files).unwrap();
     let binary: Vec<u8> = (0..1_000_000_u32).map(|n| (n % 251) as u8).collect();
     std::fs::write(files.join("temuku-agent-linux-amd64"), &binary).unwrap();
-    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir, public_url: String::new(), agent_dir: Some(files), key_file: None };
+    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir, public_url: String::new(), agent_dir: Some(files), key_file: None, behind_proxy: true };
     let hub = Hub { app: App::new(config, now()).unwrap(), cookie: String::new() };
     let get = async || hub.send(Request::get("/download/temuku-agent-linux-amd64").body(Body::empty()).unwrap()).await;
 

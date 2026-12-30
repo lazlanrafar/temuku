@@ -996,14 +996,17 @@ async fn each_project_gets_its_own_database_and_redis_number() {
     assert!(waits(&app(&hub, &blog_web).await).is_empty());
 
     // Two new passwords whose jobs run in the other order: Postgres gets the newer one, once, and so do the apps.
-    let admin = crate::auth::User { id: hub.app.conn().query_row("SELECT id FROM users ORDER BY rowid LIMIT 1", [], |r| r.get(0)).unwrap(), admin: true, session: [0; 32], connection: None };
+    let admin = crate::auth::User { id: hub.app.conn().query_row("SELECT id FROM users ORDER BY rowid LIMIT 1", [], |r| r.get(0)).unwrap(), admin: true, session: [0; 32], connection: None, address: None };
     let (db_id, tenant_id) = (db.clone(), tenant.clone());
     let (older, newer) = hub
         .app
         .blocking(move |app| {
-            let conn = app.conn();
-            let row = crate::deploy::find(&conn, &admin, &db_id)?;
-            Ok((crate::tenants::regenerate(app, &conn, &row, &tenant_id)?, crate::tenants::regenerate(app, &conn, &row, &tenant_id)?))
+            let mut conn = app.conn();
+            let tx = conn.transaction()?;
+            let row = crate::deploy::find(&tx, &admin, &db_id)?;
+            let both = (crate::tenants::regenerate(app, &tx, &row, &tenant_id)?, crate::tenants::regenerate(app, &tx, &row, &tenant_id)?);
+            tx.commit()?;
+            Ok(both)
         })
         .await
         .unwrap();

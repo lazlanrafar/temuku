@@ -1,9 +1,9 @@
 //! Passwords, sessions, TOTP, links and the attempt limiter.
 use crate::{
     api::{with_body, ApiError, Body},
-    connections, now, users, App, Shared,
+    audit, connections, now, users, vault, App, Shared,
 };
-use argon2::{password_hash::SaltString, Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
+use argon2::{password_hash::SaltString, Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use axum::{
     extract::{ConnectInfo, Request, State},
     http::{header, request::Parts, Extensions, HeaderMap, StatusCode},
@@ -12,7 +12,7 @@ use axum::{
     Extension, Json,
 };
 use hmac::{Hmac, Mac};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, types::Value as Sql, Connection, OptionalExtension};
 use serde::Deserialize;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -23,6 +23,11 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    time::Duration,
+};
+use tokio::{
+    sync::{Semaphore, SemaphorePermit},
+    time::timeout,
 };
 
 const SESSION_SECS: i64 = 30 * crate::db::DAY;
@@ -39,6 +44,18 @@ pub fn sha256(s: &str) -> [u8; 32] {
     Sha256::digest(s.as_bytes()).into()
 }
 
+/// What a password hash costs: 19 MB and 2 passes, what OWASP recommends for argon2id. The hub itself uses 10 MB, and more
+/// here would be memory that anybody can make it take. Old hashes carry their own cost: whoever raises this also has to
+/// hash a password again when its user logs in, and to change NO_PASSWORD.
+const COST: Params = match Params::new(19 * 1024, 2, 1, None) {
+    Ok(cost) => cost,
+    Err(_) => panic!("these are valid"),
+};
+
+fn argon2() -> Argon2<'static> {
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, COST)
+}
+
 pub fn hash_password(password: &str) -> Result<String, ApiError> {
     if password.chars().count() < MIN_PASSWORD {
         return Err(ApiError::bad("weak_password", "Use a password of at least 10 characters."));
@@ -46,7 +63,7 @@ pub fn hash_password(password: &str) -> Result<String, ApiError> {
     let mut salt = [0u8; 16];
     getrandom::fill(&mut salt).expect("the system has no random source");
     SaltString::encode_b64(&salt)
-        .and_then(|salt| Argon2::default().hash_password(password.as_bytes(), &salt).map(|h| h.to_string()))
+        .and_then(|salt| argon2().hash_password(password.as_bytes(), &salt).map(|h| h.to_string()))
         .map_err(|e| ApiError::internal("hash password", e))
 }
 
@@ -54,8 +71,13 @@ pub fn hash_password(password: &str) -> Result<String, ApiError> {
 
 const WINDOW: i64 = 15 * 60;
 /// Per address, or per browser that logged in before.
-const PER_IP: u32 = 10;
-const GLOBAL: u32 = 100;
+const PER_IP: usize = 10;
+const GLOBAL: usize = 100;
+/// Addresses and browsers with failures that the hub remembers, below 1 MB.
+const MAX_WHO: usize = 4096;
+/// A check that cannot begin by then is refused: whoever waits longer has left.
+/// A debug build takes about 20 times as long for each.
+const WAIT: Duration = Duration::from_secs(if cfg!(test) { 300 } else { 10 });
 
 /// Whose failures are counted. A browser has its own count for the user it logged in as before, so strangers
 /// cannot lock that user out, not even from behind a shared address such as a CDN edge.
@@ -65,14 +87,15 @@ enum Who {
     Device(String),
 }
 
-/// Counts failed attempts in fixed windows. The global cap covers unknown browsers only and also
-/// bounds the size of the map. It leaves out checks that a guessed password cannot pass (a passkey, or an
-/// account with two-step login), so a flood of guesses never locks those out. Restarting the hub clears the counts.
+/// Counts the failed attempts of the last 15 minutes. The global cap covers unknown browsers only. It leaves out checks
+/// that a guessed password cannot pass (a passkey, or an account with two-step login), so a flood of guesses never locks
+/// those out. Restarting the hub clears the counts.
 #[derive(Default)]
 pub struct Limiter {
-    window: i64,
-    total: u32,
-    failed: HashMap<Who, u32>,
+    /// When the attempts under the global cap failed.
+    total: Vec<i64>,
+    /// When those of one address or browser did.
+    failed: HashMap<Who, Vec<i64>>,
     /// Checks in the queue per user. Right ones are not counted above, and each login makes a new browser.
     waiting: HashMap<Queue, u32>,
 }
@@ -92,31 +115,54 @@ pub enum Queue {
     AgentLogs(String),
 }
 
+/// Leaves only the attempts of the last 15 minutes, and none from a clock that was ahead. Returns how many that are.
+fn recent(times: &mut Vec<i64>, now: i64) -> usize {
+    times.retain(|t| (now - WINDOW + 1..=now).contains(t));
+    times.len()
+}
+
 impl Limiter {
     /// Counts the attempt before it runs, so parallel guesses cannot pass the limit.
     fn take(&mut self, who: &Who, now: i64, capped: bool) -> Result<(), ApiError> {
-        if self.window != now / WINDOW {
-            *self = Limiter { window: now / WINDOW, waiting: std::mem::take(&mut self.waiting), ..Default::default() };
-        }
-        let unknown = matches!(who, Who::Ip(_));
-        if (unknown && capped && self.total >= GLOBAL) || self.failed.get(who).is_some_and(|n| *n >= PER_IP) {
+        let capped = capped && matches!(who, Who::Ip(_));
+        let own = self.failed.get_mut(who).map_or(0, |times| recent(times, now));
+        if (capped && recent(&mut self.total, now) >= GLOBAL) || own >= PER_IP {
             return Err(ApiError::new(
                 StatusCode::TOO_MANY_REQUESTS,
                 "too_many_attempts",
                 "Too many failed attempts. Wait 15 minutes, then try again.",
             ));
         }
-        self.total += u32::from(unknown);
-        *self.failed.entry(who.clone()).or_default() += 1;
+        if capped {
+            self.total.push(now);
+        }
+        if self.failed.len() >= MAX_WHO && !self.failed.contains_key(who) {
+            self.failed.retain(|_, times| recent(times, now) > 0);
+            if self.failed.len() >= MAX_WHO {
+                // The one that has been quiet for the longest time.
+                let quiet = self.failed.iter().min_by_key(|(_, times)| times.last().copied()).map(|(who, _)| who.clone());
+                quiet.and_then(|who| self.failed.remove(&who));
+            }
+        }
+        self.failed.entry(who.clone()).or_default().push(now);
         Ok(())
     }
 
-    fn refund(&mut self, who: &Who) {
-        if matches!(who, Who::Ip(_)) {
-            self.total = self.total.saturating_sub(1);
+    /// Takes back an attempt that `take` counted at `at` and that did not fail.
+    fn refund(&mut self, who: &Who, at: i64, capped: bool) {
+        let forget = |times: &mut Vec<i64>| {
+            if let Some(n) = times.iter().rposition(|t| *t == at) {
+                times.remove(n);
+            }
+        };
+        if capped && matches!(who, Who::Ip(_)) {
+            forget(&mut self.total);
         }
-        if let Some(n) = self.failed.get_mut(who) {
-            *n = n.saturating_sub(1);
+        if let Some(times) = self.failed.get_mut(who) {
+            forget(times);
+            if times.is_empty() {
+                self.failed.remove(who);
+            }
         }
     }
 }
@@ -165,16 +211,17 @@ fn known_device(app: &App, account: &Account, headers: &HeaderMap) -> Option<Str
     (sha256(&sign_device(account.password_hash.as_deref()?, id)) == sha256(value)).then(|| id.to_owned())
 }
 
-/// The address attempts are counted under. X-Forwarded-For is read only when the direct peer has a
-/// private or loopback address (a reverse proxy), and only its last entry, the one that proxy added:
-/// everything before it comes from the client and can be forged. A hub published without a proxy can
-/// see Docker's gateway as the peer, and a forged header then gets past the per-IP limit, not the global one.
-fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap) -> IpAddr {
+/// The address attempts are counted under. X-Forwarded-For is read only when a reverse proxy is declared and the direct
+/// peer has a private or loopback address, and only its last entry, the one that proxy added: everything before it comes
+/// from the client and can be forged. The address of the peer alone would not do: a hub published without a proxy sees
+/// Docker's gateway there.
+fn client_ip(behind_proxy: bool, peer: Option<IpAddr>, headers: &HeaderMap) -> IpAddr {
     let peer = peer.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)).to_canonical();
-    let proxied = match peer {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
-    };
+    let proxied = behind_proxy
+        && match peer {
+            IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+            IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+        };
     let last_hop = headers
         .get_all("x-forwarded-for")
         .iter()
@@ -183,19 +230,30 @@ fn client_ip(peer: Option<IpAddr>, headers: &HeaderMap) -> IpAddr {
         .and_then(|v| v.rsplit(',').next())
         .and_then(|v| v.trim().parse::<IpAddr>().ok())
         .map(|ip| ip.to_canonical());
-    match last_hop.filter(|_| proxied).unwrap_or(peer) {
-        // One IPv6 customer holds a whole /64.
+    network(last_hop.filter(|_| proxied).unwrap_or(peer))
+}
+
+/// One IPv6 customer holds a whole /64, and computers there change the rest all the time.
+pub fn network(ip: IpAddr) -> IpAddr {
+    match ip {
         IpAddr::V6(ip) => IpAddr::V6(Ipv6Addr::from(u128::from(ip) >> 64 << 64)),
         ip => ip,
     }
 }
 
-pub fn caller_ip(headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
-    client_ip(extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()), headers)
+pub fn caller_ip(app: &App, headers: &HeaderMap, extensions: &Extensions) -> IpAddr {
+    client_ip(app.config.behind_proxy, extensions.get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()), headers)
 }
 
-/// Runs one password or code check: counted against the limits, one at a time (argon2 takes 19 MB each).
-/// `account` is the one the check is about, if there is one. `passkey` says that a signature is checked, not a password.
+/// Waits for the turn to hash a password.
+async fn turn(queue: &Semaphore) -> Result<SemaphorePermit<'_>, ApiError> {
+    let busy = |_| ApiError::new(StatusCode::TOO_MANY_REQUESTS, "busy", "Too many logins at once. Try again in a moment, or use a passkey.");
+    timeout(WAIT, queue.acquire()).await.map_err(busy)?.map_err(|e| ApiError::internal("hashing queue", e))
+}
+
+/// Runs one password or code check: counted against the limits, and in turn for its cost. `account` is the one the check
+/// is about, if there is one. `passkey` says that a signature is checked, not a password: that costs nothing, so it never
+/// waits.
 pub async fn attempt<T: Send + 'static>(
     app: &Shared,
     parts: &Parts,
@@ -204,15 +262,25 @@ pub async fn attempt<T: Send + 'static>(
     f: impl FnOnce(&App) -> Result<T, ApiError> + Send + 'static,
 ) -> Result<T, ApiError> {
     let device = account.and_then(|account| known_device(app, account, &parts.headers));
-    // Only for a browser the user logged in with: strangers could fill the places of others.
-    let _place = account.filter(|_| device.is_some()).map(|account| Place::take(app, Queue::User(account.id.clone()))).transpose()?;
-    let who = device.map_or_else(|| Who::Ip(caller_ip(&parts.headers, &parts.extensions)), Who::Device);
-    let unguessable = account.is_some_and(|a| passkey || a.totp_secret.is_some());
-    crate::lock(&app.limiter).take(&who, app.now(), !unguessable)?;
-    let _one = app.hashing.acquire().await.map_err(|e| ApiError::internal("hashing queue", e))?;
-    let result = app.blocking(f).await;
+    let from = caller_ip(app, &parts.headers, &parts.extensions);
+    let logged_in = parts.extensions.get::<User>().is_some();
+    // A browser the user logged in with, or is logged in with now. Strangers could fill the places of others.
+    let known = device.is_some() || logged_in;
+    let _place = account.filter(|_| known).map(|account| Place::take(app, Queue::User(account.id.clone()))).transpose()?;
+    let who = device.map_or_else(|| Who::Ip(from), Who::Device);
+    let capped = !account.is_some_and(|a| passkey || a.totp_secret.is_some());
+    let now = app.now();
+    crate::lock(&app.limiter).take(&who, now, capped)?;
+    let run = async {
+        let _turn = if passkey { None } else { Some(turn(if known { &app.hashing } else { &app.hashing_strangers }).await?) };
+        app.blocking(f).await
+    };
+    let result = run.await;
     if !matches!(&result, Err(e) if e.counts_as_failed_attempt()) {
-        crate::lock(&app.limiter).refund(&who);
+        crate::lock(&app.limiter).refund(&who, now, capped);
+    } else if !logged_in {
+        // Its own failure is in the log of the hub and must not change the answer.
+        let _ = app.blocking(move |app| audit::login_failed(app, from)).await;
     }
     result
 }
@@ -233,7 +301,8 @@ fn check_code(secret: &[u8], code: &str, last_step: i64, now: i64) -> Result<i64
     let code: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     let step = now / 30;
     (step - 1..=step + 1)
-        .find(|s| *s > last_step && totp(secret, *s) == code)
+        // Hashed first, so the time does not tell how much of the code is right.
+        .find(|s| *s > last_step && sha256(&totp(secret, *s)) == sha256(&code))
         .ok_or_else(|| ApiError::unauthorized("invalid_code", "The code is wrong or was already used. Enter the next code from your app."))
 }
 
@@ -254,11 +323,12 @@ fn base32(bytes: &[u8]) -> String {
 #[derive(Clone)]
 pub struct Account {
     id: String,
-    username: String,
+    pub username: String,
     /// None until the invitation is accepted.
     pub password_hash: Option<String>,
-    totp_secret: Option<Vec<u8>>,
-    totp_pending: Option<Vec<u8>>,
+    /// As stored: see `totp_open`.
+    totp_secret: Option<Sql>,
+    totp_pending: Option<Sql>,
     totp_last_step: i64,
 }
 
@@ -292,7 +362,7 @@ const NO_PASSWORD: &str = "$argon2id$v=19$m=19456,t=2,p=1$AAAAAAAAAAAAAAAAAAAAAA
 
 fn password_fits(hash: Option<&str>, password: &str) -> Result<bool, ApiError> {
     let hash = PasswordHash::new(hash.unwrap_or(NO_PASSWORD)).map_err(|e| ApiError::internal("stored password", e))?;
-    Ok(Argon2::default().verify_password(password.as_bytes(), &hash).is_ok())
+    Ok(argon2().verify_password(password.as_bytes(), &hash).is_ok())
 }
 
 fn check_password(account: &Account, password: &str) -> Result<(), ApiError> {
@@ -357,6 +427,8 @@ pub struct User {
     pub session: [u8; 32],
     /// The AI agent that asks for this user.
     pub connection: Option<String>,
+    /// Where the request came from, for the audit log.
+    pub address: Option<IpAddr>,
 }
 
 impl User {
@@ -371,7 +443,7 @@ impl User {
 
 pub fn user_of(conn: &Connection, session: [u8; 32]) -> rusqlite::Result<Option<User>> {
     conn.prepare_cached("SELECT u.id, u.admin FROM user_sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = ? AND s.expires_at > ?")?
-        .query_row(params![session, now()], |r| Ok(User { id: r.get(0)?, admin: r.get(1)?, session, connection: None }))
+        .query_row(params![session, now()], |r| Ok(User { id: r.get(0)?, admin: r.get(1)?, session, connection: None, address: None }))
         .optional()
 }
 
@@ -387,7 +459,8 @@ pub async fn require_session(State(app): State<Shared>, req: Request, next: Next
     };
     match user(&app, req.headers()).await {
         Ok(Some(user)) => {
-            req.extensions_mut().insert(user);
+            let address = Some(caller_ip(&app, req.headers(), req.extensions()));
+            req.extensions_mut().insert(User { address, ..user });
             next.run(req).await
         }
         Ok(None) => ApiError::unauthorized("unauthenticated", "Log in to continue.").into_response(),
@@ -465,6 +538,7 @@ pub struct Setup {
 /// The first visitor with the setup code becomes the admin. After that this path only says no.
 pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Setup>) -> Result<impl IntoResponse, ApiError> {
     let done = || ApiError::conflict("already_set_up", "Temuku is already set up. Log in instead.");
+    let from = caller_ip(&app, &parts.headers, &parts.extensions);
     let (token, hash) = attempt(&app, &parts, None, false, move |app| {
         if !no_user_yet(&app.conn())? {
             return Err(done());
@@ -490,6 +564,7 @@ pub async fn setup(State(app): State<Shared>, parts: Parts, Body(body): Body<Set
         if let Err(e) = fs::remove_file(app.config.data_dir.join(SETUP_CODE_FILE)) {
             eprintln!("remove the setup code: {e}");
         }
+        audit::record(&conn, &first, &username, Some(from), "made the first account", app.now())?;
         Ok((new_session(&conn, &first, &hash)?.ok_or_else(done)?, hash))
     })
     .await?;
@@ -513,18 +588,21 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Log
         })
         .await?;
     let found = account.clone();
+    let from = caller_ip(&app, &parts.headers, &parts.extensions);
     let (token, hash) = attempt(&app, &parts, account.as_ref(), false, move |app| {
         let wrong = || ApiError::unauthorized("invalid_login", "The username or the password is wrong. Try again.");
         let fits = password_fits(found.as_ref().and_then(|a| a.password_hash.as_deref()), &body.password)?;
-        let (Some(Account { id, password_hash: Some(hash), totp_secret, .. }), true) = (found, fits) else { return Err(wrong()) };
+        let (Some(Account { id, username, password_hash: Some(hash), totp_secret, .. }), true) = (found, fits) else { return Err(wrong()) };
         let conn = app.conn();
-        if let Some(secret) = &totp_secret {
+        if let Some(stored) = &totp_secret {
             let Some(code) = body.code.filter(|c| !c.trim().is_empty()) else {
                 return Err(ApiError::unauthorized("totp_required", "Enter the code from your authenticator app."));
             };
-            use_code(&conn, &id, secret, &code)?;
+            use_code(&conn, &id, &totp_open(app, &conn, &id, SECRET, stored)?, &code)?;
         }
-        Ok((new_session(&conn, &id, &hash)?.ok_or_else(wrong)?, hash))
+        let token = new_session(&conn, &id, &hash)?.ok_or_else(wrong)?;
+        audit::record(&conn, &id, &username, Some(from), "logged in with a password", app.now())?;
+        Ok((token, hash))
     })
     .await?;
     Ok(logged_in(&app, &token, &hash))
@@ -573,6 +651,7 @@ pub async fn change_password(
             return Err(ApiError::conflict("password_changed", "The password was changed at the same time. Log in again."));
         }
         tx.execute("DELETE FROM user_sessions WHERE user_id = ? AND token_hash <> ?", params![user.id, user.session])?;
+        audit::note(&tx, &user, "changed the own password, which ended the other sessions", app.now())?;
         tx.commit()?;
         app.access_changed();
         Ok(hash)
@@ -621,7 +700,8 @@ pub struct Accept {
     password: String,
 }
 
-pub async fn accept_link(State(app): State<Shared>, Body(body): Body<Accept>) -> Result<impl IntoResponse, ApiError> {
+pub async fn accept_link(State(app): State<Shared>, parts: Parts, Body(body): Body<Accept>) -> Result<impl IntoResponse, ApiError> {
+    let from = caller_ip(&app, &parts.headers, &parts.extensions);
     // Outside the attempt limits, so that strangers who use them up cannot block invitations. The token is the
     // protection, and it is checked before anything costly.
     let found = {
@@ -629,7 +709,7 @@ pub async fn accept_link(State(app): State<Shared>, Body(body): Body<Accept>) ->
         app.blocking(move |app| linked(&app.conn(), &token, app.now())).await?
     };
     let _place = Place::take(&app, Queue::User(found.id.clone()))?;
-    let _one = app.hashing.acquire().await.map_err(|e| ApiError::internal("hashing queue", e))?;
+    let _turn = turn(&app.hashing).await?;
     let (token, hash) = app
         .blocking(move |app| {
             let hash = hash_password(&body.password)?;
@@ -642,6 +722,9 @@ pub async fn accept_link(State(app): State<Shared>, Body(body): Body<Accept>) ->
                 tx.execute("UPDATE users SET username = ?, email = ? WHERE id = ?", params![username, email, account.id]).map_err(users::constraint)?;
             }
             let apps = set_password(&tx, &account.id, &hash, app.now())?;
+            let name: String = tx.query_row("SELECT username FROM users WHERE id = ?", [&account.id], |r| r.get(0))?;
+            let what = if account.password_hash.is_some() { "set a new password with a reset link" } else { "accepted the invitation" };
+            audit::record(&tx, &account.id, &name, Some(from), what, app.now())?;
             let token = new_session(&tx, &account.id, &hash)?.ok_or_else(bad_link)?;
             tx.commit()?;
             connections::ended(app, &conn, &apps)?;
@@ -671,6 +754,37 @@ fn set_password(conn: &Connection, user: &str, hash: &str, now: i64) -> rusqlite
 
 // ---- two-factor login
 
+const SECRET: &str = "totp_secret";
+const PENDING: &str = "totp_pending";
+
+fn totp_place(user: &str, column: &str) -> String {
+    format!("users/{user}/{column}")
+}
+
+/// The secret in one of the two columns: sealed, or the hex of one from before 1.5.0.
+fn totp_open(app: &App, conn: &Connection, user: &str, column: &str, stored: &Sql) -> Result<Vec<u8>, ApiError> {
+    match stored {
+        Sql::Blob(sealed) => vault::open(app, conn, &totp_place(user, column), sealed),
+        Sql::Text(hex) => vault::decode_hex(hex).ok_or_else(|| ApiError::internal("two-factor secret", "it is damaged")),
+        _ => Err(ApiError::internal("two-factor secret", "it is neither sealed nor text")),
+    }
+}
+
+/// Seals what an older hub stored as it is.
+pub fn seal_totp(app: &App) -> Result<(), ApiError> {
+    let mut conn = app.conn();
+    let tx = conn.transaction()?;
+    for column in [SECRET, PENDING] {
+        let old: Vec<(String, Sql)> =
+            tx.prepare(&format!("SELECT id, {column} FROM users WHERE typeof({column}) = 'text'"))?.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<Result<_, _>>()?;
+        for (user, stored) in old {
+            let plain = totp_open(app, &tx, &user, column, &stored)?;
+            tx.execute(&format!("UPDATE users SET {column} = ? WHERE id = ?"), params![vault::seal(app, &tx, &totp_place(&user, column), &plain)?, user])?;
+        }
+    }
+    Ok(tx.commit()?)
+}
+
 pub async fn totp_start(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<Json<serde_json::Value>, ApiError> {
     let account = own_account(&app, &user).await?;
     app.blocking(move |app| {
@@ -679,7 +793,11 @@ pub async fn totp_start(State(app): State<Shared>, Extension(user): Extension<Us
         }
         let mut secret = [0u8; 20];
         getrandom::fill(&mut secret).map_err(|e| ApiError::internal("random", e))?;
-        app.conn().execute("UPDATE users SET totp_pending = ? WHERE id = ?", params![secret, user.id])?;
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let sealed = vault::seal(app, &tx, &totp_place(&user.id, PENDING), &secret)?;
+        tx.execute("UPDATE users SET totp_pending = ? WHERE id = ?", params![sealed, user.id])?;
+        tx.commit()?;
         let secret = base32(&secret);
         let url = format!("otpauth://totp/Temuku:{}?secret={secret}&issuer=Temuku", account.username);
         Ok(Json(serde_json::json!({ "secret": secret, "otpauth_url": url })))
@@ -717,19 +835,24 @@ pub async fn totp_enable(
         if own.totp_secret.is_some() {
             return Err(already_enabled());
         }
-        let Some(secret) = own.totp_pending.clone() else {
+        let Some(pending) = own.totp_pending.clone() else {
             return Err(ApiError::conflict("totp_not_started", "Start the two-factor setup first."));
         };
         // A session left open on another computer must not lock its owner out with a phone of somebody else.
         check_password(&own, &body.password)?;
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let secret = totp_open(app, &tx, &user.id, PENDING, &pending)?;
         let step = check_code(&secret, &body.code, own.totp_last_step, now())?;
-        let done = app.conn().execute(
-            "UPDATE users SET totp_secret = ?1, totp_pending = NULL, totp_last_step = ?2 WHERE id = ?3 AND totp_pending = ?1",
-            params![secret, step, user.id],
+        let done = tx.execute(
+            "UPDATE users SET totp_secret = ?, totp_pending = NULL, totp_last_step = ? WHERE id = ? AND totp_pending = ?",
+            params![vault::seal(app, &tx, &totp_place(&user.id, SECRET), &secret)?, step, user.id, pending],
         )?;
         if done == 0 {
             return Err(ApiError::conflict("totp_not_started", "Start the two-factor setup again."));
         }
+        audit::note(&tx, &user, "turned two-step login on", app.now())?;
+        tx.commit()?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -751,13 +874,14 @@ pub async fn totp_disable(
     let account = own_account(&app, &user).await?;
     let own = account.clone();
     attempt(&app, &parts, Some(&account), false, move |app| {
-        let Some(secret) = &own.totp_secret else {
+        let Some(stored) = &own.totp_secret else {
             return Err(ApiError::conflict("totp_not_enabled", "Two-factor login is already off."));
         };
         check_password(&own, &body.password)?;
         let conn = app.conn();
-        use_code(&conn, &user.id, secret, &body.code)?;
+        use_code(&conn, &user.id, &totp_open(app, &conn, &user.id, SECRET, stored)?, &body.code)?;
         conn.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", [&user.id])?;
+        audit::note(&conn, &user, "turned two-step login off", app.now())?;
         Ok(StatusCode::NO_CONTENT)
     })
     .await
@@ -782,6 +906,7 @@ pub fn reset_password(conn: &mut Connection, username: Option<&str>, password: &
     };
     let account = account_where(&tx, "username", name)?.ok_or_else(|| ApiError::not_found("There is no user with this name."))?;
     set_password(&tx, &account.id, &hash, now())?;
+    audit::record(&tx, audit::CONSOLE, audit::CONSOLE, None, &format!("set a new password for \"{}\"", account.username), now())?;
     tx.commit()?;
     Ok(account.username)
 }
@@ -800,6 +925,10 @@ pub fn current_code(secret_base32: &str, step_offset: i64) -> String {
 mod tests {
     use super::*;
 
+    fn ip(n: usize) -> Who {
+        Who::Ip(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n as u32)))
+    }
+
     /// A cheaper or dearer hash would tell in how long the answer takes whether a user exists.
     #[test]
     fn an_unknown_user_costs_as_much_as_a_wrong_password() {
@@ -813,7 +942,6 @@ mod tests {
     #[test]
     fn a_flood_of_guesses_does_not_lock_out_passkeys_and_two_step_logins() {
         let mut limiter = Limiter::default();
-        let ip = |n: u32| Who::Ip(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + n)));
         for n in 0..GLOBAL {
             limiter.take(&ip(n), 0, true).ok().unwrap();
         }
@@ -823,6 +951,36 @@ mod tests {
             limiter.take(&ip(GLOBAL + 1), 0, false).ok().unwrap();
         }
         assert!(limiter.take(&ip(GLOBAL + 1), 0, false).is_err(), "the limit per address still holds");
+    }
+
+    #[test]
+    fn failures_count_for_15_minutes_and_not_until_the_next_quarter_of_an_hour() {
+        let mut limiter = Limiter::default();
+        let at = |t: i64, limiter: &mut Limiter| limiter.take(&ip(1), t, true).is_ok();
+        assert!((0..PER_IP).all(|_| at(WINDOW - 1, &mut limiter)));
+        for t in [WINDOW - 1, WINDOW + 1, 2 * WINDOW - 2] {
+            assert!(!at(t, &mut limiter), "{t}");
+        }
+        assert!(at(2 * WINDOW - 1, &mut limiter));
+        // A right one that ran for a second gives back its own place, not that of a guess after it.
+        let mut limiter = Limiter::default();
+        assert!(at(5, &mut limiter) && at(6, &mut limiter));
+        limiter.refund(&ip(1), 5, true);
+        assert_eq!((&limiter.failed[&ip(1)], &limiter.total), (&vec![6], &vec![6]));
+        limiter.refund(&ip(1), 6, true);
+        assert!(limiter.failed.is_empty() && limiter.total.is_empty());
+        // The clock was an hour ahead.
+        assert!((0..PER_IP).all(|_| at(3600, &mut limiter)) && at(0, &mut limiter));
+    }
+
+    #[test]
+    fn many_addresses_do_not_fill_the_memory() {
+        let mut limiter = Limiter::default();
+        for n in 0..3 * MAX_WHO {
+            limiter.take(&ip(n), n as i64 / 100, false).ok().unwrap();
+            assert!(limiter.failed.len() <= MAX_WHO);
+        }
+        assert!(limiter.failed.contains_key(&ip(3 * MAX_WHO - 1)) && !limiter.failed.contains_key(&ip(0)), "the oldest go first");
     }
 
     #[test]
@@ -841,8 +999,10 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert("x-forwarded-for", "1.1.1.1, 2.2.2.2".parse().unwrap());
         let ip = |s: &str| Some(s.parse::<IpAddr>().unwrap());
-        assert_eq!(client_ip(ip("172.18.0.2"), &h), ip("2.2.2.2").unwrap());
-        assert_eq!(client_ip(ip("9.9.9.9"), &h), ip("9.9.9.9").unwrap());
-        assert_eq!(client_ip(ip("2001:db8::5"), &h), ip("2001:db8::").unwrap());
+        assert_eq!(client_ip(true, ip("172.18.0.2"), &h), ip("2.2.2.2").unwrap());
+        assert_eq!(client_ip(true, ip("9.9.9.9"), &h), ip("9.9.9.9").unwrap());
+        assert_eq!(client_ip(true, ip("2001:db8::5"), &h), ip("2001:db8::").unwrap());
+        // Docker's gateway in front of a hub that nobody put a proxy before.
+        assert_eq!(client_ip(false, ip("172.18.0.1"), &h), ip("172.18.0.1").unwrap());
     }
 }

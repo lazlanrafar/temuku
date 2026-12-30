@@ -146,6 +146,7 @@ pub async fn created(State(app): State<Shared>, Extension(user): Extension<User>
         )?;
         let by = deploy::actor(&tx, &user)?;
         backups::tell(&tx, &by, &format!("the GitHub App {slug} was made"), app.now())?;
+        crate::audit::note(&tx, &user, "made the GitHub App of the backups", app.now())?;
         tx.commit()?;
         Ok(Json(json!({ "install_url": format!("{GITHUB}/apps/{slug}/installations/new") })))
     })
@@ -236,6 +237,7 @@ pub async fn disconnect(State(app): State<Shared>, Extension(user): Extension<Us
         tx.execute("UPDATE settings SET backup_app_id = NULL, backup_app_slug = '', backup_app_org = '', backup_app_key = NULL, backup_installation = NULL", [])?;
         let by = deploy::actor(&tx, &user)?;
         backups::tell(&tx, &by, &format!("the GitHub App {slug} was disconnected"), app.now())?;
+        crate::audit::note(&tx, &user, "disconnected the GitHub App of the backups", app.now())?;
         tx.commit()?;
         let page = match org.as_str() {
             "" => format!("{GITHUB}/settings/apps/{slug}"),

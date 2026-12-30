@@ -305,12 +305,6 @@ fn event(conn: &Connection, id: &str) -> rusqlite::Result<String> {
     Ok(json!({ "id": id, "open": open }).to_string())
 }
 
-/// For a browser that missed events.
-pub fn latest(conn: &Connection) -> rusqlite::Result<Option<String>> {
-    let last: Option<String> = conn.query_row("SELECT id FROM proposals ORDER BY created_at DESC, rowid DESC LIMIT 1", [], |r| r.get(0)).optional()?;
-    last.map(|id| event(conn, &id)).transpose()
-}
-
 // ---- routes, all for admins
 
 #[derive(Serialize)]
