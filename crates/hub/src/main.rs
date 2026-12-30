@@ -24,6 +24,7 @@ mod monitor;
 mod notify;
 mod oauth;
 mod passkey;
+mod project_file;
 mod projects;
 mod projects_api;
 mod proposals;

@@ -428,6 +428,7 @@ async fn foreign_projects_look_like_missing_ones() {
             p if p.ends_with("/apps") => json!({ "name": "x", "image": "ghcr.io/acme/x" }),
             p if p.ends_with("/externals") => json!({ "name": "x", "icon": "redis" }),
             p if p.ends_with("/layout") => json!({ "services": [] }),
+            p if p.ends_with("/file") => json!({ "temuku": 1, "name": "x" }),
             p if p.ends_with("/apply") || p.ends_with("/discard") => json!({}),
             p if p.ends_with("/env") || p.ends_with("/shared") => json!({ "set": { "A": "1" } }),
             _ => json!({ "name": "x" }),
