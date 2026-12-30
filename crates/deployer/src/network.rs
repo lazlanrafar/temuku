@@ -151,6 +151,10 @@ impl Deployer {
             let proxy: Vec<&str> = self.proxy(&all).iter().map(|c| c.id.as_str()).collect();
             for net in unused {
                 let on: Vec<&Listed> = all.iter().filter(|c| c.on(net)).collect();
+                // A scheduled job of the version before may still run and need it. The next deploy or start looks again.
+                if on.iter().any(|c| c.made_by_us() && c.label(docker::JOB).is_some_and(|j| j.contains(crate::cron::LABEL))) {
+                    continue;
+                }
                 if on.iter().all(|c| c.made_by_us() || proxy.contains(&c.id.as_str())) {
                     on.iter().try_for_each(|c| docker::disconnect(net, &c.id))?;
                     docker::remove_network(net)?;
@@ -270,6 +274,22 @@ mod tests {
         left.sort();
         assert_eq!(left, ["temuku-net-infra", "temuku-net-q1"]);
         assert_eq!(on(&fake, "theirs"), ["temuku-net-q1"]);
+    }
+
+    #[test]
+    fn a_network_stays_while_a_scheduled_job_runs_on_it() {
+        let fake = Fake::start(vec![], |_| None);
+        proxy(&fake);
+        assert!(deploy(&fake, "p-web", "1", json!({ "name": "p1" }), &[]).ok);
+        let mut run = container("1-cron-nightly", "temuku-p-web-1-cron-nightly", "running", "Up");
+        run["Labels"][docker::APP] = json!("p-web");
+        run["NetworkSettings"] = json!({ "Networks": { "temuku-net-p1": { "IPAddress": "127.0.0.1" } } });
+        fake.containers.lock().unwrap().push(run);
+        assert!(deploy(&fake, "p-web", "2", Value::Null, &[]).ok);
+        assert_eq!((fake.networks.lock().unwrap().len(), on(&fake, "temuku-p-web-1-cron-nightly")), (1, vec!["temuku-net-p1".to_string()]));
+        fake.containers.lock().unwrap().retain(|c| c["Id"] != "id-1-cron-nightly");
+        fake.deployer.leave();
+        assert!(fake.networks.lock().unwrap().is_empty());
     }
 
     #[test]
