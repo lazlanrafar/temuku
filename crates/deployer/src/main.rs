@@ -12,6 +12,7 @@ mod job;
 mod live;
 mod login;
 mod logs;
+mod network;
 mod route;
 mod state;
 mod tenant;
@@ -34,6 +35,7 @@ fn start() -> Result<(), String> {
     eprintln!("temuku-deployer {VERSION} started for {url}, images: {}", if cfg.images.is_empty() { "none".into() } else { cfg.images.join(", ") });
     let deployer = Arc::new(job::Deployer::new(cfg, hub));
     deployer.recover();
+    deployer.watch_networks();
     deployer.schedule();
     deployer.watch_domains();
     deployer.watch_health();

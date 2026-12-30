@@ -410,8 +410,8 @@ pub struct Network {
     /// The app belongs to a shared project: it joins the networks of all projects, also of later ones.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
-    /// Apps whose running containers join the network now, because they may still be on the old one: the others of the
-    /// project and the services of shared projects. Not part of what makes a version new.
+    /// Apps that join the network while they are not on it, without a restart: the others of the project, which may still
+    /// be on the old one, and the services of shared projects. Not part of what makes a version new.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub guests: Vec<String>,
 }
@@ -425,6 +425,11 @@ pub struct RateLimit {
 }
 
 impl Spec {
+    /// Without the guests of its network, which change while the app stays the same.
+    pub fn without_guests(&self) -> Spec {
+        Spec { network: self.network.as_ref().map(|n| Network { guests: vec![], ..n.clone() }), ..self.clone() }
+    }
+
     /// Whether it needs a deployer of 1.5.0 or later.
     pub fn uses_fields_of_1_5(&self) -> bool {
         self.network.is_some() || self.maintenance || self.rate_limit.is_some()
@@ -788,6 +793,11 @@ pub mod check {
     /// A job: a CUID2 (`k3x...`, 24 of a-z and 0-9) or the number of an older hub.
     pub fn job(s: &str) -> bool {
         (1..=32).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    }
+
+    /// The id of a project, and at most as many guests as a server has apps.
+    pub fn network(n: &super::Network) -> bool {
+        job(&n.name) && n.guests.len() <= 100 && n.guests.iter().all(|g| name(g))
     }
 
     /// `shop-api`: 1 to 40 of a-z, 0-9 and inner dashes.

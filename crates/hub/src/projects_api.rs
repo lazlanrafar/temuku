@@ -62,6 +62,7 @@ pub struct Name {
 pub struct Edit {
     name: Option<String>,
     is_shared: Option<bool>,
+    isolated: Option<bool>,
 }
 
 pub async fn update(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Edit>) -> Result<Json<View>, ApiError> {
@@ -78,6 +79,12 @@ pub async fn update(State(app): State<Shared>, Extension(user): Extension<User>,
             let what = if shared { "project shared with the other projects of its server" } else { "project no longer shared" };
             deploy::note(&tx, &project.server_id, Some(&project.name), &by, what, app.now())?;
             different = projects::refresh(app, &tx, &project.id)?;
+        }
+        if let Some(isolated) = body.isolated.filter(|isolated| *isolated != project.isolated) {
+            projects::set_isolated(&tx, &project.id, isolated)?;
+            let what = if isolated { "project set to a network of its own" } else { "project set to the network that projects share" };
+            deploy::note(&tx, &project.server_id, Some(&project.name), &by, what, app.now())?;
+            different.extend(projects::refresh(app, &tx, &project.id)?);
         }
         if let Some(name) = body.name.as_deref().map(str::trim).filter(|name| *name != project.name) {
             projects::set_title(app, &tx, &project, name)?;

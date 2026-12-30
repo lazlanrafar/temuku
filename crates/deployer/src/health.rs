@@ -4,6 +4,7 @@ use crate::{
     cron::now,
     docker,
     job::{lock, Deployer},
+    network,
     route,
     state::{self, Folder, Version},
     web,
@@ -150,7 +151,7 @@ impl Deployer {
         if c.state.paused {
             return;
         }
-        let answer = version.health.as_ref().map(|(port, path)| ask(c.address(), *port, path, &version.domains));
+        let answer = version.health.as_ref().map(|(port, path)| ask(c.address(&network::of(&self.cfg, version.network.as_ref())), *port, path, &version.domains));
         // A job that began meanwhile may be why there was no answer.
         if self.at_rest(app).is_none_or(|v| v.job != version.job) {
             return;
@@ -274,8 +275,7 @@ mod tests {
         let on = |name: &str, job: &str| {
             let mut c = container(job, &format!("temuku-{name}-{job}"), "running", "Up");
             c["Labels"][docker::APP] = json!(name);
-            // On a network of its own, not that of the settings.
-            c["Inspect"] = json!({ "NetworkSettings": { "Networks": { "temuku-net-x": { "IPAddress": "127.0.0.1", "DNSNames": null } } } });
+            c["NetworkSettings"] = json!({ "Networks": { "temuku-net-x": { "IPAddress": "127.0.0.1", "DNSNames": null } } });
             c
         };
         let names = ["hangs", "bad", "good", "busy", "old"];
@@ -284,7 +284,7 @@ mod tests {
         let ports = [app(None), app(Some(502)), app(Some(302)), app(Some(502)), app(Some(502))];
         for (i, name) in names.iter().enumerate() {
             let health = (*name != "old").then(|| (ports[i], "/health".to_string()));
-            let version = Version { job: i.to_string().as_str().into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![], health };
+            let version = Version { job: i.to_string().as_str().into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![], health, network: Some(serde_json::from_value(json!({ "name": "x" })).unwrap()) };
             Folder::lock(&d.cfg.state, name).unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
         }
         let _job = Folder::lock(&d.cfg.state, "busy").unwrap();

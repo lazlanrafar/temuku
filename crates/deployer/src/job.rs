@@ -7,7 +7,7 @@ use crate::{
     health::{self, Health},
     docker::{self, Create, Endpoint, HostConfig, LogConfig, LogLimits, Mount, Networking, RestartPolicy},
     live::Outbox,
-    login, route,
+    login, network, route,
     state::{self, Folder, Next, State, Version},
     web,
 };
@@ -49,6 +49,8 @@ pub struct Deployer {
     pulls: (Mutex<usize>, Condvar),
     /// One switch at a time, so that two apps cannot take the same domain at the same moment.
     switch: Mutex<()>,
+    /// One at a time changes who is on which network.
+    pub(crate) networks: Mutex<()>,
     pub cron: Cron,
     /// One cleanup at a time, and few questions about Docker.
     pub cleaning: Mutex<()>,
@@ -86,7 +88,7 @@ fn text(e: docker::Error) -> String {
 
 impl Deployer {
     pub fn new(cfg: Config, hub: Outbox) -> Self {
-        Self { cfg, hub, running: Mutex::default(), pulls: Default::default(), switch: Mutex::default(), cron: Cron::default(), cleaning: Mutex::default(), asks: AtomicUsize::new(0), backing: Mutex::default(), domains: Domains::default(), health: Health::default() }
+        Self { cfg, hub, running: Mutex::default(), pulls: Default::default(), switch: Mutex::default(), networks: Mutex::default(), cron: Cron::default(), cleaning: Mutex::default(), asks: AtomicUsize::new(0), backing: Mutex::default(), domains: Domains::default(), health: Health::default() }
     }
 
     /// Finishes or undoes what a crash or a reboot left, while the connection to the hub is already up.
@@ -106,6 +108,7 @@ impl Deployer {
                 if let Ok(folder) = Folder::lock(&d.cfg.state, &app) {
                     if let Ok(mut state) = folder.load() {
                         d.settle(&folder, &mut state, &app);
+                        d.leave();
                     }
                 }
                 if let Some(job) = mine {
@@ -147,7 +150,7 @@ impl Deployer {
         }
     }
 
-    fn work(&self, job: &Job, app: &str, action: Action) {
+    pub(crate) fn work(&self, job: &Job, app: &str, action: Action) {
         let opened = Folder::lock(&self.cfg.state, app).and_then(|f| f.load().map(|s| (f, s)));
         let (folder, mut state) = match opened {
             Ok(both) => both,
@@ -165,11 +168,15 @@ impl Deployer {
             return self.hub.send(&FromDeployer::Done(failed(job, "This job number was used before. Deploy again.")));
         }
         let result = match action {
-            Action::Deploy(spec) => return self.deploy(&folder, &mut state, job, app, &spec),
+            Action::Deploy(spec) => {
+                self.deploy(&folder, &mut state, job, app, &spec);
+                return self.leave();
+            }
             Action::Remove { data } => self.remove(&folder, &mut state, job, app, data),
             other => self.control(&state, job, app, other),
         };
         self.finish(&folder, &mut state, result.unwrap_or_else(|why| failed(job, &why)));
+        self.leave();
     }
 
     /// Stored first, then sent.
@@ -221,8 +228,9 @@ impl Deployer {
         let cfg = &self.cfg;
         allowed(cfg, app, spec)?;
         self.domains_free(app, spec)?;
-        if state.current.is_none() {
-            name_free(cfg, app)?;
+        let net = network::of(cfg, spec.network.as_ref());
+        if state.current.as_ref().is_none_or(|c| network::of(cfg, c.network.as_ref()) != net) {
+            name_free(app, &net)?;
         }
 
         self.step(folder, state, job, Step::Pulling)?;
@@ -254,6 +262,7 @@ impl Deployer {
             restart: spec.restart,
             cron: spec.cron.clone(),
             health: spec.port.zip(spec.health_path.clone()),
+            network: spec.network.clone(),
         };
         let current = match &state.current {
             Some(c) => docker::find(app, &c.job).map_err(text)?,
@@ -269,8 +278,9 @@ impl Deployer {
             None => false,
         };
         if let Some(c) = state.current.as_mut().filter(|_| same.is_some() && (up || rerouted)) {
-            // Nothing to replace, but a domain may lead here by now, and the scheduled jobs are not part of the container.
-            (c.cron, c.health) = (version.cron, version.health);
+            // Nothing to replace, but a domain may lead here by now, and the scheduled jobs and who joins its network are not
+            // part of the container.
+            (c.cron, c.health, c.network) = (version.cron, version.health, version.network);
             let c = c.clone();
             let mut warnings = self.certificates(state, app, &c, spec);
             if !up {
@@ -282,6 +292,15 @@ impl Deployer {
         let single = version.single || state.current.as_ref().is_some_and(|c| c.single);
         state.next = Some(Next { version: version.clone(), step: Step::Starting, stopped_current: single && runs, drain_secs: spec.drain_secs });
         self.step(folder, state, job, Step::Starting)?;
+        // Before the new version starts, so that it and the others find each other from the first moment.
+        let attached = self.attach(Some(&net)).or_else(|_| {
+            // Another app of the project can be in the middle of its own deploy.
+            sleep(AGAIN);
+            self.attach(Some(&net))
+        });
+        if !attached? && !spec.domains.is_empty() {
+            return Err("The proxy was not found, so nobody could reach the new version. Start Traefik, or set TEMUKU_TRAEFIK in /etc/temuku/deployer.env to the name of its container and restart the deployer.".into());
+        }
         let mounts = self.mounts(folder, app, job, spec)?;
         if let Some(leftover) = docker::find(app, job).map_err(text)? {
             docker::remove(&leftover.id).map_err(text)?;
@@ -297,11 +316,11 @@ impl Deployer {
             docker::stop(&c.id, state.current.as_ref().map_or(30, |c| c.stop_secs)).map_err(text)?;
         }
         let name = route::container(app, job, false);
-        docker::create(&name, &self.container(app, &version, spec, mounts)).map_err(text)?;
+        self.make(&name, app, &version, &self.container(app, &version, spec, mounts)).map_err(text)?;
         docker::start(&name).map_err(|e| format!("The new version does not start. {e}."))?;
 
         self.step(folder, state, job, Step::Checking)?;
-        self.healthy(&name, spec).inspect_err(|_| keep_log(folder, &name)).map_err(|why| {
+        self.healthy(&name, &net, spec).inspect_err(|_| keep_log(folder, &name)).map_err(|why| {
             format!("{why} The end of its log is in {} on the server.", folder.path.join("failed.log").display())
         })?;
         if !spec.after_start.is_empty() {
@@ -610,9 +629,11 @@ impl Deployer {
     }
 
     /// A container of a version, without a command or env. `alias`: others on the network reach it by the name of the app.
-    pub fn create(&self, app: &str, job: &str, version: &Version, host_config: HostConfig, alias: bool) -> Create {
+    pub fn create(&self, app: &str, job: &str, version: &Version, mut host_config: HostConfig, alias: bool) -> Create {
+        host_config.network_mode = network::of(&self.cfg, version.network.as_ref());
         let labels = [(docker::APP, app), (docker::JOB, job), (docker::MANAGED, "true"), ("traefik.enable", "false")];
         let aliases = if alias { vec![app.into()] } else { vec![] };
+        let networking_config = Networking { endpoints_config: BTreeMap::from([(host_config.network_mode.clone(), Endpoint { aliases })]) };
         Create {
             image: format!("{}@{}", version.image, version.digest),
             cmd: vec![],
@@ -621,7 +642,7 @@ impl Deployer {
             stop_timeout: version.stop_secs,
             healthcheck: None,
             host_config,
-            networking_config: Networking { endpoints_config: BTreeMap::from([(self.cfg.network.clone(), Endpoint { aliases })]) },
+            networking_config,
         }
     }
 
@@ -652,7 +673,7 @@ impl Deployer {
         create.networking_config.endpoints_config.values_mut().for_each(|e| e.aliases.clear());
         remove_pre(app, &version.job).map_err(text)?;
         let (limit, started) = (Duration::from_secs(spec.health_secs.into()), Instant::now());
-        let ran = docker::create(&name, &create).and_then(|()| docker::start(&name)).and_then(|()| docker::wait(&name, limit));
+        let ran = self.make(&name, app, version, &create).and_then(|()| docker::start(&name)).and_then(|()| docker::wait(&name, limit));
         let result = match ran {
             Ok(0) => Ok(()),
             Ok(code) => Err(format!("The pre-deploy command ended with exit code {code}")),
@@ -669,7 +690,7 @@ impl Deployer {
         result
     }
 
-    fn healthy(&self, name: &str, spec: &Spec) -> Result<(), String> {
+    fn healthy(&self, name: &str, net: &str, spec: &Spec) -> Result<(), String> {
         let until = Instant::now() + Duration::from_secs(spec.health_secs as u64);
         let (mut started, mut since, mut good, mut code) = (String::new(), Instant::now(), 0, String::new());
         let mut last = "it did not start".to_string();
@@ -694,7 +715,7 @@ impl Deployer {
                 (started, since, good) = (c.state.started_at.clone(), Instant::now(), 0);
             }
             let up = |secs| since.elapsed() >= Duration::from_secs(secs);
-            let address = c.address();
+            let address = c.address(net);
             let running = c.state.running && !c.state.restarting;
             let ready = match (spec.port, &spec.health_path, &c.state.health) {
                 _ if !running => {
@@ -791,13 +812,13 @@ impl Deployer {
 
     pub fn apps(&self) -> Vec<AppState> {
         let containers = docker::ours();
-        let status = |app: &str, v: &Version| {
+        let status = |app: &str, version: &Version| {
             let Ok(all) = &containers else { return (AppStatus::Unknown, None, None) };
-            let found = all.iter().find(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&v.job));
-            let address = found.filter(|c| c.state == "running").and_then(|c| c.address(&self.cfg.network));
+            let found = all.iter().find(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&*version.job));
+            let address = found.filter(|c| c.state == "running").and_then(|c| c.address(&network::of(&self.cfg, version.network.as_ref())));
             match found {
                 // With a health path only its answers count, as in a deploy.
-                Some(c) if c.state == "restarting" || v.health.is_none() && c.status.contains("(unhealthy)") => (AppStatus::Failing, None, address),
+                Some(c) if c.state == "restarting" || version.health.is_none() && c.status.contains("(unhealthy)") => (AppStatus::Failing, None, address),
                 // Paused for a moment, by a backup of its volumes.
                 Some(c) if c.state == "running" || c.state == "paused" => (AppStatus::Running, None, address),
                 // "Exited (1) 5 minutes ago", also after Docker gave up restarting it.
@@ -923,20 +944,21 @@ fn keep_log(folder: &Folder, name: &str) {
 
 /// Tag and digest are compared on their own. A new Rust version may hash differently: that costs one needless deploy.
 fn fingerprint(spec: &Spec) -> u64 {
-    // Scheduled jobs run beside the container and the limits are in its route, so changing them replaces nothing.
-    let same = Spec { tag: String::new(), digest: None, cron: vec![], maintenance: false, rate_limit: None, ..spec.clone() };
+    // Scheduled jobs run beside the container, guests join its network and the limits are in its route, so changing them
+    // replaces nothing.
+    let same = Spec { tag: String::new(), digest: None, cron: vec![], maintenance: false, rate_limit: None, ..spec.without_guests() };
     let mut h = DefaultHasher::new();
     serde_json::to_vec(&same).unwrap_or_default().hash(&mut h);
     h.finish()
 }
 
-/// Nobody else on the shared network may already answer to the name of the app, or requests of others would end up here.
-fn name_free(cfg: &Config, app: &str) -> Result<(), String> {
+/// Nobody else on the network may already answer to the name of the app, or requests of others would end up here.
+fn name_free(app: &str, network: &str) -> Result<(), String> {
     for c in docker::list().map_err(text)?.iter().filter(|c| !c.made_by_us()) {
         let Some(full) = docker::inspect(&c.id).map_err(text)? else { continue };
-        let names = full.network_settings.networks.and_then(|mut n| n.remove(&cfg.network)).and_then(|n| n.names).unwrap_or_default();
+        let names = full.network_settings.networks.and_then(|mut n| n.remove(network)).and_then(|n| n.names).unwrap_or_default();
         if names.iter().any(|n| n == app) || c.name() == app {
-            return Err(format!("The container {} already uses the name {app} on the network {}. Choose another name.", c.name(), cfg.network));
+            return Err(format!("The container {} already uses the name {app} on the network {network}. Choose another name.", c.name()));
         }
     }
     Ok(())
@@ -993,6 +1015,9 @@ fn allowed(cfg: &Config, app: &str, s: &Spec) -> Result<(), String> {
     }
     if ![&s.pre_deploy, &s.command, &s.health_cmd, &s.after_start].iter().all(|c| check::command(c)) || !check::restart(s.restart) {
         return no("A command or the restart policy");
+    }
+    if !s.network.as_ref().is_none_or(check::network) {
+        return no("The network of the project");
     }
     if !check::cron(&s.cron) {
         return no("A scheduled job");
@@ -1078,6 +1103,8 @@ mod tests {
             ("pre_deploy", json!(vec!["a"; 51])),
             ("restart", json!({ "policy": "on_failure", "retries": 0 })),
             ("restart", json!({ "policy": "on_failure", "retries": 1000 })),
+            ("network", json!({ "name": "../x" })),
+            ("network", json!({ "name": "p1", "guests": ["a b"] })),
             ("cron", json!([{ "name": "../x", "schedule": "* * * * *", "command": ["x"], "limit_secs": 60 }])),
             ("cron", json!([{ "name": "x", "schedule": "* * * * * *", "command": ["x"], "limit_secs": 60 }])),
             ("cron", json!([{ "name": "x", "schedule": "* * * * *", "command": [], "limit_secs": 60 }])),
@@ -1093,7 +1120,7 @@ mod tests {
     fn the_container_is_closed_by_default_and_unchanged_specs_are_seen() {
         let d = Deployer::new(config(&[]).unwrap(), Outbox::new().unwrap());
         let s = spec(&[("memory_mb", json!(64)), ("milli_cpus", json!(500))]);
-        let version = Version { job: "7".into(), image: s.image.clone(), tag: s.tag.clone(), digest: "sha256:0".into(), spec: 0, stop_secs: 30, single: true, domains: vec![], restart: Restart::Always, cron: vec![], health: None };
+        let version = Version { job: "7".into(), image: s.image.clone(), tag: s.tag.clone(), digest: "sha256:0".into(), spec: 0, stop_secs: 30, single: true, domains: vec![], restart: Restart::Always, cron: vec![], network: None, health: None };
         let v = serde_json::to_value(d.container("shop", &version, &s, vec![])).unwrap();
         let h = &v["HostConfig"];
         assert_eq!((&v["Image"], &h["CapDrop"], &h["SecurityOpt"]), (&json!("ghcr.io/acme/shop@sha256:0"), &json!(["ALL"]), &json!(["no-new-privileges"])));
@@ -1121,7 +1148,7 @@ mod tests {
 
     fn second_with(fake: &Fake, more: &[(&str, Value)]) -> JobResult {
         let d = &fake.deployer;
-        let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always, cron: vec![], health: None };
+        let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: true, domains: vec![], restart: Restart::Always, cron: vec![], network: None, health: None };
         Folder::lock(&d.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
         let digest = format!("sha256:{}", "0".repeat(64));
         let spec = spec(&[&[("tag", json!("v2")), ("digest", json!(digest)), ("domains", json!([])), ("health_path", json!(null))], more].concat());
@@ -1288,7 +1315,7 @@ mod tests {
     #[test]
     fn a_stopped_app_says_how_it_ended() {
         let fake = Fake::start(vec![container("1", "temuku-shop-1", "exited", "Exited (1) 5 seconds ago")], |_| None);
-        let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Never, cron: vec![], health: None };
+        let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Never, cron: vec![], network: None, health: None };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
         assert_eq!(fake.deployer.apps(), [AppState { app: "shop".into(), status: AppStatus::Stopped, job: Some("1".into()), exit_code: Some(1), address: None, domains: vec![], failing: None }]);
     }
@@ -1317,7 +1344,7 @@ mod tests {
         let mut busy = true;
         let fake = Fake::start(vec![], move |asked| (asked.starts_with("DELETE /images/") && std::mem::replace(&mut busy, false)).then_some("conflict"));
         let folder = Folder::lock(&fake.deployer.cfg.state, "shop").unwrap();
-        let current = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:0".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![], health: None };
+        let current = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:0".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![], network: None, health: None };
         let images = (0..6).map(|n| ("ghcr.io/acme/shop".into(), format!("sha256:{n}"))).collect();
         let mut state = State { current: Some(current), images, ..Default::default() };
         for left in [6, 5, 5] {

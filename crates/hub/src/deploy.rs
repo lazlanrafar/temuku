@@ -455,8 +455,10 @@ const NOINDEX_SINCE: &str = "1.0.1";
 const CUID_JOBS_SINCE: &str = "1.1.0";
 /// Deployers that look at domains on their own and report them.
 pub const DOMAINS_SINCE: &str = "1.3.0";
-/// Maintenance, a rate limit and a network for each project.
-const LIMITS_SINCE: &str = "1.5.0";
+
+/// The first version of the deployer that gives a project a network of its own, closes an app for maintenance and limits
+/// its requests.
+const FIELDS_OF_1_5_SINCE: &str = "1.5.0";
 
 fn takes_cuid_jobs(conn: &Connection, server: &str) -> Result<(), ApiError> {
     match older_than(conn, server, CUID_JOBS_SINCE)? {
@@ -473,8 +475,8 @@ fn fits(conn: &Connection, server: &str, spec: &Spec) -> Result<(), ApiError> {
     if spec.noindex && older_than(conn, server, NOINDEX_SINCE)? {
         return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old to hide an app from search engines. Update it with its install command, or turn that off."));
     }
-    if spec.uses_fields_of_1_5() && older_than(conn, server, LIMITS_SINCE)? {
-        return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for maintenance, a rate limit or a network of its own for a project. Update it with its install command, or turn those off."));
+    if spec.uses_fields_of_1_5() && older_than(conn, server, FIELDS_OF_1_5_SINCE)? {
+        return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old for a project with its own network, for maintenance and for a request limit. Update it with its install command, or turn those off in the settings."));
     }
     Ok(())
 }
@@ -785,7 +787,7 @@ pub fn stored(app: &App, conn: &Connection, id: &str) -> Result<Option<Stored>, 
 }
 
 /// Puts the values of this moment into a deploy of an app.
-fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
+fn build(conn: &Connection, row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
     let mut env = BTreeMap::new();
     for (key, value) in references::resolve(&loaded.scope, &row.name) {
         let value = value.map_err(|b| ApiError::conflict("broken_reference", &format!("{key} needs {}, which {}.", b.reference, b.why)))?;
@@ -825,7 +827,7 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
         health_cmd,
         after_start,
         noindex: config.noindex,
-        network: None,
+        network: projects::network(conn, row)?,
         maintenance: config.maintenance,
         rate_limit: config.rate_limit,
     };
@@ -872,7 +874,7 @@ pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag:
         return Err(managed::refused("A database that Temuku runs keeps its tag. Deploy the same tag to get the newest image of its version."));
     }
     crate::tenants::check_ready(loaded, row)?;
-    let new = build(row, loaded, tag)?;
+    let new = build(conn, row, loaded, tag)?;
     if again {
         let open: Vec<String> = conn
             .prepare_cached("SELECT id FROM deploys WHERE app_id = ? AND kind = 'deploy' AND tag = ? AND status IN ('queued', 'running') ORDER BY created_at DESC, rowid DESC")?
@@ -880,7 +882,7 @@ pub fn ask_deploy(app: &App, conn: &Connection, row: &Row, loaded: &Loaded, tag:
             .collect::<Result<_, _>>()?;
         let next = waiting(conn, &row.id)?.map(|(id, _, of)| (id, of < asker.rank()));
         for id in open {
-            let same = stored(app, conn, &id)?.is_some_and(|old| old.spec == new.spec);
+            let same = stored(app, conn, &id)?.is_some_and(|old| old.spec.without_guests() == new.spec.without_guests());
             match &next {
                 Some((next, true)) if same && *next == id => {
                     conn.execute("UPDATE deploys SET by = ?, agent = ?, connection_id = ? WHERE id = ?", params![asker.by, asker.connection.is_some(), asker.connection, id])?;
@@ -914,6 +916,8 @@ pub fn ask_rollback(app: &App, conn: &Connection, row: &Row, to: &str, asker: &A
         }
     }
     stored.spec.digest = old.digest;
+    // That of its project now, not of then: on the old one the other apps would not find it.
+    stored.spec.network = projects::network(conn, row)?;
     // Whether visitors are let in belongs to now, not to a version.
     let serves = row.current_id.as_ref().map(|id| self::stored(app, conn, id)).transpose()?.flatten();
     stored.spec.maintenance = serves.is_some_and(|s| s.spec.maintenance);

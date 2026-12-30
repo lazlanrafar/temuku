@@ -45,6 +45,13 @@ export const CRON_OUTCOME: Record<CronRun['outcome'], Look> = {
   skipped: ['Skipped', 'warn'],
 }
 export const BACKUP_OUTCOME: Record<BackupRun['outcome'], Look> = { running: ['Running', ''], ok: ['Done', 'ok'], failed: ['Failed', 'bad'] }
+/** What an entry of a backup is, by the name of its file, and by the app for one that failed before it had a file. */
+export function backupKind(d: BackupRun['databases'][number], app: Pick<DeployApp, 'managed'>): 'database' | 'volume' | 'redis' | 'roles' {
+  const asset = d.asset ?? ''
+  if (asset.endsWith('.tar.gz.age') || !app.managed) return 'volume'
+  if (asset.endsWith('.rdb.age') || app.managed === 'redis') return 'redis'
+  return /^globals\..*sql\.age$/.test(asset) ? 'roles' : 'database'
+}
 export const KINDS: Record<Deploy['kind'], string> = { deploy: 'Deploy', rollback: 'Roll back to', restart: 'Restart', stop: 'Stop', start: 'Start', remove: 'Remove' }
 const STEPS: [Deploy['step'], string][] = [
   ['pulling', 'Get the image'],
@@ -77,7 +84,8 @@ export function merge(list: Deploy[], app: DeployApp): Deploy[] {
 export const withEvent = (known: DeployApp | null | undefined, app: DeployApp): DeployApp => ({ ...app, config: app.config ?? known?.config ?? null })
 
 /** The settings as form fields. Lists are one entry per line. An empty number field holds null. */
-export type Draft = Pick<AppSettings, 'port' | 'single' | 'noindex' | 'memory_mb' | 'volumes'> & {
+export type Draft = Pick<AppSettings, 'port' | 'single' | 'noindex' | 'maintenance' | 'memory_mb' | 'volumes'> & {
+  rate: number | null; burst: number | null // rate_limit
   domains: string; blocked_paths: string; health_path: string; cpus: number | null
   health_secs: number | null; drain_secs: number | null; stop_secs: number | null
   pre_deploy: string; command: string; restart: Restart['policy']; retries: number | null
@@ -86,7 +94,7 @@ export type Draft = Pick<AppSettings, 'port' | 'single' | 'noindex' | 'memory_mb
 
 export const DEFAULTS: AppSettings = {
   port: null, domains: [], blocked_paths: [], health_path: null, health_secs: 60, single: false, drain_secs: 10, stop_secs: 30, memory_mb: null, milli_cpus: null, volumes: [],
-  pre_deploy: [], command: [], restart: { policy: 'always' }, cron: [], noindex: false,
+  pre_deploy: [], command: [], restart: { policy: 'always' }, cron: [], noindex: false, maintenance: false, rate_limit: null,
 }
 
 export function settingsOf(c: AppConfig): AppSettings {
@@ -94,8 +102,10 @@ export function settingsOf(c: AppConfig): AppSettings {
   return settings
 }
 
-export const toDraft = ({ milli_cpus, restart, ...c }: AppSettings): Draft => ({
+export const toDraft = ({ milli_cpus, restart, rate_limit, ...c }: AppSettings): Draft => ({
   ...c,
+  rate: rate_limit?.average ?? null,
+  burst: rate_limit?.burst ?? null,
   pre_deploy: c.pre_deploy.join('\n'),
   command: c.command.join('\n'),
   restart: restart.policy,
@@ -112,8 +122,12 @@ const words = (text: string) => [...new Set(text.split(/[\s,]+/).filter(Boolean)
 /** One argument per line, kept as typed: no shell splits them. */
 const args = (text: string) => text.split(/\r?\n/).filter((line) => line.trim())
 
-export const fromDraft = ({ cpus, retries, restart, ...d }: Draft): AppSettings => ({
+/** How many requests may come at once when nobody says: those of two seconds. */
+export const burstOf = (rate: number) => Math.min(20_000, rate * 2)
+
+export const fromDraft = ({ cpus, retries, restart, rate, burst, ...d }: Draft): AppSettings => ({
   ...d,
+  rate_limit: rate ? { average: rate, burst: burst ?? burstOf(rate) } : null,
   pre_deploy: args(d.pre_deploy),
   command: args(d.command),
   restart: restart === 'on_failure' ? { policy: restart, retries: retries ?? 3 } : { policy: restart },
