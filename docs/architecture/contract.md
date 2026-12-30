@@ -86,6 +86,7 @@ Browser endpoints authenticate with the `temuku_session` cookie (`HttpOnly`, `Sa
 | `POST /api/groups` (admin) | `{name, server_ids}` | `ServerGroup`; `409 name_taken` |
 | `PATCH /api/groups/{id}` (admin) | `{name?, server_ids?}` | `ServerGroup` |
 | `DELETE /api/groups/{id}` (admin) | | `204` (servers remain, group members lose access) |
+| `GET /api/audit?before=ID` (admin) | | `{id, at, by, address, what}[]`, newest first, 100 a page ([rules](#audit-log)) |
 | `GET /api/events?server=` | | SSE stream: `server` (`ServerSummary`), `live` (`Live`, 1 s updates), `server_deleted` (`{id}`) |
 
 Unknown non-`/api` paths serve `index.html` for the web app.
@@ -117,7 +118,16 @@ type BackupSettings = { set: boolean; repository: string | null
 - Invite and reset links carry a random 256-bit token in the URL fragment (`#`) so it never hits logs; only its hash is stored. Accepting a reset link ends all sessions and disables TOTP.
 - Deleting an admin, demoting them, or resetting their password invalidates all open invite/reset links across the hub.
 - Changing a viewer's role or server access immediately closes their SSE streams; browsers reload `/api/me` and `/api/servers` on reconnect.
-- Failed logins are limited to 10 per 15 minutes per IP and 100 globally. Returning browsers (`temuku_device` cookie, valid 1 year, cleared on password reset) get a dedicated bucket for that user. Passkeys, TOTP accounts, invites, and resets bypass the global cap. Unknown usernames and wrong passwords return the same response in constant time. Restarting the hub resets counters.
+- Failed logins are limited to 10 within the last 15 minutes per IP (IPv6: per /64) and 100 globally. Returning browsers (`temuku_device` cookie, valid 1 year, cleared on password reset) get a count of their own for that user. Passkeys, TOTP accounts, invites, and resets bypass the global cap. Unknown usernames and wrong passwords return the same response in constant time. Restarting the hub resets counters.
+- Passwords are checked one at a time for returning browsers, open sessions, and links, and separately one at a time for strangers. Whoever waits longer than 10 s gets `429 busy`, which is not a failed attempt. Passkeys never wait.
+- The IP comes from the last entry of `X-Forwarded-For` when the peer has a private or loopback address and a proxy is declared (`TEMUKU_BEHIND_PROXY`). Otherwise it is that of the peer.
+- Event streams are limited to 20 per login and 60 per user (`429 too_many_streams`). A browser that falls 256 events behind loses its stream, connects again, and reloads everything, as after any break.
+
+### Audit log
+
+- Holds logins, failed logins, and changes of passwords, TOTP, passkeys, invites, users, roles, groups, settings (which one, never its value), mutes, servers, agent and deployer tokens, and AI connections, downloads of the backup key, and key rotation. What happens to apps, projects, and proposals is in the activity of the server only ([deployer.md](deployer.md#hub-api)). New deployer tokens and connections are in both, because that activity goes with the server and holds no address.
+- `by` is the name at that time, `the command line` for `temuku-hub` commands, and empty for a failed login, whose typed name is never stored. `address` is an IPv4 address, an IPv6 /64, or empty.
+- Kept for 90 days. Failed logins: one entry per address in 15 minutes and 100 in 24 hours in total. Everything else: 200 in 24 hours per user. One more entry says that the rest is not listed, so nobody can fill the disk or push out older entries.
 
 ### Telemetry, alerts, and notifications
 
@@ -129,12 +139,13 @@ type BackupSettings = { set: boolean; repository: string | null
 - SSD forecast uses 3 to 14 days of hourly averages since the last drop. `disk_soon` opens at 7 days or fewer, resolves at 10 days or more, and stays suppressed while `disk` is open.
 - Alert history is kept for 90 days. Muting suppresses notifications without stopping logging; alerts still open when mute ends are sent then.
 - Disk growth compares the newest scan against the first scan of each day (up to 30 days), omitting unchanged items and folders present in only one scan.
-- Notifications deliver independently to Telegram and the webhook (10 s timeout, no redirects, private/loopback allowed for self-hosted receivers). Discord receives `{"content", "allowed_mentions": {"parse": []}}`, Slack receives `{"text"}`, and custom webhooks receive `{"event": "opened" | "resolved" | "test", "kind", "server", "subject", "message", "at"}`. Non-alert events (`deploy`, `connection`, `backup`) pace at 1 per 5 s per channel (max 50 queued per actor/app).
-- Telegram tokens, webhook URLs, and ping URLs are encrypted at rest in the database.
+- Notifications deliver independently to Telegram and the webhook (10 s timeout, no redirects, private/loopback allowed for self-hosted receivers; link-local and cloud metadata addresses refused, also when a name leads there). Discord receives `{"content", "allowed_mentions": {"parse": []}}`, Slack receives `{"text"}`, and custom webhooks receive `{"event": "opened" | "resolved" | "test", "kind", "server", "subject", "message", "at"}`. Non-alert events (`deploy`, `connection`, `backup`) pace at 1 per 5 s per channel (max 50 queued per actor/app).
+- Telegram tokens, webhook URLs, ping URLs, and TOTP secrets are encrypted at rest in the database ([key and rotation](deployer.md#encryption-key)).
 
 ### Backups, IDs, and environment
 
 - Backups encrypt with age (X25519) and upload to GitHub Releases in a private repository (requires at least one commit). On save, the hub verifies repository privacy and write permissions via `api.github.com` (10 s timeout, no redirects) without exposing GitHub error bodies. The deployer uploads managed Postgres; the hub uploads its own database and key file. See [deployer.md](deployer.md#backups).
 - Since v1.1.0, IDs are 24-character CUID2 strings (`[a-z][a-z0-9]{23}`). Existing pre-1.1.0 hubs migrate IDs in one transaction while preserving legacy numeric IDs used externally (sealed values, backup releases, running container jobs).
-- **Hub env**: `TEMUKU_LISTEN` (`0.0.0.0:8090`), `TEMUKU_DATA_DIR` (`./data`, holds `temuku.db`), `TEMUKU_PUBLIC_URL`, `TEMUKU_AGENT_DIR`.
+- **Hub env**: `TEMUKU_LISTEN` (`0.0.0.0:8090`), `TEMUKU_DATA_DIR` (`./data`, holds `temuku.db`), `TEMUKU_PUBLIC_URL`, `TEMUKU_AGENT_DIR`, `TEMUKU_KEY_FILE` (`temuku.key` in the data folder), `TEMUKU_BEHIND_PROXY` (`1` or `0`; unset: `1` when the public URL is https).
+- **Listener**: 768 connections at once (WebSockets not counted; more wait), the first request within 30 s, each later one within 150 s, headers up to 64 KB, bodies within 30 s.
 - **Agent env** (`/etc/temuku/agent.env`, `0600`): `TEMUKU_HUB` (HTTPS required unless loopback or `TEMUKU_ALLOW_HTTP=1`), `TEMUKU_TOKEN`, `TEMUKU_INTERVAL` (`10`), `TEMUKU_DISK_SCAN_HOURS` (`6`).

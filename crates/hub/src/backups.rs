@@ -3,6 +3,7 @@
 //! on Telegram and the webhook.
 use crate::{
     api::{ApiError, Body},
+    audit,
     auth::User,
     deploy,
     github_app::{self, Installation},
@@ -117,6 +118,7 @@ pub fn keep(app: &App, tx: &Connection, user: &User, repository: &str, token: Op
     let by = deploy::actor(tx, user)?;
     let through = if token.is_some() { "" } else { " through the GitHub App" };
     tell(tx, &by, &format!("they now go to the GitHub repository {repository}{through}"), app.now())?;
+    audit::note(tx, user, "changed where the backups go", app.now())?;
     Ok(())
 }
 
@@ -133,6 +135,7 @@ pub async fn key(State(app): State<Shared>, Extension(user): Extension<User>) ->
         let (by, now) = (deploy::actor(&tx, &user)?, app.now());
         tx.execute("UPDATE settings SET backup_key_read_at = ?, backup_key_read_by = ?", params![now, by])?;
         tell(&tx, &by, "the private key was downloaded", now)?;
+        audit::note(&tx, &user, "downloaded the private key of the backups", now)?;
         tx.commit()?;
         #[derive(Serialize)]
         struct Key<'a> {

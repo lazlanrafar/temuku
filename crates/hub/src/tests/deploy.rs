@@ -137,6 +137,7 @@ pub fn restarted(hub: &Hub) -> Visitor {
         public_url: hub.app.config.public_url.clone(),
         agent_dir: None,
         key_file: None,
+        behind_proxy: true,
     };
     let app = App::new(config, now()).unwrap();
     Visitor(std::mem::ManuallyDrop::new(Hub { app, cookie: hub.cookie.clone() }))

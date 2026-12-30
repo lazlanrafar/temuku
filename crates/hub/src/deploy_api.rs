@@ -64,12 +64,13 @@ pub async fn set_deployer(State(app): State<Shared>, Extension(user): Extension<
         let tx = conn.transaction()?;
         monitor::server(&tx, &id)?;
         tx.execute(
-            "INSERT INTO deployers (server_id, token_hash) VALUES (?, ?) ON CONFLICT (server_id) DO UPDATE SET token_hash = excluded.token_hash",
+            "INSERT INTO deployers (server_id, token_hash) VALUES (?, ?) ON CONFLICT (server_id) DO UPDATE SET token_hash = excluded.token_hash, seen_from = '[]'",
             params![id, auth::sha256(&token)],
         )?;
         let (by, what) = (actor(&tx, &user)?, "new deployer token");
         deploy::note(&tx, &id, None, &by, what, app.now())?;
         deploy::tell(&tx, &id, None, &by, what, "deployer", app.now())?;
+        crate::audit::note(&tx, &user, &format!("made a new deployer token for the server \"{}\"", monitor::server(&tx, &id)?.name), app.now())?;
         tx.commit()?;
         deployer::disconnect(app, &id);
         Ok(Json(Install { install_command }))
@@ -90,6 +91,7 @@ pub async fn delete_deployer(State(app): State<Shared>, Extension(user): Extensi
             let (by, what) = (actor(&tx, &user)?, "deployer removed");
             deploy::note(&tx, &id, None, &by, what, app.now())?;
             deploy::tell(&tx, &id, None, &by, what, "deployer", app.now())?;
+            crate::audit::note(&tx, &user, &format!("removed the deployer of the server \"{}\"", monitor::server(&tx, &id)?.name), app.now())?;
         }
         tx.commit()?;
         deployer::disconnect(app, &id);
@@ -459,6 +461,7 @@ pub async fn check_domains(State(app): State<Shared>, Extension(user): Extension
             return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old to check domains. Update it with its install command."));
         }
         drop(conn);
+        deployer::may_check_domains(app, &row.id)?;
         deployer::check_domains(app, &row.server_id, row.slug)
     })
     .await?;

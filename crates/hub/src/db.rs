@@ -1,6 +1,10 @@
 //! SQLite schema, rollups and retention. Times are unix seconds of the hub's clock.
 use rusqlite::{params, Connection, OpenFlags};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
 
 pub const HOUR: i64 = 3600;
 pub const DAY: i64 = 24 * HOUR;
@@ -597,10 +601,13 @@ CREATE TABLE audit (
   at INTEGER NOT NULL,
   -- The name at that time: the user may be gone later. The name that was typed for a login that failed is never stored.
   by TEXT NOT NULL,
+  -- Whose entries are counted together: the id of a user, '' for strangers. A new name gives no new count.
+  user_id TEXT NOT NULL DEFAULT '',
   address TEXT NOT NULL DEFAULT '',
   what TEXT NOT NULL
 );
 CREATE INDEX audit_at ON audit (at);
+CREATE INDEX audit_user ON audit (user_id, at);
 -- The S3 bucket for the second copy of backups. The keys are sealed. bucket_error: why the last copy failed, '' when it worked.
 ALTER TABLE settings ADD COLUMN bucket_endpoint TEXT NOT NULL DEFAULT '';
 ALTER TABLE settings ADD COLUMN bucket_region TEXT NOT NULL DEFAULT 'auto';
@@ -609,6 +616,11 @@ ALTER TABLE settings ADD COLUMN bucket_access_key BLOB;
 ALTER TABLE settings ADD COLUMN bucket_secret_key BLOB;
 ALTER TABLE settings ADD COLUMN bucket_error TEXT NOT NULL DEFAULT '';
 ALTER TABLE settings ADD COLUMN bucket_worked_at INTEGER;
+-- The addresses that a deployer with this token connected from, the newest last: a stolen token shows up as another one.
+ALTER TABLE deployers ADD COLUMN seen_from TEXT NOT NULL DEFAULT '[]';
+-- TOTP secrets are sealed: a blob is, and text is the hex of an older one that the hub seals at the start.
+UPDATE users SET totp_secret = hex(totp_secret) WHERE totp_secret IS NOT NULL;
+UPDATE users SET totp_pending = hex(totp_pending) WHERE totp_pending IS NOT NULL;
 "];
 
 /// The migration after which `cuid_ids` runs.
@@ -804,14 +816,18 @@ fn add_cuid(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 pub fn open(dir: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
-    if !dir.exists() {
-        fs::create_dir_all(dir)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    if fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+        // A folder that somebody mounted can belong to another user. The files in it are closed all the same.
+        if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+            eprintln!("Other users of this computer can look into {}, and the hub may not change that ({e}). Close it with chmod 700.", dir.display());
+        }
     }
     let path = dir.join("temuku.db");
-    let mut conn = Connection::open(&path)?;
-    // The WAL files inherit this mode. The file holds the Telegram token and the TOTP secret.
+    // Made here, because SQLite would make it readable for everybody first. The WAL files inherit this mode.
+    fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let mut conn = Connection::open(&path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -925,5 +941,6 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
     // They stay in the list for a while, so that somebody can see why an agent stopped.
     conn.execute("DELETE FROM connections WHERE coalesce(refresh_ends, expires_at) < ?", [now - 30 * DAY])?;
     conn.execute("DELETE FROM proposals WHERE status <> 'open' AND created_at < ?", [now - 90 * DAY])?;
+    crate::audit::forget_old(&conn, now)?;
     Ok(())
 }

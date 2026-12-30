@@ -93,8 +93,15 @@ fn back_up(app: &App, target: &Target, tag: &str, started: i64) -> Result<(i64, 
     let recipient: Recipient = target.recipient.parse().map_err(|_| "The public key of the backups is damaged.")?;
     let dir = &app.config.data_dir;
     let failed = |what: &str, e: &dyn std::fmt::Display| format!("The hub could not {what} ({e}).");
-    let database = nameless(dir, |path| db::copy(dir, path).map_err(io::Error::other)).map_err(|e| failed("copy its database", &e))?;
-    let key = File::open(vault::path(app)).map_err(|e| failed("read its key file", &e))?;
+    let mut key = Err(io::Error::other("not read"));
+    let database = nameless(dir, |path| {
+        db::copy(dir, path).map_err(io::Error::other)?;
+        // The one of this copy: somebody can rotate the key at any moment.
+        key = vault::file_of(&app.config, path);
+        Ok(())
+    })
+    .map_err(|e| failed("copy its database", &e))?;
+    let key = key.map_err(|e| failed("read its key file", &e))?;
     let (release, assets) = day(app, &target.repository, &target.token, tag, &format!("the hub on {}", date(started)))?;
     let at = if assets.iter().any(|(_, _, uploaded)| *uploaded) { format!(".{}", time(started)) } else { String::new() };
     let mut bytes = 0;

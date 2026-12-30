@@ -1137,7 +1137,7 @@ async fn the_hub_backs_itself_up_and_the_copy_opens_again() {
         temuku_age::decrypt(&identity, &bytes[..], &mut plain).unwrap();
         std::fs::write(dir.join(name.strip_suffix(".age").unwrap()), plain).unwrap();
     }
-    let config = Config { listen: hub.app.config.listen, data_dir: dir, public_url: hub.app.config.public_url.clone(), agent_dir: None, key_file: None };
+    let config = Config { listen: hub.app.config.listen, data_dir: dir, public_url: hub.app.config.public_url.clone(), agent_dir: None, key_file: None, behind_proxy: true };
     std::fs::remove_dir_all(&new.app.config.data_dir).unwrap();
     new.app = App::new(config, now).unwrap();
     let res = new.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await;
