@@ -53,13 +53,15 @@ export const HUB_SETTINGS: [string, string, IconName][] = [
   ['mute', 'Mute every server', 'mute'],
   ['backups', 'Backups', 'disk'],
   ['domains', 'Domains', 'network'],
+  ['activity', 'Activity', 'log'],
 ]
 /** The sections of the project settings, in the second side bar. The first one needs no ?section= in the address. */
 export const PROJECT_SETTINGS: [string, string, IconName][] = [
   ['general', 'General', 'settings'],
   ['domains', 'Domains', 'network'],
   ['shared', 'Shared variables', 'braces'],
-  ['server', 'Server', 'server'],
+  ['server', 'Server and network', 'server'],
+  ['file', 'Project file', 'log'],
   ['danger', 'Danger', 'alert'],
 ]
 
@@ -119,6 +121,7 @@ export function openAlerts(servers: ServerSummary[]): { id: string; name: string
         if (kind === 'cron') return 'A scheduled job failed'
         if (kind === 'backup') return 'A backup failed'
         if (kind === 'domain') return 'A domain does not work'
+        if (kind === 'health') return 'An app is failing'
         if (kind === 'disk_soon') return `SSD ${forecast(s)?.text.toLowerCase() ?? 'full soon'}`
         const m = meters(s).find((m) => m.key === kind)
         return m?.share ? `${m.label} ${m.share.used}% used, limit ${m.limit}%` : 'Offline'

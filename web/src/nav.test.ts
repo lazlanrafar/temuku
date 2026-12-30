@@ -1,7 +1,7 @@
 import { expect, test } from 'bun:test'
 import { byTrouble, highest, openAlerts, projectRoute, serverRoute, serviceHref, switchHref } from './nav'
 import type { DiskItem, ServerSummary } from './types'
-import { bucket, chartStart, spread, storage, tipAt, topApps } from './usage'
+import { alone, bucket, chartStart, spread, stepText, storage, tipAt, topApps } from './usage'
 
 const server = (id: string, over: Partial<ServerSummary> = {}): ServerSummary => ({
   id, name: id, status: 'online', last_seen: 1, created_at: 1, agent_version: '1', outdated: false,
@@ -46,9 +46,10 @@ test('highest meter and alerts', () => {
     'SSD 90% used, limit 85%',
     'Offline',
   ])
-  expect(openAlerts([server('a', { alerts: ['app', 'cron', 'backup', 'disk_soon'], apps_down: ['shop / api', 'blog / web'], disk_full_days: 5 })]).map((a) => a.text)).toEqual([
+  expect(openAlerts([server('a', { alerts: ['app', 'health', 'cron', 'backup', 'disk_soon'], apps_down: ['shop / api', 'blog / web'], disk_full_days: 5 })]).map((a) => a.text)).toEqual([
     'Down: shop / api',
     'Down: blog / web',
+    'An app is failing',
     'A scheduled job failed',
     'A backup failed',
     'SSD full in about 5 days',
@@ -87,4 +88,12 @@ test('a chart tooltip sits beside the point, flips at the edge and stays in the 
   expect(tipAt(250, 5, 100, 40, 300, 130)).toEqual({ left: 138, top: 0 })
   expect(tipAt(150, 120, 200, 40, 300, 130)).toEqual({ left: 50, top: 68 })
   expect(tipAt(150, 20, 200, 40, 300, 130)).toEqual({ left: 50, top: 32 })
+})
+
+test('a chart names its step and shows a value without neighbours', () => {
+  const every = (step: number, n = 4) => Array.from({ length: n }, (_, i) => ({ t: i * step }))
+  expect([every(60), every(300), every(3600), every(7200), every(60, 1), []].map(stepText)).toEqual(['minute', '5 minutes', 'hour', '2 hours', 'minute', 'minute'])
+  // A hole does not change the step.
+  expect(stepText([{ t: 0 }, { t: 600 }, { t: 660 }])).toBe('minute')
+  expect(alone([null, 3, null, 4, 5, undefined, 0])).toEqual([1, 6])
 })
