@@ -238,7 +238,7 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 
 ## Develop
 
-Run `scripts/check.sh` before pushing to lint, test, and build everything (requires Rust, bun, and Docker).
+Run `scripts/check.sh` before pushing to lint, test, and build everything (requires Rust, bun, and Docker). It also fails on a known vulnerability in a Rust or web dependency (`scripts/audit.sh`, needs the network). Set `SKIP_AUDIT=1` to work offline. An accepted advisory goes into `scripts/audit-ignore.txt` with a reason and a last day.
 
 - **Web app (`web/`)**: Run `bun install`, start mock data with `PORT=8099 bun mock.ts`, and run `bun run dev` in a second terminal. API reference: [docs/architecture/contract.md](docs/architecture/contract.md).
 - **Docs site (`site/`)**: Run `bun install` then `bun run dev`. Guide pages sync from this `README.md`, Reference pages sync from `docs/`, and landing copy lives in `site/src/content/i18n/en.json`.

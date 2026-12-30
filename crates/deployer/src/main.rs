@@ -12,6 +12,7 @@ mod job;
 mod live;
 mod login;
 mod logs;
+mod network;
 mod route;
 mod sandbox;
 mod state;
@@ -35,6 +36,7 @@ fn start() -> Result<(), String> {
     let deployer = Arc::new(job::Deployer::new(cfg, hub));
     deployer.recover_backups();
     deployer.recover();
+    deployer.watch_networks();
     deployer.schedule();
     deployer.watch_domains();
     temuku_link::stay(&url, &token, &live::DOOR, "connection to the hub", |ws, tcp| live::follow(ws, tcp, &deployer))

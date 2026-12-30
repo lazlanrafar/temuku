@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Draft } from '../../../deploy'
+  import { burstOf, type Draft } from '../../../deploy'
   import Button from '../../atoms/button.svelte'
   import Input from '../../atoms/input.svelte'
   import Textarea from '../../atoms/textarea.svelte'
@@ -15,7 +15,7 @@
 
   /** basic: what a new app needs. The rest belongs to one section of the settings each, where a field opens only when asked for. */
   /** `app`: the saved app, whose domains show what the deployer saw. */
-  let { draft = $bindable(), part, app }: { draft: Draft; part: 'basic' | 'network' | 'paths' | 'deploy' | 'scale' | 'volumes' | 'schedule'; app?: DeployApp } = $props()
+  let { draft = $bindable(), part, app }: { draft: Draft; part: 'basic' | 'network' | 'paths' | 'deploy' | 'memory' | 'cpu' | 'volumes' | 'schedule'; app?: DeployApp } = $props()
   let records = $state('')
   let timing = $state(false)
   const RESTART = { always: 'Always', on_failure: 'On failure', never: 'Never' }
@@ -57,8 +57,29 @@
       <span>Hide from search engines</span>
     </label>
   </SettingBlock>
+  <SettingBlock title="Maintenance" note="Visitors get an error page while the app keeps running. Other services still reach it.">
+    <label class="flex min-h-10 items-center gap-2.5 rounded-lg border px-3">
+      <input type="checkbox" role="switch" class="accent-primary size-4 shrink-0" bind:checked={draft.maintenance} />
+      <span>Maintenance mode</span>
+    </label>
+  </SettingBlock>
+  <SettingBlock title="Rate limit" note="For each visitor address. Requests above it get error 429.">
+    <RevealField add="Rate limit" filled={!!draft.rate}>
+      <div class="grid gap-4 sm:grid-cols-2">
+        <label class="grid content-start gap-1">
+          <span>Requests per second</span>
+          <Input type="number" min="1" max="10000" step="1" placeholder="No limit" bind:value={draft.rate} />
+        </label>
+        <label class="grid content-start gap-1">
+          <span>Burst</span>
+          <Input type="number" min="1" max="20000" step="1" placeholder={draft.rate ? String(burstOf(draft.rate)) : ''} disabled={!draft.rate} bind:value={draft.burst} />
+          {@render note('Requests that may come at once.')}
+        </label>
+      </div>
+    </RevealField>
+  </SettingBlock>
 {:else if part === 'paths'}
-  <SettingBlock title="Closed paths" note="With everything below it. Other containers on the server still reach them.">
+  <SettingBlock title="Closed paths" note="With everything below it. Other services still reach them.">
     <ListField bind:value={draft.blocked_paths} icon="lock" add="Close a path" label="New closed path" placeholder="/internal" pattern="/.*" title="Starts with /" />
   </SettingBlock>
 {:else if part === 'deploy'}
@@ -119,12 +140,14 @@
       {/if}
     </div>
   </SettingBlock>
-{:else if part === 'scale'}
-  <SettingBlock title="Memory" note="Without a limit it may take all the memory of the server.">
+{:else if part === 'memory'}
+  <SettingBlock title="Memory" note="An app that needs more is stopped and starts again. New apps get 512 MB.">
     <RevealField add="Memory limit" filled={!!draft.memory_mb}>
       <label class="flex items-center gap-2"><Input type="number" class="w-32" min="1" step="1" placeholder="512" aria-label="Memory limit in MB" bind:value={draft.memory_mb} /><span>MB</span></label>
     </RevealField>
+    {#if !draft.memory_mb}<p class="text-warn text-xs">No limit: this app can take all the memory of the server.</p>{/if}
   </SettingBlock>
+{:else if part === 'cpu'}
   <SettingBlock title="CPU" note="Cores it may use at most, for example 0.5 for half of one.">
     <RevealField add="CPU limit" filled={!!draft.cpus}>
       <label class="flex items-center gap-2"><Input type="number" class="w-32" min="0.05" step="0.05" placeholder="1" aria-label="CPU limit in cores" bind:value={draft.cpus} /><span>cores</span></label>

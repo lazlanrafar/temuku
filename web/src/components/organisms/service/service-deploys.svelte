@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte'
   import { api, message } from '../../../api'
-  import { DEPLOY_STATUS, isBusy, isVersion, KINDS, merge, steps } from '../../../deploy'
+  import { APP_STATUS, DEPLOY_STATUS, isBusy, isVersion, KINDS, merge, steps } from '../../../deploy'
   import { dateTime, duration, when } from '../../../format'
   import Button from '../../atoms/button.svelte'
   import { setQuery } from '../../../router.svelte'
@@ -69,8 +69,8 @@
 
 {#snippet card(d: Deploy)}
   {@const serves = d.id === app.current?.id}
-  {@const live = serves && app.status !== 'stopped'}
-  {@const [text, tone] = serves ? (app.status === 'stopped' ? (['Stopped', 'warn'] as const) : (['Active', 'ok'] as const)) : DEPLOY_STATUS[d.status]}
+  {@const live = serves && app.status !== 'stopped' && app.status !== 'failing'}
+  {@const [text, tone] = serves ? (live ? (['Active', 'ok'] as const) : APP_STATUS[app.status]) : DEPLOY_STATUS[d.status]}
   {@const running = d.status === 'running' || d.status === 'queued'}
   {@const progress = steps(d)}
   <!-- Older ones that went well have nothing to read. -->

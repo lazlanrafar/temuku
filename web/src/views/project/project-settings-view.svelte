@@ -10,9 +10,10 @@
   import SettingsTabs from '../../components/molecules/settings-tabs.svelte'
   import Icon from '../../components/atoms/icon.svelte'
   import ServiceVariables from '../../components/organisms/service/service-variables.svelte'
+  import ProjectTransfer from '../../components/organisms/project/project-transfer.svelte'
   import DomainTable from '../../components/organisms/domain/domain-table.svelte'
-  import { PROJECT_SETTINGS, serverHref, serviceHref } from '../../nav'
-  import { appIcon, EXTERNALS, offers } from '../../projects'
+  import { PROJECT_SETTINGS, projectHref, serverHref, serviceHref } from '../../nav'
+  import { appIcon, changeOf, EXTERNALS, offers } from '../../projects'
   import { go } from '../../router.svelte'
   import { loadProjects, store } from '../../store.svelte'
   import type { Project } from '../../types'
@@ -23,8 +24,8 @@
   const server = $derived(store.servers?.find((s) => s.id === project.server_id))
   let name = $state(untrack(() => project.name))
   let renaming = $state(false)
-  let sharing = $state(false)
-  let failed = $state('')
+  let saving = $state(false)
+  let failed = $state<{ what: 'is_shared' | 'isolated'; why: string } | null>(null)
   let deleting = $state(false)
   let typed = $state('')
 
@@ -36,18 +37,20 @@
     await loadProjects()
   }
   /** Saved as soon as it is switched; a refusal puts the switch back. */
-  async function share(box: HTMLInputElement) {
-    ;[sharing, failed] = [true, '']
+  async function toggle(what: 'is_shared' | 'isolated', box: HTMLInputElement) {
+    ;[saving, failed] = [true, null]
     try {
-      replace(await api<Project>('PATCH', path, { is_shared: box.checked }))
+      replace(await api<Project>('PATCH', path, { [what]: box.checked }))
       await loadProjects()
     } catch (e) {
-      failed = message(e)
-      box.checked = project.is_shared
+      failed = { what, why: message(e) }
+      box.checked = !!project[what]
     } finally {
-      sharing = false
+      saving = false
     }
   }
+  /** Apps that take the new network with their next deploy. */
+  const moving = $derived(project.apps.filter((a) => changeOf(a.config, 'network')).length)
   async function remove() {
     await api('DELETE', path, { name: typed })
     await loadProjects()
@@ -56,9 +59,10 @@
   const NOTES: Record<string, string> = {
     domains: 'Each domain of its services, whether it leads here and has its certificate.',
     shared: 'Every service of this project can use them, as ${shared.KEY}.',
-    server: 'A project stays on its server. Other containers there can reach its services. A shared project lends them to the other projects there.',
+    server: 'Where the project runs, and who reaches its services.',
+    file: 'Copy a project to another server, or keep its setup next to your code.',
   }
-  const BODIES: Record<string, Snippet> = { general, domains, shared, server: place, danger }
+  const BODIES: Record<string, Snippet> = { general, domains, shared, server: place, file, danger }
 </script>
 
 {#snippet general()}
@@ -84,7 +88,7 @@
   <ServiceVariables of="shared" name="shared" keys={project.shared?.keys ?? []} refs={project.shared?.refs ?? []} offers={offers(project, 'shared')} save={async (set, remove) => replace(await api<Project>('PUT', `${path}/shared`, { set, remove }))} load={() => api<{ env: Record<string, string> }>('GET', `${path}/shared/env`).then((r) => r.env)} />
 {/snippet}
 {#snippet place()}
-  <SettingBlock title="Server">
+  <SettingBlock title="Server" note="A project stays on its server.">
     <div class="flex min-h-10 items-center gap-2.5 rounded-lg border py-1 pr-1 pl-3">
       <span class="text-muted-ink"><Icon name="server" /></span>
       <span class="min-w-0 flex-1 truncate">{server?.name ?? 'Unknown server'}</span>
@@ -94,11 +98,23 @@
   <SettingBlock title="Share services" note="Other projects on {server?.name ?? 'this server'} can use them, as {'${'}{project.name}.SERVICE.KEY{'}'}. It stays shared while one of them does.">
     <label class="flex min-h-10 items-center gap-2.5 rounded-lg border px-3 py-1">
       <span class="min-w-0 flex-1">{project.is_shared ? 'Shared' : 'Not shared'}</span>
-      <input type="checkbox" class="accent-primary size-4 shrink-0" checked={project.is_shared} disabled={sharing} onchange={(e) => share(e.currentTarget)} aria-label="Share the services of this project" />
+      <input type="checkbox" class="accent-primary size-4 shrink-0" checked={project.is_shared} disabled={saving} onchange={(e) => toggle('is_shared', e.currentTarget)} aria-label="Share the services of this project" />
     </label>
-    {#if failed}<p role="alert" class="alert">{failed}</p>{/if}
+    {@render refusal('is_shared')}
   </SettingBlock>
+  {#if project.isolated !== undefined}
+    <SettingBlock title="Isolated network" note="Its services reach each other and those of shared projects. Other containers on the server cannot reach them. A change needs a new deploy of its apps.">
+      <label class="flex min-h-10 items-center gap-2.5 rounded-lg border px-3 py-1">
+        <span class="min-w-0 flex-1">{project.isolated ? 'Isolated' : 'Open to the whole server'}</span>
+        <input type="checkbox" role="switch" class="accent-primary size-4 shrink-0" checked={project.isolated} disabled={saving} onchange={(e) => toggle('isolated', e.currentTarget)} aria-label="Isolate the network of this project" />
+      </label>
+      {#if moving}<p role="status" class="text-warn text-xs">{moving} {moving === 1 ? 'app keeps its old network until it is' : 'apps keep their old network until they are'} deployed. <a class="link" href={projectHref(project.id)}>Open the canvas</a></p>{/if}
+      {@render refusal('isolated')}
+    </SettingBlock>
+  {/if}
 {/snippet}
+{#snippet refusal(what: 'is_shared' | 'isolated')}{#if failed?.what === what}<p role="alert" class="alert">{failed.why}</p>{/if}{/snippet}
+{#snippet file()}<ProjectTransfer {project} {replace} />{/snippet}
 {#snippet danger()}
   {@const services = [...project.apps.map((a) => ({ id: a.id, name: a.name, icon: appIcon(a), note: a.managed ? `${EXTERNALS[a.managed].label}, run by Temuku` : 'App' })), ...project.externals.map((e) => ({ id: e.id, name: e.name, icon: EXTERNALS[e.icon].icon, note: `${EXTERNALS[e.icon].label}, outside of Temuku` }))]}
   <div class="grid gap-3">

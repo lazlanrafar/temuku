@@ -428,6 +428,7 @@ async fn foreign_projects_look_like_missing_ones() {
             p if p.ends_with("/apps") => json!({ "name": "x", "image": "ghcr.io/acme/x" }),
             p if p.ends_with("/externals") => json!({ "name": "x", "icon": "redis" }),
             p if p.ends_with("/layout") => json!({ "services": [] }),
+            p if p.ends_with("/file") => json!({ "temuku": 1, "name": "x" }),
             p if p.ends_with("/apply") || p.ends_with("/discard") => json!({}),
             p if p.ends_with("/env") || p.ends_with("/shared") => json!({ "set": { "A": "1" } }),
             _ => json!({ "name": "x" }),
@@ -521,6 +522,64 @@ async fn app_in(hub: &Hub, project: &str, name: &str) -> String {
 
 pub async fn share(hub: &Hub, project: &str, shared: bool) -> Response<Body> {
     hub.call("PATCH", &format!("/api/projects/{project}"), json!({ "is_shared": shared })).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_project_has_a_network_of_its_own() {
+    let hub = Hub::ready().await;
+    let addr = listen(&hub).await;
+    let (server, token) = super::deploy::server(&hub).await;
+    let (infra, p, other) = (named_project(&hub, &server, "infra").await, named_project(&hub, &server, "p").await, named_project(&hub, &server, "other").await);
+    assert_eq!(share(&hub, &infra, true).await.status(), 200);
+    let isolate = async |id: &str, on: bool| hub.call("PATCH", &format!("/api/projects/{id}"), json!({ "isolated": on })).await;
+    assert_eq!(read(isolate(&infra, false).await).await["isolated"], false);
+    let listed = hub.json("GET", "/api/projects", Value::Null).await;
+    let isolated: Vec<_> = listed.as_array().unwrap().iter().map(|p| (p["name"].as_str().unwrap(), p["isolated"].as_bool().unwrap())).collect();
+    assert_eq!(isolated, [("infra", false), ("other", true), ("p", true)], "a new project is, until somebody turns it off");
+    let (db, web, api) = (app_in(&hub, &infra, "db").await, app_in(&hub, &p, "web").await, app_in(&hub, &p, "api").await);
+    app_in(&hub, &other, "bank").await;
+
+    let mut ws = connect(addr, &token);
+    let (_, run) = deployed(&hub, &mut ws, &db, "v1").await;
+    assert_eq!(run.get("network"), None, "as before 1.5.0");
+    let (first, run) = deployed(&hub, &mut ws, &web, "v1").await;
+    assert_eq!(run["network"], json!({ "name": p, "guests": ["infra-db", "p-api"] }), "never one of another project");
+    deployed(&hub, &mut ws, &api, "v1").await;
+    app_in(&hub, &p, "late").await;
+    assert!(waits(&app(&hub, &web).await).is_empty(), "a new guest is nothing that waits");
+
+    // The services of a shared project join every other one, and nothing changes for those that use them.
+    assert_eq!(isolate(&infra, true).await.status(), 200);
+    assert_eq!((waits(&app(&hub, &db).await), waits(&app(&hub, &web).await).len()), (vec!["network changed".into()], 0));
+    let (_, run) = deployed(&hub, &mut ws, &db, "v1").await;
+    assert_eq!(run["network"], json!({ "name": infra, "shared": true }));
+    share(&hub, &infra, false).await;
+    assert_eq!(waits(&app(&hub, &db).await), ["network changed"]);
+    share(&hub, &infra, true).await;
+    assert!(waits(&app(&hub, &db).await).is_empty());
+
+    // Off again for p. Going back to a version from before keeps the network of today.
+    assert_eq!(isolate(&p, false).await.status(), 200);
+    assert_eq!((waits(&app(&hub, &web).await), waits(&app(&hub, &api).await)), (vec!["network changed".into()], vec!["network changed".into()]));
+    let (_, run) = deployed(&hub, &mut ws, &web, "v2").await;
+    assert_eq!(run.get("network"), None);
+    ask(&hub, &web, json!({ "rollback_to": first })).await;
+    let run = hear(&mut ws);
+    assert_eq!((&run["action"]["tag"], run["action"].get("network")), (&json!("v1"), None));
+    say(&mut ws, done(run["job"].as_str().unwrap(), true));
+    until(&hub, &web, "/latest/status", "succeeded").await;
+    assert!(waits(&app(&hub, &web).await).is_empty());
+    drop(ws);
+
+    // A deployer that cannot do it is not asked.
+    let mut old = hello(json!([]), json!([]));
+    old["version"] = json!("1.4.0");
+    let _ws = dial_deployer(addr, &token, old);
+    while hub.json("GET", &format!("/api/servers/{server}/deploy"), Value::Null).await["deployer"]["version"] != "1.4.0" {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let deploy = async |id: &str| hub.call("POST", &format!("/api/deploy/apps/{id}/deploys"), json!({ "tag": "v3" })).await;
+    assert_eq!((deploy(&web).await.status(), super::code(deploy(&db).await).await), (StatusCode::ACCEPTED, "deployer_outdated".to_string()));
 }
 
 fn refs(of: &Value) -> Vec<String> {
@@ -784,7 +843,7 @@ async fn a_database_that_temuku_runs_keeps_its_password_to_itself() {
     assert!(new != password && new.len() == 48 && res["deploy"]["id"] == run["job"]);
     say(&mut ws, done(run["job"].as_str().unwrap(), true));
     until(&hub, &pg, "/latest/status", "succeeded").await;
-    assert_eq!(waits(&app(&hub, &web).await), ["env:DB changed", "env:PW changed"]);
+    assert_eq!(waits(&app(&hub, &web).await), ["network changed", "env:DB changed", "env:PW changed"], "its project was shared meanwhile");
     assert!(waits(&app(&hub, &pg).await).is_empty(), "its own new password serves");
     assert_eq!(hub.call("POST", &format!("/api/projects/{infra}/apply"), json!({ "apps": [web] })).await.status(), 202);
     let run = hear(&mut ws);

@@ -7,7 +7,7 @@
   import uPlot from 'uplot'
   import 'uplot/dist/uPlot.min.css'
   import { axisTime, dateTime } from '../../format'
-  import { spread, tipAt } from '../../usage'
+  import { alone, spread, tipAt } from '../../usage'
 
   type Props = {
     label: string
@@ -178,7 +178,8 @@
                 : undefined,
               width: 1.5,
               dash: line.dash,
-              points: { show: false },
+              // No points, but a value between two gaps has no line and would be invisible.
+              points: { show: false, size: 4, fill: () => css(line.color), filter: (u, i) => alone(u.data[i]!) },
             }),
           ),
         ],

@@ -56,6 +56,17 @@ export function withGaps<T extends { t: number }>(points: T[]): (T | { t: number
   })
 }
 
+/** The places of values with nothing on either side, which no line reaches. */
+export const alone = (values: ArrayLike<number | null | undefined>): number[] =>
+  Array.from(values).flatMap((v, i) => (v != null && values[i - 1] == null && values[i + 1] == null ? [i] : []))
+
+/** What one point of a chart counts over: "minute", "5 minutes", "hour". The hub keeps minutes for a day and hours for longer. */
+export function stepText(points: { t: number }[]): string {
+  const minutes = points.length < 2 ? 1 : Math.max(1, Math.round(Math.min(...points.slice(1).map((p, i) => p.t - points[i]!.t)) / 60))
+  const [n, unit] = minutes < 60 ? [minutes, 'minute'] : [Math.round(minutes / 60), 'hour']
+  return n === 1 ? unit : `${n} ${unit}s`
+}
+
 /** The largest apps, containers and services, by RAM. Parts of one Coolify app count together. */
 export const topApps = (groups: Group[], n: number): Row[] =>
   usageSections(groups, 'mem')

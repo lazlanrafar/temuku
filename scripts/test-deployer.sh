@@ -1,7 +1,7 @@
 #!/bin/sh
 # Proves the rules of docs/architecture/deployer.md with a real Docker and a real Traefik, in a container of its own.
-# Everything it makes is named temuku-deployer-test and is removed at the end. ONLY=load,crash runs a part (also backup, restore, archive and postgres),
-# HOGS=12 keeps the processor busy meanwhile, like a slow server.
+# Everything it makes is named temuku-deployer-test and is removed at the end. ONLY=load,crash runs a part (also backup, restore, archive, postgres
+# and network), HOGS=12 keeps the processor busy meanwhile, like a slow server.
 set -eu
 cd "$(dirname "$0")/.."
 
