@@ -257,7 +257,7 @@ fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, asked: &str, body: &[u8
         }
         ("GET", ["logs"]) => return (200, json!(format!("migrating\nthe password is s3cret-value\n{}\nfailed\n", "x".repeat(400)))),
         ("GET", ["json"]) => {
-            let state = json!({ "Running": all[i]["State"] == "running", "Restarting": false, "ExitCode": 0, "StartedAt": "", "Health": { "Status": "healthy" } });
+            let state = json!({ "Running": all[i]["State"] == "running" || all[i]["State"] == "paused", "Paused": all[i]["State"] == "paused", "Restarting": false, "ExitCode": 0, "StartedAt": "", "Health": { "Status": "healthy" } });
             let body = &all[i]["Body"];
             let (config, host) = (json!({ "Env": body["Env"] }), body.get("HostConfig").cloned().unwrap_or(json!({})));
             let networks = all[i].get("NetworkSettings").cloned().unwrap_or(json!({ "Networks": {} }));

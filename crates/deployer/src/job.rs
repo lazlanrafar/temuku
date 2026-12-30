@@ -1,6 +1,7 @@
 //! One job: the steps of a deploy, the way back, and what is left to do after a crash.
 //! Every step is in `state.json` before it starts. What Docker or Traefik cannot tell is asked again, never guessed.
 use crate::{
+    archive,
     config::Config,
     cron::Cron,
     domains::Domains,
@@ -823,7 +824,10 @@ impl Deployer {
     }
 
     pub fn apps(&self) -> Vec<AppState> {
+        // Before Docker is asked and again after it, because a backup may end or begin meanwhile.
+        let before = archive::pausing(&self.cfg.state);
         let containers = docker::ours();
+        let after = archive::pausing(&self.cfg.state);
         let status = |app: &str, version: &Version| {
             let Ok(all) = &containers else { return (AppStatus::Unknown, None, None) };
             let found = all.iter().find(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&*version.job));
@@ -831,7 +835,8 @@ impl Deployer {
             match found {
                 // With a health path only its answers count, as in a deploy.
                 Some(c) if c.state == "restarting" || version.health.is_none() && c.status.contains("(unhealthy)") => (AppStatus::Failing, None, address),
-                // Paused for a moment, by a backup of its volumes.
+                // Paused for a moment, by a backup of its volumes. The health check says why any other one fails.
+                Some(c) if c.state == "paused" && !before.iter().chain(&after).any(|a| a == app) => (AppStatus::Failing, None, address),
                 Some(c) if c.state == "running" || c.state == "paused" => (AppStatus::Running, None, address),
                 // "Exited (1) 5 minutes ago", also after Docker gave up restarting it.
                 Some(c) => (AppStatus::Stopped, c.status.strip_prefix("Exited (").and_then(|s| s.split_once(')')?.0.parse().ok()), None),

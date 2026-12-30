@@ -1,6 +1,7 @@
 //! Looks at the apps while they serve: the health path that their deploy asked, or without one Docker's own health check,
 //! and whether the container is started again and again. It only tells the hub, which decides about an alert.
 use crate::{
+    archive,
     cron::now,
     docker,
     job::{lock, Deployer},
@@ -141,6 +142,8 @@ impl Deployer {
 
     fn look_after(&self, app: &str) {
         let Some(version) = self.at_rest(app) else { return };
+        let standing = || archive::pausing(&self.cfg.state).iter().any(|a| a == app);
+        let before = standing();
         let c = match docker::inspect(&route::container(app, &version.job, version.single)) {
             Ok(Some(c)) if c.state.running || c.state.restarting => c,
             // Stopped or gone, which is not for us to tell.
@@ -148,10 +151,11 @@ impl Deployer {
             // What nobody knows changes nothing.
             Err(_) => return,
         };
-        if c.state.paused {
+        // For a backup of its volumes, and only for a moment.
+        if c.state.paused && (before || standing()) {
             return;
         }
-        let answer = version.health.as_ref().map(|(port, path)| ask(c.address(&network::of(&self.cfg, version.network.as_ref())), *port, path, &version.domains));
+        let answer = version.health.as_ref().filter(|_| !c.state.paused).map(|(port, path)| ask(c.address(&network::of(&self.cfg, version.network.as_ref())), *port, path, &version.domains));
         // A job that began meanwhile may be why there was no answer.
         if self.at_rest(app).is_none_or(|v| v.job != version.job) {
             return;
@@ -162,7 +166,10 @@ impl Deployer {
             *k = Known { job: version.job.0, ..Known::default() };
         }
         let before = k.failing.clone();
-        k.judge(&c, answer, now());
+        match c.state.paused {
+            true => k.failing = Some(Failing { why: "its container is paused".into(), since: k.failing.as_ref().map_or(now(), |f| f.since) }),
+            false => k.judge(&c, answer, now()),
+        }
         if k.failing != before {
             eprintln!("{app}: {}", k.failing.as_ref().map_or("works again".into(), |f| format!("is failing, {}", f.why)));
             self.hub.wake();
@@ -303,6 +310,21 @@ mod tests {
         // Somebody stopped it: that is not for this to tell.
         fake.containers.lock().unwrap()[1]["State"] = json!("exited");
         d.health_tick();
-        assert_eq!(d.apps().iter().find(|s| s.app == "bad").map(|s| (s.status, s.failing.clone())), Some((AppStatus::Stopped, None)));
+        let seen = |name: &str| d.apps().into_iter().find(|s| s.app == name).map(|s| (s.status, s.failing.map(|f| f.why))).unwrap();
+        assert_eq!(seen("bad"), (AppStatus::Stopped, None));
+        // Paused for a backup, as its note says, and paused by somebody.
+        fake.containers.lock().unwrap()[2]["State"] = json!("paused");
+        let note = d.cfg.state.join("backup/paused-good");
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(&note, "id-2").unwrap();
+        d.health_tick();
+        assert_eq!(seen("good"), (AppStatus::Running, None));
+        std::fs::remove_file(note).unwrap();
+        assert_eq!(seen("good").0, AppStatus::Failing);
+        d.health_tick();
+        assert_eq!(seen("good"), (AppStatus::Failing, Some("its container is paused".into())));
+        fake.containers.lock().unwrap()[2]["State"] = json!("running");
+        d.health_tick();
+        assert_eq!(seen("good"), (AppStatus::Running, None));
     }
 }

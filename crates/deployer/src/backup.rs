@@ -427,7 +427,7 @@ pub fn clean(state: &Path) {
 }
 
 /// Counts and hashes what is written, and stops before GitHub's limit or before the disk of the database fills up.
-struct Capped<W: Write> {
+pub struct Capped<W: Write> {
     to: W,
     fd: i32,
     written: u64,
@@ -437,12 +437,12 @@ struct Capped<W: Write> {
 }
 
 impl<W: Write> Capped<W> {
-    fn new(to: W, fd: i32) -> Self {
+    pub fn new(to: W, fd: i32) -> Self {
         Capped { to, fd, written: 0, looked: 0, stop: None, hash: digest::Context::new(&digest::SHA256) }
     }
 
     /// What was written, why it stopped, and the hex SHA-256 of it, once it is all on the disk.
-    fn end(mut self) -> (u64, Option<String>, String) {
+    pub fn end(mut self) -> (u64, Option<String>, String) {
         if let (Err(e), None) = (self.to.flush(), &self.stop) {
             self.stop = Some(format!("the file could not be written ({e})."));
         }
@@ -512,7 +512,7 @@ pub fn too_full(fd: i32, more: u64) -> Option<String> {
 #[cfg(test)]
 thread_local! {
     /// What `free` says next in a test, from the end, before it asks the disk again.
-    static FREE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+    pub static FREE: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 fn free(fd: i32) -> io::Result<u64> {
@@ -583,6 +583,17 @@ pub mod tests {
         })
     }
 
+    /// The backup of a volume for the same identity, asset 9.
+    pub fn volume() -> &'static Vec<u8> {
+        static VOLUME: OnceLock<Vec<u8>> = OnceLock::new();
+        VOLUME.get_or_init(|| {
+            let mut out = vec![];
+            let tar = crate::archive::tests::good();
+            temuku_age::encrypt(&file().0.recipient(), flate2::read::GzEncoder::new(&tar[..], flate2::Compression::fast()), &mut out).unwrap();
+            out
+        })
+    }
+
     /// GitHub as a download meets it. api.github.com redirects asset 1 and 7 to a host for files that answers in chunks,
     /// 2 to another host, 3 to a host for files that redirects again, 4 to plain HTTP, 5 to a file that was changed, 8 to
     /// the file with its length; 6 is gone.
@@ -597,6 +608,7 @@ pub mod tests {
                 "3" => found("302 Found", "https://objects.githubusercontent.com/again/3".into()),
                 "4" => found("301 Moved Permanently", "http://objects.githubusercontent.com/release-asset/4".into()),
                 "5" => found("307 Temporary Redirect", "https://release-assets.githubusercontent.com/changed/5".into()),
+                "9" => found("302 Found", "https://release-assets.githubusercontent.com/volume/9".into()),
                 "8" => found("302 Found", "https://release-assets.githubusercontent.com/whole/8".into()),
                 _ => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
             },
@@ -607,7 +619,7 @@ pub mod tests {
                 [b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(), chunk(a), chunk(b), b"0\r\n\r\n".to_vec()].concat()
             }
             _ => {
-                let served = if path.starts_with("/whole/") { file.clone() } else { changed() };
+                let served = if path.starts_with("/whole/") { file.clone() } else if path.starts_with("/volume/") { volume().clone() } else { changed() };
                 [format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", served.len()).into_bytes(), served].concat()
             }
         }

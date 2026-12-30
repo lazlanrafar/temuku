@@ -1,7 +1,7 @@
 //! Backups of what is not in a Postgres: the volumes of an app as a tar, and the RDB file of a Redis that Temuku runs.
 //!
-//! Volumes: the container is paused, not stopped, so all of them are from one moment, and is unpaused on every path: at most
-//! `PAUSED` later, and after a crash by the next start, which finds the note that is on the disk before the pause. Docker
+//! Volumes: they are read once while the app runs, to see that they fit. Then the container is paused, not stopped, so all of
+//! them are from one moment, and is unpaused on every path: at most `PAUSED` later, and after a crash by the next start, which finds the note that is on the disk before the pause. Docker
 //! reads a volume through a second container of the same image that mounts it and is never started, because a read locks the
 //! container it asks for, and the app must be free to go on at any moment. The deployer itself may not write below
 //! /var/lib/docker, so it never touches a volume but through Docker.
@@ -11,7 +11,7 @@
 //! the backup is unpacked by Docker, shut into that container. When something fails the copy goes back. The app starts again
 //! on every path, after a crash too.
 use crate::{
-    backup::{dir, fetch, Files, Target, Watched},
+    backup::{dir, fetch, Capped, Files, Target, Watched},
     docker,
     job::{certain, Deployer},
     state::{self, Folder, Version},
@@ -163,8 +163,19 @@ fn notes(state: &Path, kind: &str) -> Vec<(String, PathBuf)> {
     entries.filter_map(|e| Some((e.file_name().to_str()?.strip_prefix(kind).filter(|a| check::name(a))?.to_string(), e.path()))).collect()
 }
 
+/// The apps that stand still for a backup now, or stood still when a deployer died.
+pub fn pausing(state: &Path) -> Vec<String> {
+    notes(state, PAUSED_NOTE).into_iter().map(|(app, _)| app).collect()
+}
+
+/// Whether the volume of the app is being restored.
+pub fn restoring(state: &Path, app: &str) -> bool {
+    state.join("backup").join(format!("{RESTORING_NOTE}{app}")).exists()
+}
+
 /// Lets every app go on that a deployer left standing still. Returns their containers. Also what `temuku-deployer unpause`
-/// does, which systemd runs when the deployer stopped and may not come back.
+/// does, which systemd runs when the deployer stopped and may not come back. The notes stay for the next start, because
+/// Docker may carry out the last order of a dead deployer after this.
 pub fn unpause(state: &Path) -> Vec<String> {
     let mut paused = vec![];
     for (_, note) in notes(state, PAUSED_NOTE) {
@@ -173,7 +184,6 @@ pub fn unpause(state: &Path) -> Vec<String> {
             go_on(&id);
             paused.push(id);
         }
-        let _ = fs::remove_file(note);
     }
     paused
 }
@@ -211,7 +221,13 @@ impl Deployer {
         let container = docker::find(app, &current.job).map_err(|e| e.to_string())?.ok_or_else(|| format!("The container of {app} is gone. Deploy it again."))?;
         let mounted = mounted(&container.id, app, names)?;
         remove_helpers().and_then(|()| helper(FROM, &image(&current), &mounted, true, false)).map_err(|e| format!("The volumes of {app} could not be opened. {e}."))?;
-        let paused = if container.state == "running" { Some(Paused::now(&self.cfg.state, app, &container.id)?) } else { None };
+        let paused = match container.state.as_str() {
+            "running" => {
+                self.fits(app, names, to)?;
+                Some(Paused::now(&self.cfg.state, app, &container.id)?)
+            }
+            _ => None,
+        };
         let until = Instant::now() + PAUSED;
         let files = names.iter().map(|name| self.volume(name, until, to)).collect();
         drop(paused);
@@ -219,11 +235,36 @@ impl Deployer {
     }
 
     fn volume(&self, name: &str, until: Instant, to: &Recipient) -> Files {
-        let left = until.saturating_duration_since(Instant::now()).min(SILENCE).max(Duration::from_millis(1));
-        let tar = docker::pack(FROM, &format!("{VOLUMES}/{name}"), left).map_err(|e| format!("The volume {name} could not be read. {e}."))?;
-        let tar = Checked { from: tar, walk: Walk::new(name), until: Some(until) };
-        // The fastest level: the app waits for it.
-        self.encrypted(&format!("the volume {name}"), |file| temuku_age::encrypt(to, GzEncoder::new(tar, Compression::fast()), file))
+        let tar = tar(name, until)?;
+        self.encrypted(&format!("the volume {name}"), |file| temuku_age::encrypt(to, tar, file))
+    }
+
+    /// Reads the volumes once while the app runs, to nowhere: one that is too large or too slow must never stop the app, and
+    /// certainly not again at every backup.
+    fn fits(&self, app: &str, names: &[&str], to: &Recipient) -> Result<(), String> {
+        let until = Instant::now() + PAUSED;
+        let not = |name: &str, why: &str| format!("The volume {name} was not backed up, and {app} was not paused for it: {why}");
+        let large = |name: &str, why: &str| format!("{} Make the volume smaller, or turn the backups of {app} off.", not(name, why));
+        let disk = dir(&self.cfg.state).and_then(fs::File::open).map_err(|e| format!("{} cannot be read ({e}).", self.cfg.state.display()))?;
+        let mut all = 0;
+        for name in names {
+            let tar = tar(name, until)?;
+            let mut nowhere = Capped::new(io::sink(), disk.as_raw_fd());
+            let read = temuku_age::encrypt(to, tar, &mut nowhere);
+            let (size, stop, _) = nowhere.end();
+            if let Some(why) = stop {
+                return Err(large(name, &why));
+            }
+            match read {
+                // A file that got shorter meanwhile ends the tar. It stands still in the pause.
+                Err(temuku_age::Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+                Err(temuku_age::Error::Io(e)) if e.kind() == io::ErrorKind::TimedOut => return Err(large(name, &format!("{e}."))),
+                Err(e) => return Err(not(name, &format!("{e}."))),
+                Ok(()) => {}
+            }
+            all += size;
+        }
+        crate::backup::too_full(disk.as_raw_fd(), all).map_or(Ok(()), |why| Err(format!("The volumes of {app} were not backed up, and it was not paused for it: {why}")))
     }
 
     /// Redis writes its RDB file beside its work, from one moment. Its password is in the env of the container already.
@@ -275,9 +316,12 @@ impl Deployer {
         let (_folder, current) = self.deployed(app)?;
         let text = |e: docker::Error| format!("Nothing was changed. {e}.");
         let all = docker::ours().map_err(text)?;
-        let cron = format!("{}{}", current.job, crate::cron::LABEL);
-        if all.iter().any(|c| c.label(docker::APP) == Some(app) && c.state == "running" && c.label(docker::JOB).is_some_and(|j| j.starts_with(&cron))) {
-            return Err(format!("A scheduled job of {app} runs and may use the volume. Nothing was changed. Try again when it ends."));
+        let runs = || {
+            let left = all.iter().any(|c| c.label(docker::APP) == Some(app) && c.state == "running" && c.label(docker::JOB).is_some_and(|j| j.contains(crate::cron::LABEL)));
+            (left || self.cron.runs(app)).then(|| format!("A scheduled job of {app} runs and may use the volume. Nothing was changed. Try again when it ends."))
+        };
+        if let Some(why) = runs() {
+            return Err(why);
         }
         let container = all.iter().find(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&current.job)).ok_or_else(|| format!("The container of {app} is gone. Deploy it again."))?;
         let source = mounted(&container.id, app, &[volume])?.remove(0).0;
@@ -285,6 +329,11 @@ impl Deployer {
         let before = format!("{source}{}{}", docker::BEFORE, stamp(crate::cron::now()));
         let mut note = Restoring { container: matches!(container.state.as_str(), "running" | "restarting" | "paused").then(|| container.id.clone()), image: image(&current), volume: source, before, replacing: false };
         self.note(app, &note).map_err(|e| format!("Nothing was changed, because the restore cannot be noted in {} ({e}).", self.cfg.state.display()))?;
+        // One that started before it could see the note.
+        if let Some(why) = runs() {
+            let _ = fs::remove_file(self.cfg.state.join("backup").join(format!("{RESTORING_NOTE}{app}")));
+            return Err(why);
+        }
         let done = docker::stop(&container.id, current.stop_secs).map_err(|e| format!("{app} could not be stopped. {e}.")).and_then(|()| self.replaced(app, volume, &mut note, read.bytes, |to| unpacked(&key, &file, volume, to).map(drop)));
         match done {
             Ok(()) => {
@@ -389,6 +438,7 @@ impl Deployer {
     fn recovered(&self) -> Vec<String> {
         let _one = crate::job::lock(&self.backing);
         let paused = unpause(&self.cfg.state);
+        notes(&self.cfg.state, PAUSED_NOTE).iter().for_each(|(_, note)| drop(fs::remove_file(note)));
         for (app, path) in notes(&self.cfg.state, RESTORING_NOTE) {
             let _folder = Folder::lock(&self.cfg.state, &app);
             match fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Restoring>(&b).ok()) {
@@ -428,6 +478,13 @@ fn mounted(container: &str, app: &str, names: &[&str]) -> Result<Vec<(String, St
             known.then(|| (source, name.to_string())).ok_or_else(|| format!("{app} does not have the volume {name} yet. Deploy it first."))
         })
         .collect()
+}
+
+/// A volume as a tar, gzipped at the fastest level, because the app waits for it. Ends with an error at `until`.
+fn tar(name: &str, until: Instant) -> Result<impl Read, String> {
+    let left = until.saturating_duration_since(Instant::now()).min(SILENCE).max(Duration::from_millis(1));
+    let tar = docker::pack(FROM, &format!("{VOLUMES}/{name}"), left).map_err(|e| format!("The volume {name} could not be read. {e}."))?;
+    Ok(GzEncoder::new(Checked { from: tar, walk: Walk::new(name), until: Some(until) }, Compression::fast()))
 }
 
 fn emptied(image: &str, name: &str, volume: &str) -> docker::Result<()> {
@@ -499,6 +556,8 @@ pub struct Walk {
     link: Option<Vec<u8>>,
     size: Option<u64>,
     links: HashSet<Vec<u8>>,
+    /// Bytes that `links` takes.
+    kept: usize,
     zeros: u8,
     pub files: u64,
     pub bytes: u64,
@@ -507,10 +566,14 @@ pub struct Walk {
 const BLOCK: usize = 512;
 /// Of a header of its own: names and attributes.
 const MAX_MORE: u64 = 1 << 20;
+/// The service may use 128 MB in all.
+const MAX_LINKS: usize = 16 << 20;
+/// What the set takes for each path beside its bytes.
+const LINK: usize = 64;
 
 impl Walk {
     fn new(root: &str) -> Self {
-        Walk { root: root.into(), block: Vec::with_capacity(BLOCK), skip: 0, more: None, path: None, link: None, size: None, links: HashSet::new(), zeros: 0, files: 0, bytes: 0 }
+        Walk { root: root.into(), block: Vec::with_capacity(BLOCK), skip: 0, more: None, path: None, link: None, size: None, links: HashSet::new(), kept: 0, zeros: 0, files: 0, bytes: 0 }
     }
 
     fn feed(&mut self, mut b: &[u8]) -> Result<(), &'static str> {
@@ -578,7 +641,13 @@ impl Walk {
                 self.skip = padded(size);
             }
             // Where a link leads does not matter: nothing after it may go through it.
-            b'2' => drop(self.links.insert(path)),
+            b'2' => {
+                self.kept += path.len() + LINK;
+                if self.kept > MAX_LINKS {
+                    return Err("the volume holds too many symbolic links to check them all, more than about 200,000");
+                }
+                self.links.insert(path);
+            }
             b'1' => drop(self.inside(&link)?),
             // A folder, and a pipe, which only programs in the container use.
             b'5' | b'6' => {}
@@ -652,13 +721,13 @@ struct Checked<R> {
 
 impl<R: Read> Read for Checked<R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let late = || io::Error::other(format!("it was not read within {} seconds, the longest that the app stands still for a backup", PAUSED.as_secs()));
+        let late = || io::Error::new(io::ErrorKind::TimedOut, format!("it was not read within {} seconds, the longest that the app stands still for a backup", PAUSED.as_secs()));
         if self.until.is_some_and(|t| Instant::now() >= t) {
             return Err(late());
         }
         let n = self.from.read(buf).map_err(|e| if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) && self.until.is_some() { late() } else { e })?;
         match n {
-            0 if !buf.is_empty() && self.walk.zeros < 2 => Err(io::Error::other("the tar ends early")),
+            0 if !buf.is_empty() && self.walk.zeros < 2 => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the tar ends early")),
             n => self.walk.feed(&buf[..n]).map(|()| n).map_err(io::Error::other),
         }
     }
@@ -682,10 +751,13 @@ impl Write for Sifted<'_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use crate::{
-        backup::tests::{bucket, github, nothing_left, serving, sha256},
+        backup::{
+            tests::{bucket, github, nothing_left, serving, sha256, volume},
+            FREE,
+        },
         fake::{container, Fake},
     };
     use std::sync::Mutex;
@@ -712,7 +784,7 @@ mod tests {
         [entries.concat(), vec![0; 2 * BLOCK]].concat()
     }
 
-    fn good() -> Vec<u8> {
+    pub fn good() -> Vec<u8> {
         tar(&[entry("data/", b'5', "", b""), entry("data/a", b'0', "", b"hello"), entry("data/link", b'2', "/etc/passwd", b""), entry("data/hard", b'1', "data/a", b""), entry("data/pipe", b'6', "", b""), entry("data/b", b'0', "", &[7; 1500])])
     }
 
@@ -751,6 +823,10 @@ mod tests {
         ] {
             assert_eq!(walk(&tar(&entries), 700), Err(why), "{entries:02x?}");
         }
+        let mut many = Walk::new("data");
+        many.kept = MAX_LINKS - LINK - 8;
+        assert_eq!(many.feed(&entry("data/bin", b'2', "x", b"")), Ok(()));
+        assert!(many.feed(&entry("data/b", b'2', "x", b"")).unwrap_err().starts_with("the volume holds too many symbolic links"));
         let whole = good();
         for cut in [0, 100, BLOCK, whole.len() - BLOCK, whole.len() - 1] {
             assert_eq!(walk(&whole[..cut], 512), Err("the tar ends early"), "{cut}");
@@ -799,7 +875,7 @@ mod tests {
         let identity = Identity::generate().unwrap();
         let files = fake.deployer.run_archive("shop", &archive(&identity, "data.tar.gz.age")).unwrap();
         assert_eq!((files[0].database.as_str(), files[0].error.as_deref(), files[0].copy_error.as_deref()), ("data", None, None));
-        assert_eq!(orders(&asked), ["POST create?name=temuku-volume-from", "POST id-1/pause", "GET temuku-volume-from/archive?path=/temuku-volumes/data", "POST id-1/unpause", "DELETE id-temuku-volume-from"]);
+        assert_eq!(orders(&asked), ["POST create?name=temuku-volume-from", "GET temuku-volume-from/archive?path=/temuku-volumes/data", "POST id-1/pause", "GET temuku-volume-from/archive?path=/temuku-volumes/data", "POST id-1/unpause", "DELETE id-temuku-volume-from"]);
         as_before(&fake);
         let uploaded = taken.lock().unwrap().iter().find(|(p, ..)| p == "/repos/acme/backups/releases/43/assets?name=data.tar.gz.age").unwrap().2.clone();
         assert_eq!((files[0].bytes, files[0].sha256.clone()), (uploaded.len() as u64, Some(sha256(&uploaded))));
@@ -829,16 +905,24 @@ mod tests {
             Ok(files) => files[0].error.clone().unwrap(),
             Err(e) => e,
         };
-        // Docker cannot read it, breaks off in the middle, or takes too long.
-        let (fake, _) = shop(|a| a.contains("/archive").then_some("no such folder"));
+        // Docker cannot read it any more, or breaks off in the middle, which without the pause may be a file that got shorter.
+        let mut n = 0;
+        let (fake, asked) = shop(move |a| {
+            n += i32::from(a.contains("/archive"));
+            (a.contains("/archive") && n == 2).then_some("no such folder")
+        });
         assert_eq!(run(&fake), "The volume data could not be read. Docker says: no such folder.");
+        assert!(orders(&asked).contains(&"POST id-1/pause".to_string()));
         as_before(&fake);
         let (fake, _) = shop(|_| None);
         fake.tar.lock().unwrap().truncate(1024);
         assert_eq!(run(&fake), "The backup of the volume data stopped: the tar ends early.");
         as_before(&fake);
-        let (fake, _) = shop(|a| {
-            if a.contains("/archive") {
+        // Too slow only once it stands still.
+        let mut n = 0;
+        let (fake, _) = shop(move |a| {
+            n += i32::from(a.contains("/archive"));
+            if a.contains("/archive") && n == 2 {
                 sleep(Duration::from_millis(1500));
             }
             None
@@ -854,6 +938,50 @@ mod tests {
         });
         assert_eq!(fake.deployer.run_archive("shop", &archive(&identity, "data.tar.gz.age")).unwrap()[0].error, None);
         assert_eq!(orders(&asked).iter().filter(|a| a.ends_with("/unpause")).count(), 3);
+        as_before(&fake);
+    }
+
+    #[test]
+    fn an_app_whose_volume_does_not_fit_never_stands_still() {
+        github();
+        let identity = Identity::generate().unwrap();
+        let run = |fake: &Fake, asked: &Mutex<Vec<String>>| {
+            let why = fake.deployer.run_archive("shop", &archive(&identity, "data.tar.gz.age")).unwrap_err();
+            assert!(!orders(asked).iter().any(|a| a.contains("pause")), "{why}");
+            as_before(fake);
+            why
+        };
+        // Past a limit, here that of the disk.
+        let (fake, asked) = shop(|_| None);
+        FREE.with(|f| *f.borrow_mut() = vec![5 << 20]);
+        assert_eq!(run(&fake, &asked), "The volume data was not backed up, and shop was not paused for it: only 5 MB are free on the disk, and the database needs room. Make the volume smaller, or turn the backups of shop off.");
+        // Too slow.
+        let tar = Checked { from: &[0; 512][..], walk: Walk::new("data"), until: Some(Instant::now()) }.read(&mut [0; 9]).unwrap_err();
+        assert_eq!(tar.kind(), io::ErrorKind::TimedOut);
+        let (fake, asked) = shop(|a| {
+            if a.contains("/archive") {
+                sleep(Duration::from_millis(1500));
+            }
+            None
+        });
+        assert!(run(&fake, &asked).starts_with("The volume data "));
+        // What a restore would refuse.
+        let (fake, asked) = shop(|_| None);
+        *fake.tar.lock().unwrap() = super::tests::tar(&[entry("data/disk", b'4', "", b"")]);
+        assert_eq!(run(&fake, &asked), "The volume data was not backed up, and shop was not paused for it: the tar holds a device or another special file.");
+    }
+
+    #[test]
+    fn a_stopped_deployer_lets_its_app_go_on_and_leaves_the_note() {
+        let (fake, _) = shop(|_| None);
+        let state = &fake.deployer.cfg.state;
+        fs::write(dir(state).unwrap().join("paused-shop"), "id-1").unwrap();
+        fake.containers.lock().unwrap()[0]["State"] = json!("paused");
+        assert_eq!(unpause(state), ["id-1"]);
+        assert_eq!((fake.find("1").map(|c| c.1), pausing(state)), (Some("running".into()), vec!["shop".to_string()]));
+        // Docker carried out the pause after that, and the next start finds it.
+        fake.containers.lock().unwrap()[0]["State"] = json!("paused");
+        fake.deployer.recovered();
         as_before(&fake);
     }
 
@@ -953,6 +1081,34 @@ mod tests {
         assert_eq!((why.as_str(), back), ("The backup could not be unpacked. Docker says: disk quota exceeded.", Ok(())));
         assert_eq!(fake.unpacked.lock().unwrap().clone(), [old.clone(), old]);
         assert_eq!(orders(&asked).iter().filter(|a| a.starts_with("POST temuku-volume-empty/start")).count(), 2);
+        as_before(&fake);
+    }
+
+    #[test]
+    fn a_restore_and_a_scheduled_job_never_share_a_volume() {
+        github();
+        let r = || Restore { repository: "acme/backups".into(), asset: 9, token: "github_pat_11A_secret".into(), identity: crate::backup::tests::file().0.to_secret().to_string(), owner: String::new(), mark: String::new(), database: None, sha256: sha256(volume()), sandbox: None };
+        // A job that begins after the first look and before the note.
+        let deployer = Arc::new(std::sync::OnceLock::<Arc<Deployer>>::new());
+        let d = deployer.clone();
+        let (fake, asked) = shop(move |a| {
+            if let (true, Some(d)) = (a == "GET /containers/id-1/json", d.get()) {
+                d.cron.running.lock().unwrap().insert(("shop".into(), "nightly".into()));
+            }
+            None
+        });
+        let _ = deployer.set(fake.deployer.clone());
+        for _ in 0..2 {
+            assert_eq!(fake.deployer.run_restore_volume("shop", "data", &r()).unwrap_err(), "A scheduled job of shop runs and may use the volume. Nothing was changed. Try again when it ends.");
+            assert!(!orders(&asked).iter().any(|a| a.contains("stop")));
+            as_before(&fake);
+        }
+        // Without one the volume is replaced, and the app runs again.
+        let (fake, asked) = shop(|_| None);
+        assert_eq!(fake.deployer.run_restore_volume("shop", "data", &r()), Ok(2));
+        let orders = orders(&asked);
+        assert_eq!((orders[0].as_str(), orders.last().unwrap().as_str()), ("POST id-1/stop?t=1", "POST id-1/start"));
+        assert_eq!(fake.unpacked.lock().unwrap().clone(), [good(), good()]);
         as_before(&fake);
     }
 
