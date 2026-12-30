@@ -783,10 +783,11 @@ impl Deployer {
         let status = |app: &str, job: &str| {
             let Ok(all) = &containers else { return (AppStatus::Unknown, None, None) };
             let found = all.iter().find(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(job));
-            let address = found.filter(|c| c.state == "running").and_then(|c| c.address(&self.cfg.network));
+            let address = found.filter(|c| c.state == "running" || c.state == "paused").and_then(|c| c.address(&self.cfg.network));
             match found {
                 Some(c) if c.state == "restarting" || c.status.contains("(unhealthy)") => (AppStatus::Failing, None, address),
-                Some(c) if c.state == "running" => (AppStatus::Running, None, address),
+                // Paused for a backup of its volumes.
+                Some(c) if c.state == "running" || c.state == "paused" => (AppStatus::Running, None, address),
                 // "Exited (1) 5 minutes ago", also after Docker gave up restarting it.
                 Some(c) => (AppStatus::Stopped, c.status.strip_prefix("Exited (").and_then(|s| s.split_once(')')?.0.parse().ok()), None),
                 None => (AppStatus::Stopped, None, None),
