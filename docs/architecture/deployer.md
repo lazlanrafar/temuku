@@ -87,28 +87,40 @@ Apps support up to 10 scheduled jobs in `cron: [{name, schedule, command, limit_
 
 ## Backups
 
-Managed Postgres databases back up daily at 03:00 UTC when hub backup settings are configured ([contract.md](contract.md#rules)). Every non-template database is backed up (excluding `temuku_restore_test`), retaining 14 days by default (configurable 1 to 90). The hub also backs up [its own data](#hub-data). External databases, Redis, volumes, and Postgres roles with their passwords are not backed up.
+With a backup repository in the hub settings ([contract.md](contract.md#rules)) Temuku backs up what its services keep, on by default, with a switch per service:
+
+| Service | What | Files |
+|---|---|---|
+| Managed Postgres | every database but the templates and `temuku_restore_test`, and the roles with their passwords and grants | `DATABASE.dump.age`, `globals.sql.age` |
+| Managed Redis | its RDB file | `dump.rdb.age` |
+| Any other app with volumes | each volume of the version that serves | `VOLUME.tar.gz.age` |
+
+Each service runs every 1, 6 (default), 12 or 24 hours, at whole hours UTC counted from 03:00, and keeps 14 days by default (1 to 90). The hub also backs up [its own data](#hub-data). External databases are not backed up. Volumes, Redis, roles, the second copy and the sandbox test need a deployer of 1.5.0; an older one goes on with its databases.
 
 ### Architecture and storage
 
-- **Split responsibilities**: for Postgres, the hub manages schedules and GitHub release metadata (`api.github.com`); the deployer dumps, encrypts, and uploads directly to `uploads.github.com` so plaintext dumps never touch the hub. Temporary GitHub tokens live in deployer RAM only for the job duration and are only sent to `uploads.github.com` over verified TLS.
-- **Release format**: daily tags follow `backup/KEY8/PROJECT-SERVICE-ID/YYYY-MM-DD`, containing `DATABASE.dump.age` (manual runs on the same day add `DATABASE.HHMMSS.dump.age`). `KEY8` is the first 8 chars of the hub's age public key. Retention prunes only after a fully successful backup, counting successful days so failed runs never evict good backups.
-- **Dumping and encryption**: runs `pg_dump --format=custom --no-password --lock-wait-timeout=300s` via Docker exec as each database's owner role (never running foreign DBs as superuser). Output streams through age (X25519) into an unlinked `0600` temp file under `TEMUKU_STATE/backup/` so plaintext never touches disk.
-- **Limits and alerts**: aborts dumps >= 2 GB, below 1 GB free disk, or idle for 10 min. One backup runs per server at a time. Failures or 26 hours without a successful backup open a `backup` alert. The hub keeps the latest 100 runs per database.
+- **Split responsibilities**: the hub manages schedules and GitHub release metadata (`api.github.com`); the deployer dumps, encrypts, and uploads directly to `uploads.github.com`, so plaintext never touches the hub. Temporary GitHub tokens and the keys of the bucket live in deployer RAM only for the job.
+- **Release format**: daily tags follow `backup/KEY8/PROJECT-SERVICE-ID/YYYY-MM-DD`. Another backup of the same day adds its time before the extension (`DATABASE.HHMMSS.dump.age`). `KEY8` is the first 8 chars of the hub's age public key. Retention prunes only after a fully successful backup, counting successful days so failed runs never evict good backups.
+- **Second copy**: with an S3 bucket in the settings every file also goes there, after GitHub, as `TAG/ASSET` ([setup](../guides/backup-bucket.md)). `crates/s3` signs one `PUT` per file (SigV4) with `If-None-Match: *`, so nothing is replaced, and the hub never deletes there. A failed copy is the `copy_error` of its file and never fails the backup. When GitHub makes no release or refuses a file, the copy still goes out and the run fails.
+- **Databases**: `pg_dump --format=custom --no-password --lock-wait-timeout=300s` runs via Docker exec as each database's owner role (never running foreign DBs as superuser). An owner whose own tables have `FORCE ROW LEVEL SECURITY` needs `ALTER ROLE ... BYPASSRLS`; the error says so. The roles come from `pg_dumpall --globals-only` as the superuser. Output streams through age (X25519) into an unlinked `0600` temp file under `TEMUKU_STATE/backup/` so plaintext never touches disk.
+- **Volumes**: the container is paused (`docker pause`), all its volumes are read as tar and gzip, and it goes on, after 120 seconds at the latest: then the backup fails. The upload comes after that. Docker reads the volumes through a second container of the same image that is never started, so no shell and no other image is needed. The id of a paused container is on the disk before the pause, and the next start of the deployer unpauses it, or `temuku-deployer unpause`, which systemd runs when the service stops. A stopped app is read as it is. A deploy of the app waits meanwhile. A scheduled job that runs beside the app is not paused.
+- **Redis**: `BGSAVE`, then the RDB file, without a pause.
+- **Limits and alerts**: aborts files >= 2 GB, below 1 GB free disk, or idle for 10 min. One backup runs per server at a time. A run of the schedule that failed or could not start is tried again after an hour. A failure, no successful backup for two intervals and two hours (at least 8 hours), or a day of failed copies opens a `backup` alert. The hub keeps the latest 100 runs per service, and those that worked for 100 days.
 
 ### Restore and weekly tests
 
 - **One-click restore**: admins restore any verified backup file into a new database (`DATABASE_restored_YYYYMMDD`, never overwriting live data). The hub sends the asset ID, expected upload SHA-256, and decrypted age private key in memory for that job. The deployer downloads from GitHub's single verified asset redirect, verifies SHA-256 before decrypting, and streams into `pg_restore --no-owner --no-privileges --single-transaction --exit-on-error` as the verified tenant role (or `postgres` for the `postgres` DB).
 - **Cutover**: "Use for PROJECT" switches a project's `DATABASE_URL` to a restored copy (keeping its role and passwords) and marks apps pending.
-- **Weekly restore test**: every Sunday after the daily backup, the deployer test-restores each managed database into temporary `temuku_restore_test`, recording table count and dropping it immediately. Failed tests open a `backup` alert that only a passing test resolves.
-- **Manual restore**: download `DATABASE.dump.age`, decrypt with `age -d -i key.txt -o DATABASE.dump DATABASE.dump.age`, inspect with `pg_restore --list`, and restore with `pg_restore --no-owner --single-transaction -U ROLE -d NEW DATABASE.dump`. Foreign (non-Temuku) databases restore manually only (`409 restore_by_hand`). After losing a whole server, create their roles by hand first.
+- **Volume restore**: an admin types the name of the app. The deployer first reads the whole file: a damaged one, or one with a device, a path outside of the volume or a path through a link, changes nothing. Then the app stops, the content of the volume is copied into `temuku-APP-VOLUME-before-YYYYMMDDHHMMSS`, the volume is emptied and the backup unpacked with owners and modes. If a step fails, or the deployer dies, the old content goes back. The app starts again on every path. The copy stays until you delete it with `docker volume rm`, or the app with its data. The disk needs room for both.
+- **Weekly test**: on Sundays after the first backup from 03:00 UTC. Each database, also one that Temuku did not make, is restored into a Postgres of its own: a container of the same image without a network, with 512 MB of memory and a volume that goes with it. The roles come first, then `pg_restore` as the superuser of that container, and the tables are counted. It is removed on every path, after a crash by the next start. Each volume archive is decrypted and read to its end. A Redis file is not tested. A deployer before 1.5.0 uses the temporary database `temuku_restore_test` in the real Postgres and leaves out databases that Temuku did not make. A failed test opens a `backup` alert that only a passing test resolves, and is tried again after an hour while it is Sunday.
+- **Manual restore**: download `DATABASE.dump.age`, decrypt with `age -d -i key.txt -o DATABASE.dump DATABASE.dump.age`, inspect with `pg_restore --list`, and restore with `pg_restore --no-owner --single-transaction -U ROLE -d NEW DATABASE.dump`. Foreign (non-Temuku) databases restore manually only (`409 restore_by_hand`). After losing a whole server, restore the roles first with `globals.sql.age`. Every kind of file, and Redis, is in [the guide](../guides/backup-bucket.md#restore-from-the-bucket-by-hand).
 
 ### Hub data
 
-The hub backs up its own data once a day after 03:00 UTC while a backup repository is connected. The first backup runs within about a minute of the first start with this feature. It has no switch or env variable of its own.
+The hub backs up its own data every 6 hours from 03:00 UTC while a backup repository is connected. The first backup runs within about a minute of the first start with this feature. It has no switch or env variable of its own.
 
 - **Contents**: a consistent copy of `temuku.db` (projects, domains, sealed env values and files, users, history) and the key file that opens the sealed values (`temuku.key` or `TEMUKU_KEY_FILE`). Together they are everything, so they are only uploaded encrypted.
-- **Copy and upload**: SQLite `VACUUM INTO` runs over a second connection, so reports and the web app keep working. The plain copy is a `0600` file in the data folder whose name is removed once the copy is written. The hub encrypts each file with age for the same public key as the database backups and uploads it to `uploads.github.com` itself (TLS, no redirects).
+- **Copy and upload**: SQLite `VACUUM INTO` runs over a second connection, so reports and the web app keep working. The plain copy is a `0600` file in the data folder whose name is removed once the copy is written. The hub encrypts each file with age for the same public key as the database backups and uploads it to `uploads.github.com` itself (TLS, no redirects), then to the bucket of the second copy when one is set.
 - **Release format**: tag `backup/KEY8/hub/YYYY-MM-DD` with `temuku.db.age` and `temuku.key.age`. Another run on the same day adds `temuku.HHMMSS.db.age` and `temuku.HHMMSS.key.age`; always use two files with the same time.
 - **Retention**: keeps the newest 14 days that worked. Older releases go with their tags, only below that prefix.
 - **Failures**: retries every hour. Telegram and the webhook get the first failure and the first success after it (event `backup`, `server` null). **Hub settings > Backups** shows the newest result. It opens no alert, because a `backup` alert belongs to a server.
@@ -153,7 +165,7 @@ The deployer connects to `GET /api/deployer/live` over TLS with `Authorization: 
 
 - `hello`: verifies protocol version and reports server public IPs (`addresses`) and running container IPs (`address`, on the network of the app).
 - `run`: executes or returns cached results for a job ID (CUID2 string since v1.1.0; pre-1.1.0 deployers are rejected).
-- `check_domains` (v1.3.0+; viewers may ask too, once in 10 s per app, else `429 too_soon`), `run_cron`, `docker`, `tenant`, `backup` (`others` in v1.0.3+), `restore`, `remove` (`data: true` in v0.6.1+): RPC messages handled concurrently (up to 4 background ops).
+- `check_domains` (v1.3.0+; viewers may ask too, once in 10 s per app, else `429 too_soon`), `run_cron`, `docker`, `tenant`, `backup` (`others` in v1.0.3+, `globals` and `copy` in v1.5.0+), `archive` and `restore_volume` (v1.5.0+), `restore` (`sandbox` in v1.5.0+), `remove` (`data: true` in v0.6.1+): RPC messages handled concurrently (up to 4 background ops).
 - **Log streams**: max 4 per server, 500-line backlog, 64 KB/s cap (drops and counts overflow). Always follows the app's newest container without blocking deploys.
 
 ## Hub API
@@ -185,10 +197,11 @@ Env values, files, and deploy snapshots are [encrypted](#encryption-key). The la
 | `POST /api/deploy/apps/{id}/domains/cloudflare` (admin) | `{domain}` | `200 {added}` (A/AAAA records, DNS only); `409 dns_record_exists`, `cloudflare_not_set`, `no_address`, `cloudflare_no_zone` |
 | `POST /api/deploy/apps/{id}/domains/check` | | `202`; `400 no_domains`; `409 deployer_outdated` (< 1.3.0), `deployer_offline` |
 | `POST /api/deploy/apps/{id}/cron/{name}/run` (admin) | | `202`; `409 cron_running`, `deployer_offline` |
-| `GET /api/deploy/apps/{id}/backups` (admin) | | `Backups` (`404` for non-Postgres) |
-| `PATCH /api/deploy/apps/{id}/backups` (admin) | `{on?, keep?}` (1 to 90) | `Backups`; `400 invalid_keep` |
+| `GET /api/deploy/apps/{id}/backups` (admin) | | `Backups` (`404` without a managed database or a volume) |
+| `PATCH /api/deploy/apps/{id}/backups` (admin) | `{on?, keep?, hours?}` (1 to 90 days; every 1, 6, 12 or 24 hours) | `Backups`; `400 invalid_keep`, `invalid_hours` |
 | `POST /api/deploy/apps/{id}/backups` (admin) | | `202`; `409 backups_not_set`, `not_deployed`, `backup_running`, `deployer_outdated`, `deployer_offline` |
 | `POST /api/deploy/apps/{id}/backups/restore` (admin) | `{run, database}` | `202`; `404 not_found`; `409 role_gone`, `no_checksum`, `restore_by_hand` |
+| `POST /api/deploy/apps/{id}/backups/restore-volume` (admin) | `{run, volume, name}` (`name`: the typed name of the app) | `202`; `400 wrong_name`; `404 not_found`; `409 volume_gone`, `no_checksum` |
 | `GET /api/servers/{id}/deploy/docker` (admin) | | `DeployerDocker`; `409 deployer_outdated`, `deployer_offline`, `deployer_busy`; `504 deployer_slow` |
 | `POST /api/servers/{id}/deploy/cleanup` (admin) | | `DeployerDocker` (`504` after 60 s if still running) |
 | `POST /api/ci/deploy` (`Bearer tmd_...`) | `{tag}` | `202 CiDeploy`; `429 too_many_deploys` (10/min); `409 stop_waiting`, `rollback_waiting` |
@@ -233,13 +246,15 @@ type DeployerDocker = { logins: { registry: string; login: 'present' | 'missing'
 type CronRuns = { name: string; next: number[]   // next 3 runs, unix seconds
   runs: { started: number; secs: number; outcome: 'running' | 'ok' | 'failed' | 'time_limit' | 'skipped'; exit_code: number | null; log: string }[] }
 type Backups = { available: boolean
-  repository: string | null; on: boolean; keep: number; next: number | null
+  repository: string | null; on: boolean; keep: number; hours: 1 | 6 | 12 | 24; next: number | null
   runs: { id: string; started: number; ended: number | null; outcome: 'running' | 'ok' | 'failed'; message: string
     tag: string; by: string | null
     kind: 'backup' | 'test' | 'restore'
     databases: { database: string; asset?: string; bytes: number; error?: string; owner?: string; tables?: number; restored?: string
       asset_id?: number; sha256?: string; mark?: string
-      note?: string; foreign?: true }[] }[] // latest 30; foreign = manual restore only
+      copy_error?: string // the second copy failed, the backup did not
+      note?: string; foreign?: true }[] }[] // latest 100; foreign = manual restore only
+      // also volumes, redis and the roles (globals), told apart by the end of asset; tables = files of a volume
   test: Run | null
   restored: { id: string; database: string; project: string | null }[]
   targets: Record<string, string> }

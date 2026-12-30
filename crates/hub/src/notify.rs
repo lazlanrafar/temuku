@@ -4,10 +4,8 @@ use crate::{api::ApiError, vault, App};
 use axum::http::Uri;
 use rusqlite::{params, types::Value as Sql, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::{
-    net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    time::Duration,
-};
+use std::time::Duration;
+use temuku_link::forbidden;
 use ureq::{
     config::Config,
     unversioned::{
@@ -18,32 +16,6 @@ use ureq::{
 
 /// Seconds to wait after each failed send; after the last one the message is dropped.
 const RETRY_AFTER: [i64; 5] = [10, 60, 300, 900, 3600];
-
-/// Where clouds answer a machine with its credentials or settings, besides the link-local 169.254.169.254: Alibaba,
-/// Azure, Oracle, AWS, Google and Scaleway.
-const METADATA: [IpAddr; 6] = [
-    IpAddr::V4(Ipv4Addr::new(100, 100, 100, 200)),
-    IpAddr::V4(Ipv4Addr::new(168, 63, 129, 16)),
-    IpAddr::V4(Ipv4Addr::new(192, 0, 0, 192)),
-    IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
-    IpAddr::V6(Ipv6Addr::new(0xfd20, 0xce, 0, 0, 0, 0, 0, 0x254)),
-    IpAddr::V6(Ipv6Addr::new(0xfd00, 0x42, 0, 0, 0, 0, 0, 0x42)),
-];
-
-/// An address the hub never calls, whatever an admin saved: link-local ones and the metadata services of clouds.
-/// Private and loopback addresses are fine, because receivers that somebody hosts beside the hub have them.
-pub fn forbidden(ip: IpAddr) -> bool {
-    let ip = match ip.to_canonical() {
-        // An IPv4 address behind NAT64.
-        IpAddr::V6(v6) if v6.segments()[..6] == [0x64, 0xff9b, 0, 0, 0, 0] => IpAddr::V4(Ipv4Addr::from(u128::from(v6) as u32)),
-        ip => ip,
-    };
-    METADATA.contains(&ip)
-        || match ip {
-            IpAddr::V4(v4) => v4.is_link_local(),
-            IpAddr::V6(v6) => v6.is_unicast_link_local(),
-        }
-}
 
 /// An address that an admin may save: http or https, and not a forbidden address written out. A name is looked up at
 /// every call, by `agent`.

@@ -815,7 +815,7 @@ impl Deployer {
         let status = |app: &str, version: &Version| {
             let Ok(all) = &containers else { return (AppStatus::Unknown, None, None) };
             let found = all.iter().find(|c| c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&*version.job));
-            let address = found.filter(|c| c.state == "running").and_then(|c| c.address(&network::of(&self.cfg, version.network.as_ref())));
+            let address = found.filter(|c| c.state == "running" || c.state == "paused").and_then(|c| c.address(&network::of(&self.cfg, version.network.as_ref())));
             match found {
                 // With a health path only its answers count, as in a deploy.
                 Some(c) if c.state == "restarting" || version.health.is_none() && c.status.contains("(unhealthy)") => (AppStatus::Failing, None, address),

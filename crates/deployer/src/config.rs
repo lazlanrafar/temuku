@@ -2,6 +2,8 @@
 use std::{env, path::PathBuf};
 use temuku_proto::deploy::check;
 
+pub const STATE: &str = "/var/lib/temuku-deployer";
+
 #[derive(Clone)]
 pub struct Config {
     pub hub: String,
@@ -73,7 +75,7 @@ impl Config {
             wildcard_resolver: var("TEMUKU_WILDCARD_RESOLVER"),
             entrypoints: list(&or("TEMUKU_ENTRYPOINTS", "http,https")),
             proxy,
-            state: or("TEMUKU_STATE", "/var/lib/temuku-deployer").into(),
+            state: or("TEMUKU_STATE", STATE).into(),
             weekly_cleanup: match var("TEMUKU_CLEANUP").as_str() {
                 "weekly" => true,
                 "" | "off" => false,

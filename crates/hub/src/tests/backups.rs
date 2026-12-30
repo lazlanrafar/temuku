@@ -183,14 +183,20 @@ async fn with_postgres(hub: &Hub, version: &str) -> (String, String, Option<Agen
     let mut raw = super::deploy::connect(addr, &token);
     super::projects::deployed(hub, &mut raw, &db, "18-alpine").await;
     if version != crate::VERSION {
-        let mut old = super::deploy::hello(json!([]), json!([]));
-        old["version"] = json!(version);
-        raw = super::deploy::dial_deployer(addr, &token, old);
-        while hub.json("GET", &format!("/api/servers/{server}/deploy"), Value::Null).await["deployer"]["version"] != version {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        raw = older(hub, addr, &server, &token, version).await;
     }
     (db, server, Some(raw))
+}
+
+/// The deployer comes back as one of an older version.
+async fn older(hub: &Hub, addr: std::net::SocketAddr, server: &str, token: &str, version: &str) -> Agent {
+    let mut old = super::deploy::hello(json!([]), json!([]));
+    old["version"] = json!(version);
+    let raw = super::deploy::dial_deployer(addr, token, old);
+    while hub.json("GET", &format!("/api/servers/{server}/deploy"), Value::Null).await["deployer"]["version"] != version {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    raw
 }
 
 /// Answers the next backup question of the hub with these errors per database, and returns the question.
@@ -200,7 +206,7 @@ async fn back_up(ws: &mut Option<Agent>, errors: &[Option<&str>]) -> Value {
 
 /// As the deployer answers: an upload that worked with the id that GitHub gave it and its SHA-256, and the other
 /// databases that Postgres has. Asked for `others`, it dumps those as the role `keeper`, with the errors that follow those
-/// of the databases asked for by name, and leaves out the database of the weekly test.
+/// of the databases asked for by name, and leaves out the database of the weekly test. Asked for the roles, it sends them.
 async fn back_up_with(ws: &mut Option<Agent>, errors: &[Option<&str>], others: &[&str]) -> Value {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(500);
     let asked = super::deploy::hear_aside(ws).await;
@@ -208,7 +214,8 @@ async fn back_up_with(ws: &mut Option<Agent>, errors: &[Option<&str>], others: &
     let named = asked["backup"]["dumps"].as_array().unwrap().iter().map(|d| (d["database"].as_str().unwrap().to_owned(), None));
     let time = asked["backup"]["others"].as_str();
     let foreign = others.iter().filter(|_| time.is_some()).filter(|n| **n != "temuku_restore_test").map(|n| (n.to_string(), Some(format!("{n}{}.dump.age", time.unwrap_or_default()))));
-    let dumps: Vec<Value> = named
+    let named_count = asked["backup"]["dumps"].as_array().unwrap().len();
+    let mut dumps: Vec<Value> = named
         .chain(foreign)
         .zip(errors)
         .map(|((database, asset), e)| {
@@ -223,6 +230,10 @@ async fn back_up_with(ws: &mut Option<Agent>, errors: &[Option<&str>], others: &
             d
         })
         .collect();
+    if let Some(asset) = asked["backup"]["globals"].as_str() {
+        let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        dumps.insert(named_count.min(dumps.len()), json!({ "database": "globals", "asset": asset, "bytes": 1000, "asset_id": id, "sha256": format!("{id:064}") }));
+    }
     let others = if time.is_some() { &[][..] } else { others };
     super::deploy::say(ws.as_mut().unwrap(), json!({ "type": "backup", "ask": asked["ask"], "dumps": dumps, "others": others }));
     asked
@@ -302,6 +313,8 @@ async fn backs_up_daily_alerts_and_deletes_only_its_own_old_days() {
     let others = |g: &Gh| g.tags.iter().filter(|t| !t.starts_with(&prefix) || t.ends_with("/x") || t.ends_with("latest")).count();
 
     hub.clock(DAY_ONE - 60);
+    assert_eq!(view(&hub, &db).await["hours"], 6);
+    hub.json("PATCH", &format!("/api/deploy/apps/{db}/backups"), json!({ "hours": 12 })).await;
     let before = view(&hub, &db).await;
     let today = |v: &Value| v["runs"].as_array().unwrap().iter().filter(|r| r["started"].as_i64().unwrap() >= DAY_ONE).count();
     assert_eq!((&before["available"], &before["on"], &before["keep"], &before["next"], today(&before)), (&json!(true), &json!(true), &json!(14), &json!(DAY_ONE), 0));
@@ -317,12 +330,13 @@ async fn backs_up_daily_alerts_and_deletes_only_its_own_old_days() {
     let release = gh.lock().unwrap().releases.iter().find(|r| r.1 == tag).unwrap().0;
     assert_eq!(asked["app"], "p-db");
     assert_eq!(asked["backup"], json!({ "recipient": hub.json("GET", "/api/settings/backups", Value::Null).await["public_key"], "repository": "acme/backups", "release": release, "token": TOKEN,
-        "dumps": [{ "database": "postgres", "asset": "postgres.dump.age" }, { "database": "shop", "asset": "shop.dump.age" }], "others": "" }));
+        "dumps": [{ "database": "postgres", "asset": "postgres.dump.age" }, { "database": "shop", "asset": "shop.dump.age" }], "others": "", "globals": "globals.sql.age" }));
     let run = ended(&hub, &db).await;
     assert_eq!((&run["outcome"], &run["tag"], &run["message"], &run["by"]), (&json!("ok"), &json!(tag), &json!(""), &Value::Null));
     assert_eq!(plain(&run["databases"]), json!([
         { "database": "postgres", "asset": "postgres.dump.age", "bytes": 1000 },
         { "database": "shop", "asset": "shop.dump.age", "bytes": 1000 },
+        { "database": "globals", "asset": "globals.sql.age", "bytes": 1000 },
         { "database": "stray", "asset": "stray.dump.age", "bytes": 1000, "owner": "keeper", "foreign": true },
     ]));
     {
@@ -373,11 +387,13 @@ async fn backs_up_daily_alerts_and_deletes_only_its_own_old_days() {
     let told = hub.messages();
     assert!(told.iter().any(|m| m.contains("p/db: the backups work again.")), "{told:?}");
 
-    // None worked for 26 hours: the safety net opens the alert too.
-    hub.app.conn().execute("INSERT INTO backups (app_id, started, ended, outcome, tag) VALUES (?, ?, ?, 'failed', 'x')", params![db, DAY_ONE + 2 * 86_400, DAY_ONE + 2 * 86_400]).unwrap();
+    // None worked for 26 hours, two intervals and two more: the safety net opens the alert too.
+    let failed = |at: i64| hub.app.conn().execute("INSERT INTO backups (app_id, started, ended, outcome, tag) VALUES (?1, ?2, ?2, 'failed', 'x')", params![db, at]).unwrap();
+    failed(DAY_ONE + 2 * 86_400 + 7000);
     hub.clock(DAY_ONE + 2 * 86_400 + 2 * 3600);
     crate::backup_runs::tick(&hub.app).await.unwrap();
     assert_eq!(open_backup_alerts(&hub), Vec::<String>::new(), "25 hours");
+    failed(DAY_ONE + 2 * 86_400 + 14_000);
     hub.clock(DAY_ONE + 2 * 86_400 + 4 * 3600);
     crate::backup_runs::tick(&hub.app).await.unwrap();
     assert_eq!(open_backup_alerts(&hub), ["web-1; rm -rf /: p/db: no backup worked for 26 hours."]);
@@ -410,6 +426,9 @@ async fn an_old_deployer_gets_no_backup_and_bad_changes_are_refused() {
     for keep in [0, 91] {
         assert_eq!(code(hub.call("PATCH", &path, json!({ "keep": keep })).await).await, "invalid_keep");
     }
+    for hours in [0, 2, 48] {
+        assert_eq!(code(hub.call("PATCH", &path, json!({ "hours": hours })).await).await, "invalid_hours");
+    }
     assert_eq!(hub.call("PATCH", &path, json!({ "when": "now" })).await.status(), 400);
     // The daily one says why it did not run, and GitHub was never asked.
     hub.clock(DAY_ONE - 60);
@@ -421,7 +440,12 @@ async fn an_old_deployer_gets_no_backup_and_bad_changes_are_refused() {
     assert_eq!(open_backup_alerts(&hub).len(), 1);
     assert!(gh.lock().unwrap().calls.is_empty());
     crate::backup_runs::tick(&hub.app).await.unwrap();
-    assert_eq!(view(&hub, &db).await["runs"].as_array().unwrap().len(), 1, "once a day, also when it fails");
+    hub.clock(DAY_ONE + 30 + 3599);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    assert_eq!(view(&hub, &db).await["runs"].as_array().unwrap().len(), 1, "not again at once");
+    hub.clock(DAY_ONE + 30 + 3600);
+    crate::backup_runs::tick(&hub.app).await.unwrap();
+    assert_eq!(view(&hub, &db).await["runs"].as_array().unwrap().len(), 2, "after an hour");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -462,6 +486,10 @@ struct Shop {
 }
 
 async fn shop(hub: &Hub) -> Shop {
+    shop_on(hub, crate::VERSION).await
+}
+
+async fn shop_on(hub: &Hub, version: &str) -> Shop {
     use super::projects::{applied, named_project, ran, set_env, share};
     hub.json("PUT", "/api/settings/backups", json!({ "repository": "acme/backups", "token": TOKEN })).await;
     let addr = listen(hub).await;
@@ -480,6 +508,9 @@ async fn shop(hub: &Hub) -> Shop {
     let text = |key: &str| asked["tenant"][key].as_str().unwrap().to_owned();
     let (password, ro, mark) = (text("password"), text("read_password"), text("mark"));
     ran(hub, &mut ws, &web).await;
+    if version != crate::VERSION {
+        ws = Some(older(hub, addr, &server, &token, version).await);
+    }
     // Backups count as on from here, so the first is due at 03:00.
     hub.clock(DAY_ONE - 60);
     crate::backup_runs::tick(&hub.app).await.unwrap();
@@ -629,7 +660,7 @@ async fn tests_the_newest_backup_on_sundays_and_alerts_until_one_works() {
     let mut hub = hub().await;
     let gh = Arc::new(std::sync::Mutex::new(Gh::default()));
     Arc::get_mut(&mut hub.app).unwrap().github = fake_github(gh.clone());
-    let Shop { db, mut ws, mark, .. } = shop(&hub).await;
+    let Shop { db, mut ws, .. } = shop(&hub).await;
     let tick = |at: i64| {
         hub.clock(at);
         crate::backup_runs::tick(&hub.app)
@@ -648,7 +679,10 @@ async fn tests_the_newest_backup_on_sundays_and_alerts_until_one_works() {
     let (file, sha256) = uploaded(&view(&hub, &db).await, "postgres");
     assert_eq!((&first["restore"]["owner"], first["restore"].get("database"), &first["restore"]["asset"], &first["restore"]["sha256"]), (&json!("postgres"), None, &file, &sha256));
     let second = restored(&mut ws, Err("The backup file does not open with the backup key: the age file was changed.")).await;
-    assert_eq!((&second["restore"]["owner"], &second["restore"]["mark"], second["restore"].get("database")), (&json!("shop"), &json!(mark), None));
+    // Each in a Postgres of its own, which gets the roles of the same backup first.
+    assert_eq!((&second["restore"]["owner"], second["restore"].get("mark"), second["restore"].get("database")), (&json!("shop"), None, None));
+    let (roles, sha256) = uploaded(&view(&hub, &db).await, "globals");
+    assert_eq!((&first["restore"]["sandbox"], &second["restore"]["sandbox"]), (&json!({ "globals": [roles, sha256] }), &json!({ "globals": [roles, sha256] })));
     let test = ended(&hub, &db).await;
     assert_eq!((&test["kind"], &test["outcome"], &test["by"]), (&json!("test"), &json!("failed"), &Value::Null));
     assert_eq!(test["message"], "shop: The backup file does not open with the backup key: the age file was changed.");
@@ -661,7 +695,13 @@ async fn tests_the_newest_backup_on_sundays_and_alerts_until_one_works() {
     assert_eq!((&told["last_test"]["outcome"], &told["last_test"]["databases"][0]["tables"]), (&json!("failed"), &json!(3)));
     assert!(!told.to_string().contains("AGE-SECRET-KEY") && !told.to_string().contains("github_pat"));
     tick(DAY_ONE + 86_400 + 600).await.unwrap();
-    assert_eq!(runs(&view(&hub, &db).await), runs(&shown), "once a week");
+    assert_eq!(runs(&view(&hub, &db).await), runs(&shown), "not again at once");
+    // Tried again after an hour, and once it worked not until the next Sunday.
+    tick(DAY_ONE + 86_400 + 90 + 3600).await.unwrap();
+    restored(&mut ws, Ok(3)).await;
+    restored(&mut ws, Err("still damaged")).await;
+    let test = ended(&hub, &db).await;
+    assert_eq!((&test["kind"], &test["message"]), (&json!("test"), &json!("shop: still damaged")));
 
     // Monday's backup works, and the alert stays: only a test that works resolves it.
     daily(&hub, &gh, &mut ws, &db, DAY_ONE + 2 * 86_400 + 30).await;
@@ -722,7 +762,7 @@ async fn a_database_temuku_did_not_make_is_backed_up_alerts_and_restores_by_hand
     assert_eq!(back_up_with(&mut ws, &[None; 3], &["legacy"]).await["backup"]["others"], "");
     let run = ended(&hub, &db).await;
     assert_eq!(run["outcome"], "ok");
-    assert_eq!(plain(&run["databases"])[2], json!({ "database": "legacy", "asset": "legacy.dump.age", "bytes": 1000, "owner": "keeper", "foreign": true }));
+    assert_eq!(plain(&run["databases"])[3], json!({ "database": "legacy", "asset": "legacy.dump.age", "bytes": 1000, "owner": "keeper", "foreign": true }));
     // Temuku keeps no role of it, so the page cannot restore it and says how to by hand.
     let refused = read(hub.call("POST", &format!("{path}/restore"), json!({ "run": run["id"], "database": "legacy" })).await).await;
     let message = refused["error"]["message"].as_str().unwrap_or_default();
@@ -744,10 +784,10 @@ async fn a_database_temuku_did_not_make_is_backed_up_alerts_and_restores_by_hand
     assert!(gh.lock().unwrap().calls.iter().any(|(c, _)| c == "DELETE /repos/acme/backups/releases/assets/901"));
     let run = ended(&hub, &db).await;
     assert_eq!((&run["outcome"], &run["message"]), (&json!("failed"), &json!(format!("legacy: {why}"))));
-    assert_eq!(run["databases"][2], json!({ "database": "legacy", "asset": "legacy.040203.dump.age", "bytes": 1000, "error": why, "owner": "keeper", "foreign": true }));
+    assert_eq!(run["databases"][3], json!({ "database": "legacy", "asset": "legacy.040203.dump.age", "bytes": 1000, "error": why, "owner": "keeper", "foreign": true }));
     assert_eq!(open_backup_alerts(&hub), [format!("web-1; rm -rf /: infra/db: the backup failed. legacy: {why}")]);
 
-    // Sunday: it is backed up again, and the weekly test leaves it out with a note, without failing.
+    // Sunday: it is backed up again, and the weekly test restores it like any other, because its roles come along.
     hub.clock(DAY_ONE + 86_400 + 30);
     crate::backup_runs::tick(&hub.app).await.unwrap();
     back_up_with(&mut ws, &[None; 3], &["legacy"]).await;
@@ -757,9 +797,14 @@ async fn a_database_temuku_did_not_make_is_backed_up_alerts_and_restores_by_hand
     crate::backup_runs::tick(&hub.app).await.unwrap();
     restored(&mut ws, Ok(3)).await;
     restored(&mut ws, Ok(2)).await;
+    assert_eq!(restored(&mut ws, Ok(5)).await["restore"]["owner"], "keeper");
     let test = ended(&hub, &db).await;
     assert_eq!((&test["kind"], &test["outcome"]), (&json!("test"), &json!("ok")));
-    assert_eq!(test["databases"][2], json!({ "database": "legacy", "asset": "legacy.dump.age", "bytes": 0, "note": "Not tested: Temuku did not make this database and keeps no role of keeper, so it is restored by hand only." }));
+    assert_eq!(test["databases"], json!([
+        { "database": "postgres", "asset": "postgres.dump.age", "bytes": 0, "tables": 3 },
+        { "database": "shop", "asset": "shop.dump.age", "bytes": 0, "tables": 2 },
+        { "database": "legacy", "asset": "legacy.dump.age", "bytes": 0, "tables": 5 },
+    ]));
 }
 
 /// Sets `key` of `database` in the newest backup run, or removes it with Null.
@@ -780,7 +825,8 @@ async fn a_file_without_its_checksum_or_for_another_role_is_never_restored() {
     let mut hub = hub().await;
     let gh = Arc::new(std::sync::Mutex::new(Gh::default()));
     Arc::get_mut(&mut hub.app).unwrap().github = fake_github(gh.clone());
-    let Shop { db, mut ws, .. } = shop(&hub).await;
+    // A deployer before 1.5.0 tests in the real Postgres, where the role matters.
+    let Shop { db, mut ws, .. } = shop_on(&hub, "1.4.0").await;
     let path = format!("/api/deploy/apps/{db}/backups/restore");
     let newest = |v: &Value| v["runs"].as_array().unwrap().iter().find(|r| r["kind"] == "backup").unwrap()["id"].clone();
 
@@ -1064,6 +1110,246 @@ async fn an_old_deployer_gets_no_token_of_the_app() {
     assert!(gh.lock().unwrap().calls.is_empty());
 }
 
+// ---- the second copy in a bucket
+
+type Copies = Arc<std::sync::Mutex<Vec<(String, usize)>>>;
+
+/// Keeps `BUCKET/PREFIX/ASSET` and the size of each object, and refuses what the text says.
+fn fake_bucket(copies: Copies, refuse: Arc<std::sync::Mutex<Option<&'static str>>>) -> crate::bucket::Put {
+    Box::new(move |b, asset, body, size, sha256| {
+        assert_eq!((b.access_key.as_str(), b.secret_key.as_str(), b.endpoint.as_str()), ("key-id", "s3cret/key+x=", "https://abc.r2.cloudflarestorage.com"));
+        let mut bytes = vec![];
+        body.read_to_end(&mut bytes).unwrap();
+        assert_eq!((bytes.len() as u64, format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&bytes))), (size, sha256.to_string()));
+        if let Some(why) = *refuse.lock().unwrap() {
+            return Err(why.into());
+        }
+        let name = format!("{}/{}/{asset}", b.name, b.prefix);
+        let mut all = copies.lock().unwrap();
+        assert!(!all.iter().any(|(n, _)| *n == name), "{name} was written twice");
+        all.push((name, bytes.len()));
+        Ok(())
+    })
+}
+
+fn bucket_body() -> Value {
+    json!({ "endpoint": "https://ABC.r2.cloudflarestorage.com/", "name": "temuku", "access_key": " key-id ", "secret_key": "s3cret/key+x=" })
+}
+
+#[tokio::test]
+async fn a_bucket_is_saved_once_a_file_could_be_written() {
+    let mut hub = hub().await;
+    let (copies, refuse) = (Copies::default(), Arc::new(std::sync::Mutex::new(Some("There is no bucket of that name at this endpoint. Check both."))));
+    Arc::get_mut(&mut hub.app).unwrap().bucket = fake_bucket(copies.clone(), refuse.clone());
+    hub.telegram();
+    let path = "/api/settings/bucket";
+    let unset = json!({ "set": false, "endpoint": "", "region": "auto", "name": "", "error": "", "worked_at": null });
+    assert_eq!(hub.json("GET", path, Value::Null).await, unset);
+    let with = |key: &str, value: Value| {
+        let mut body = bucket_body();
+        body[key] = value;
+        hub.call("PUT", path, body)
+    };
+    for (key, value, expected) in [
+        ("endpoint", json!("http://abc.r2.cloudflarestorage.com"), "invalid_endpoint"),
+        ("endpoint", json!("https://abc.r2.cloudflarestorage.com/temuku"), "invalid_endpoint"),
+        ("endpoint", json!("https://127.0.0.1"), "invalid_endpoint"),
+        ("name", json!("a/b"), "invalid_bucket"),
+        ("secret_key", json!(""), "missing_keys"),
+    ] {
+        assert_eq!(code(with(key, value.clone()).await).await, expected, "{key} {value}");
+    }
+    let res = read(hub.call("PUT", path, bucket_body()).await).await;
+    assert_eq!(res["error"], json!({ "code": "bucket_refused", "message": "Nothing was saved. There is no bucket of that name at this endpoint. Check both." }));
+    assert_eq!(hub.json("GET", path, Value::Null).await, unset);
+
+    *refuse.lock().unwrap() = None;
+    let set = json!({ "set": true, "endpoint": "https://abc.r2.cloudflarestorage.com", "region": "auto", "name": "temuku", "error": "", "worked_at": null });
+    assert_eq!(hub.json("PUT", path, bucket_body()).await, set);
+    // Without the keys the saved ones stay, and each test has a name of its own, because the one before is locked.
+    assert_eq!(hub.json("PUT", path, json!({ "endpoint": "https://abc.r2.cloudflarestorage.com", "region": "", "name": "temuku", "access_key": "" })).await, set);
+    assert!(copies.lock().unwrap().len() == 2 && copies.lock().unwrap().iter().all(|(n, _)| n.starts_with("temuku/temuku-test/")));
+    let (access, secret): (Vec<u8>, Vec<u8>) = hub.app.conn().query_row("SELECT bucket_access_key, bucket_secret_key FROM settings", [], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    assert!(!String::from_utf8_lossy(&access).contains("key-id") && !String::from_utf8_lossy(&secret).contains("s3cret"));
+    let (_, viewer) = hub.join("vera", "viewer", &[], &[]).await;
+    assert_eq!(viewer.call("GET", path, Value::Null).await.status(), 403);
+    assert_eq!(hub.call("DELETE", path, Value::Null).await.status(), 204);
+    assert_eq!(hub.json("GET", path, Value::Null).await, unset);
+    assert_eq!(hub.messages().last().unwrap(), "Backups: no second copy goes to a bucket any more (by admin)");
+    let audit = hub.json("GET", "/api/audit", Value::Null).await;
+    let what: Vec<&str> = audit.as_array().unwrap().iter().filter_map(|a| a["what"].as_str()).filter(|w| w.contains("bucket")).collect();
+    assert_eq!(what, ["removed the backup bucket", "changed the backup bucket", "changed the backup bucket"]);
+    assert!(!hub.messages().concat().contains("s3cret") && !audit.to_string().contains("s3cret"));
+}
+
+/// Answers the next backup of volumes, Redis or databases as `answer` says for each file.
+async fn copied(ws: &mut Option<Agent>, answer: impl Fn(&str) -> Value) -> Value {
+    let asked = super::deploy::hear_aside(ws).await;
+    let (kind, list) = match asked["type"].as_str().unwrap() {
+        "backup" => ("dumps", asked["backup"]["dumps"].as_array().unwrap().iter().map(|d| d["database"].clone()).collect::<Vec<_>>()),
+        _ => ("files", asked["archive"]["volumes"].as_array().map_or(vec![json!("redis")], |v| v.iter().map(|v| v["name"].clone()).collect())),
+    };
+    let files: Vec<Value> = list
+        .iter()
+        .map(|name| {
+            let mut d = json!({ "database": name, "bytes": 1000, "asset_id": 77, "sha256": "7".repeat(64) });
+            d.as_object_mut().unwrap().extend(answer(name.as_str().unwrap()).as_object().unwrap().clone());
+            d
+        })
+        .collect();
+    super::deploy::say(ws.as_mut().unwrap(), json!({ "type": asked["type"], "ask": asked["ask"], kind: files }));
+    asked
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn copies_go_to_the_bucket_and_alert_only_after_a_day() {
+    let mut hub = hub().await;
+    let gh = Arc::new(std::sync::Mutex::new(Gh::default()));
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (github, off) = (fake_github(gh.clone()), down.clone());
+    let app = Arc::get_mut(&mut hub.app).unwrap();
+    app.github = Box::new(move |method, path, token, body| if off.load(Ordering::Relaxed) { Ok((503, Value::Null)) } else { github(method, path, token, body) });
+    app.bucket = fake_bucket(Copies::default(), Arc::default());
+    let (db, _, mut ws) = with_postgres(&hub, crate::VERSION).await;
+    hub.json("PUT", "/api/settings/bucket", bucket_body()).await;
+    let tick = |at: i64| {
+        hub.clock(at);
+        crate::backup_runs::tick(&hub.app)
+    };
+    let bucket = async || {
+        let b = hub.json("GET", "/api/settings/bucket", Value::Null).await;
+        (b["error"].as_str().unwrap().to_owned(), b["worked_at"].clone())
+    };
+    tick(DAY_ONE - 60).await.unwrap();
+    tick(DAY_ONE).await.unwrap();
+    let asked = copied(&mut ws, |_| json!({})).await;
+    let tag = format!("backup/{}/p-db-{db}/2026-12-19", key8(&hub).await);
+    assert_eq!(asked["backup"]["copy"], json!({ "endpoint": "https://abc.r2.cloudflarestorage.com", "region": "auto", "name": "temuku", "access_key": "key-id", "secret_key": "s3cret/key+x=", "prefix": tag }));
+    assert_eq!(ended(&hub, &db).await["outcome"], "ok");
+    assert_eq!(bucket().await, (String::new(), json!(DAY_ONE)));
+
+    // The copies fail from 09:00: the backups work all the same, and the alert waits for a whole day of it.
+    let why = "The bucket answered with HTTP 503.";
+    for n in 1..=5 {
+        let at = DAY_ONE + n * 6 * 3600;
+        tick(at).await.unwrap();
+        let asked = copied(&mut ws, |_| json!({ "copy_error": why })).await;
+        // The names of the day may be in the bucket already, whatever GitHub has.
+        let first = n % 4 == 0;
+        assert_eq!(asked["backup"]["dumps"][0]["asset"] == "postgres.dump.age", first, "{asked}");
+        assert_eq!(asked["backup"]["globals"] == "globals.sql.age", first);
+        let run = ended(&hub, &db).await;
+        assert_eq!((&run["outcome"], &run["databases"][0]["copy_error"]), (&json!("ok"), &json!(why)));
+        assert_eq!(bucket().await, (why.to_string(), json!(DAY_ONE)));
+        let alerts = open_backup_alerts(&hub);
+        assert_eq!(alerts.len(), usize::from(n == 5), "{n}: {alerts:?}");
+    }
+    assert!(open_backup_alerts(&hub)[0].ends_with("the copies in the bucket fail for a day. postgres: The bucket answered with HTTP 503."));
+    let at = DAY_ONE + 6 * 6 * 3600;
+    // The weekly test of Sunday comes first.
+    tick(at - 60).await.unwrap();
+    restored(&mut ws, Ok(3)).await;
+    ended(&hub, &db).await;
+    tick(at).await.unwrap();
+    copied(&mut ws, |_| json!({})).await;
+    ended(&hub, &db).await;
+    assert!(open_backup_alerts(&hub).is_empty());
+    assert_eq!(bucket().await, (String::new(), json!(at)));
+
+    // GitHub is away: the files go to the bucket alone, which still is a failure, and it is tried again.
+    down.store(true, Ordering::Relaxed);
+    tick(at + 6 * 3600).await.unwrap();
+    let asked = copied(&mut ws, |_| json!({ "bytes": 0, "asset_id": null, "sha256": null, "error": "GitHub made no release for it. The copy in the bucket worked." })).await;
+    assert_eq!((&asked["backup"]["release"], &asked["backup"]["dumps"][0]["asset"]), (&json!(0), &json!("postgres.210000.dump.age")));
+    let run = ended(&hub, &db).await;
+    assert_eq!((&run["outcome"], &run["message"]), (&json!("failed"), &json!("GitHub answered with HTTP 503. The next backup tries again. What the deployer could back up is in the bucket only.")));
+    assert_eq!(bucket().await, (String::new(), json!(at + 6 * 3600)));
+    for text in [view(&hub, &db).await.to_string(), hub.json("GET", "/api/settings/bucket", Value::Null).await.to_string()] {
+        assert!(!text.contains("s3cret") && !text.contains("key-id"), "{text}");
+    }
+}
+
+// ---- volumes and Redis
+
+#[tokio::test(flavor = "multi_thread")]
+async fn volumes_and_redis_are_backed_up_tested_and_restored() {
+    let mut hub = hub().await;
+    let gh = Arc::new(std::sync::Mutex::new(Gh::default()));
+    Arc::get_mut(&mut hub.app).unwrap().github = fake_github(gh.clone());
+    hub.json("PUT", "/api/settings/backups", json!({ "repository": "acme/backups", "token": TOKEN })).await;
+    let addr = listen(&hub).await;
+    let (server, token) = super::deploy::server(&hub).await;
+    let p = super::deploy::project_on(&hub, &server).await;
+    let add = async |body: Value| hub.json("POST", &format!("/api/projects/{p}/apps"), body).await["id"].as_str().unwrap().to_owned();
+    let files = add(json!({ "name": "files", "image": "ghcr.io/acme/files", "volumes": [{ "name": "data", "path": "/data" }] })).await;
+    let cache = add(json!({ "name": "cache", "managed": "redis" })).await;
+    let plain_app = add(json!({ "name": "web", "image": "ghcr.io/acme/web" })).await;
+    let mut raw = super::deploy::connect(addr, &token);
+    super::projects::deployed(&hub, &mut raw, &files, "v1").await;
+    super::projects::deployed(&hub, &mut raw, &cache, "8-alpine").await;
+    super::projects::deployed(&hub, &mut raw, &plain_app, "v1").await;
+    // A volume that waits for the next deploy is not there yet, so nobody asks for it.
+    hub.json("PATCH", &format!("/api/deploy/apps/{files}"), json!({ "volumes": [{ "name": "data", "path": "/data" }, { "name": "later", "path": "/later" }] })).await;
+    assert_eq!(hub.call("GET", &format!("/api/deploy/apps/{plain_app}/backups"), Value::Null).await.status(), 404);
+
+    // A deployer before 1.5.0 is not asked, and that alone opens no alert.
+    let _old = older(&hub, addr, &server, &token, "1.4.0").await;
+    let tick = |at: i64| {
+        hub.clock(at);
+        crate::backup_runs::tick(&hub.app)
+    };
+    tick(DAY_ONE - 60).await.unwrap();
+    tick(DAY_ONE).await.unwrap();
+    tick(DAY_ONE + 20 * 3600).await.unwrap();
+    assert_eq!((view(&hub, &files).await["runs"].clone(), open_backup_alerts(&hub)), (json!([]), vec![]));
+    assert_eq!(code(hub.call("POST", &format!("/api/deploy/apps/{files}/backups"), Value::Null).await).await, "deployer_outdated");
+    let mut ws = Some(older(&hub, addr, &server, &token, crate::VERSION).await);
+
+    // One after the other, because a server has one at a time.
+    let sunday = DAY_ONE + 86_400;
+    let mut seen = vec![];
+    for n in 0..2 {
+        tick(sunday + n * 60).await.unwrap();
+        let asked = copied(&mut ws, |_| json!({})).await;
+        assert_eq!(asked["type"], "archive");
+        seen.push((asked["app"].as_str().unwrap().to_owned(), asked["archive"]["volumes"].clone(), asked["archive"]["redis"].clone()));
+        for app in [&files, &cache] {
+            ended(&hub, app).await;
+        }
+    }
+    seen.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(seen, [("p-cache".into(), Value::Null, json!("dump.rdb.age")), ("p-files".into(), json!([{ "name": "data", "asset": "data.tar.gz.age" }]), Value::Null)]);
+    let shown = view(&hub, &files).await;
+    assert_eq!((&shown["hours"], &shown["targets"], &shown["runs"][0]["databases"]), (&json!(6), &json!({}), &json!([{ "database": "data", "asset": "data.tar.gz.age", "bytes": 1000, "asset_id": 77, "sha256": "7".repeat(64) }])));
+    assert_eq!(view(&hub, &cache).await["runs"][0]["databases"][0]["asset"], "dump.rdb.age");
+
+    // The weekly test reads the archive to its end: `sandbox` says that nothing is written. Redis has none.
+    tick(sunday + 180).await.unwrap();
+    let test = super::deploy::hear_aside(&mut ws).await;
+    assert_eq!((&test["type"], &test["volume"], &test["restore"]["sandbox"], &test["restore"]["owner"]), (&json!("restore_volume"), &json!("data"), &json!({}), &json!("")));
+    super::deploy::say(ws.as_mut().unwrap(), json!({ "type": "restore", "ask": test["ask"], "tables": 12 }));
+    let run = ended(&hub, &files).await;
+    assert_eq!((&run["kind"], &run["outcome"], &run["databases"]), (&json!("test"), &json!("ok"), &json!([{ "database": "data", "asset": "data.tar.gz.age", "bytes": 0, "tables": 12 }])));
+    tick(sunday + 240).await.unwrap();
+    assert_eq!(view(&hub, &cache).await["runs"].as_array().unwrap().len(), 1);
+
+    // A restore needs the typed name of the app, and says where the old data is.
+    let run = shown["runs"][0]["id"].clone();
+    let path = format!("/api/deploy/apps/{files}/backups/restore-volume");
+    let body = |volume: &str, name: &str| json!({ "run": run, "volume": volume, "name": name });
+    assert_eq!(code(hub.call("POST", &path, body("data", "p/files")).await).await, "wrong_name");
+    assert_eq!(hub.call("POST", &path, body("later", "files")).await.status(), 404);
+    assert_eq!(hub.call("POST", &format!("/api/deploy/apps/{cache}/backups/restore-volume"), body("redis", "cache")).await.status(), 404);
+    let (res, asked) = tokio::join!(hub.call("POST", &path, body("data", "files")), super::deploy::hear_aside(&mut ws));
+    assert_eq!((res.status().as_u16(), &asked["type"], &asked["app"], &asked["volume"], asked["restore"].get("sandbox"), &asked["restore"]["asset"]), (202, &json!("restore_volume"), &json!("p-files"), &json!("data"), None, &json!(77)));
+    super::deploy::say(ws.as_mut().unwrap(), json!({ "type": "restore", "ask": asked["ask"], "tables": 12 }));
+    let run = ended(&hub, &files).await;
+    assert_eq!((&run["kind"], &run["outcome"], &run["databases"][0]["tables"]), (&json!("restore"), &json!("ok"), &json!(12)));
+    assert!(run["databases"][0]["note"].as_str().unwrap().contains("temuku-p-files-data-before-"));
+    let activity = hub.json("GET", &format!("/api/servers/{server}/deploy/activity"), Value::Null).await.to_string();
+    assert!(activity.contains("restore of the volume data from backup/"), "{activity}");
+}
+
 // ---- the backup of the hub itself
 
 type Sent = Arc<std::sync::Mutex<Vec<(String, Vec<u8>)>>>;
@@ -1104,7 +1390,7 @@ async fn the_hub_backs_itself_up_and_the_copy_opens_again() {
     tick(&hub.app).await.unwrap();
     assert!(sent.lock().unwrap().is_empty(), "nothing without a repository");
 
-    // At once, and not again on that day. The old days beside it: 15 that worked, and tags that are not of the hub.
+    // At once, and not again before 09:00. The old days beside it: 15 that worked, and tags that are not of the hub.
     hub.json("PUT", "/api/settings/backups", json!({ "repository": "acme/backups", "token": TOKEN })).await;
     let prefix = format!("backup/{}/hub/", key8(&hub).await);
     for day in 1..=15 {
@@ -1172,4 +1458,43 @@ async fn the_hub_backs_itself_up_and_the_copy_opens_again() {
     hub.clock(DAY_ONE + 86_400 + 7205);
     tick(&hub.app).await.unwrap();
     assert_eq!(names(), ["temuku.050005.db.age", "temuku.050005.key.age"]);
+}
+
+#[tokio::test]
+async fn the_backup_of_the_hub_also_goes_to_the_bucket() {
+    use crate::hub_backup::tick;
+    let mut hub = hub().await;
+    let (gh, sent, status) = (Arc::new(std::sync::Mutex::new(Gh::default())), Sent::default(), Arc::new(std::sync::atomic::AtomicU16::new(201)));
+    let (copies, refuse) = (Copies::default(), Arc::new(std::sync::Mutex::new(None)));
+    let app = Arc::get_mut(&mut hub.app).unwrap();
+    (app.github, app.upload, app.bucket) = (fake_github(gh.clone()), fake_upload(gh.clone(), sent.clone(), status.clone()), fake_bucket(copies.clone(), refuse.clone()));
+    hub.json("PUT", "/api/settings/backups", json!({ "repository": "acme/backups", "token": TOKEN })).await;
+    hub.json("PUT", "/api/settings/bucket", bucket_body()).await;
+    copies.lock().unwrap().clear();
+    let prefix = format!("temuku/backup/{}/hub/2026-12-19/", key8(&hub).await);
+    let names = || copies.lock().unwrap().drain(..).map(|(n, _)| n.strip_prefix(&prefix).unwrap().to_owned()).collect::<Vec<_>>();
+    let shown = async || hub.json("GET", "/api/settings/backups", Value::Null).await["hub"].clone();
+    let run = |at: i64| {
+        hub.clock(at);
+        tick(&hub.app)
+    };
+    // GitHub refuses: the copy goes out, the run failed, and the next one gets other names, because nothing is replaced.
+    status.store(500, Ordering::Relaxed);
+    run(DAY_ONE).await.unwrap();
+    assert_eq!(names(), ["temuku.db.age", "temuku.key.age"]);
+    let failed = shown().await;
+    assert_eq!((&failed["ok"], failed["message"].as_str().unwrap().ends_with("The copy in the bucket worked.")), (&json!(false), true), "{failed}");
+    status.store(201, Ordering::Relaxed);
+    run(DAY_ONE + 3600).await.unwrap();
+    assert_eq!(names(), ["temuku.040000.db.age", "temuku.040000.key.age"]);
+    assert_eq!(sent.lock().unwrap().drain(..).map(|(n, _)| n).collect::<Vec<_>>(), ["temuku.040000.db.age", "temuku.040000.key.age"]);
+    // Every 6 hours. A copy that fails is said, and the backup worked.
+    run(DAY_ONE + 6 * 3600 - 1).await.unwrap();
+    assert!(names().is_empty());
+    *refuse.lock().unwrap() = Some("The bucket answered with HTTP 503.");
+    run(DAY_ONE + 6 * 3600).await.unwrap();
+    let worked = shown().await;
+    assert_eq!((&worked["ok"], &worked["message"]), (&json!(true), &json!("The copy in the bucket failed: The bucket answered with HTTP 503.")));
+    let bucket = hub.json("GET", "/api/settings/bucket", Value::Null).await;
+    assert_eq!((&bucket["error"], &bucket["worked_at"]), (&json!("The bucket answered with HTTP 503."), &json!(DAY_ONE + 3600)));
 }
