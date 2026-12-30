@@ -7,6 +7,13 @@ export type Place = { href: string; title: string; note: string; icon: IconName;
 
 type Known = { servers: Pick<ServerSummary, 'id' | 'name'>[]; projects: ProjectSummary[] | null; agents: boolean; admin: boolean }
 
+const PROJECT_PLACES: [section: string, title: string, icon: IconName, words?: string][] = [
+  ['shared', 'Shared variables', 'braces'],
+  ['domains', 'Domains', 'network'],
+  ['server', 'Isolated network', 'network', 'isolation server share services'],
+  ['file', 'Project file', 'log', 'export import save template json'],
+]
+
 /** Every place the user may open, from what the browser knows already. */
 export function places({ servers, projects, agents, admin }: Known): Place[] {
   const page = (href: string, title: string, icon: IconName, words?: string): Place => ({ href, title, note: '', icon, words })
@@ -21,6 +28,8 @@ export function places({ servers, projects, agents, admin }: Known): Place[] {
           page('/groups', 'Groups', 'project'),
           page('/settings', 'Hub settings', 'settings', 'telegram webhook discord slack ping alerts test messages'),
           { ...page('/settings?section=mute', 'Mute every server', 'mute', 'quiet maintenance'), note: 'Hub settings', deep: true },
+          { ...page('/settings?section=backups', 'Backups', 'disk', 'github repository second copy bucket s3 r2 key'), note: 'Hub settings', deep: true },
+          { ...page('/settings?section=activity', 'Activity', 'log', 'audit log login history who'), note: 'Hub settings', deep: true },
           { ...page('/settings?section=domains', 'Domains', 'network', 'dns records certificate ssl'), note: 'Hub settings', deep: true },
         ]
       : []),
@@ -37,8 +46,11 @@ export function places({ servers, projects, agents, admin }: Known): Place[] {
     ...(projects ?? []).flatMap((p) =>
       PROJECT_PAGES.filter((page) => page === 'metrics' || (page !== 'canvas' && admin)).map((page) => ({ href: projectHref(p.id, page), title: PROJECT_TITLES[page], note: p.name, icon: PROJECT_ICONS[page], deep: true })),
     ),
-    ...(admin ? (projects ?? []).map((p) => ({ href: `${projectHref(p.id, 'settings')}?section=shared`, title: 'Shared variables', note: p.name, icon: 'braces' as const, deep: true })) : []),
-    ...(admin ? (projects ?? []).map((p) => ({ href: `${projectHref(p.id, 'settings')}?section=domains`, title: 'Domains', note: p.name, icon: 'network' as const, deep: true })) : []),
+    ...(admin
+      ? (projects ?? []).flatMap((p) =>
+          PROJECT_PLACES.map(([section, title, icon, words]) => ({ href: `${projectHref(p.id, 'settings')}?section=${section}`, title, note: p.name, icon, words, deep: true })),
+        )
+      : []),
   ]
 }
 

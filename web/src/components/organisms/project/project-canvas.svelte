@@ -226,6 +226,7 @@
       {@const config = s.app?.config}
       {@const changes = config?.pending ? countChanges([config]) : 0}
       {@const fresh = s.app?.status === 'new'}
+      {@const failing = s.app?.status === 'failing' ? s.app.failing : null}
       {@const bad = broken(config?.refs ?? s.external?.refs ?? []).length > 0}
       <div class="absolute" style:transform="translate({b.x}px, {b.y}px)" style:width="{CARD.w}px">
         <a
@@ -250,10 +251,11 @@
             {#if changes}<span class="rounded-md px-1.5 py-0.5 text-xs font-medium {fresh ? 'bg-ok/15 text-ok' : 'bg-s2/15 text-s2'}">{fresh ? 'New' : 'Edited'}</span>{/if}
           </span>
           <span class="mt-auto flex min-w-0 items-end justify-between gap-2">
-            {#if fresh && changes && !s.app?.latest}<span class="text-muted-ink text-sm">Ready to deploy</span>{:else}<ServiceState service={s} />{/if}
-            {#if bad}<span class="text-warn flex items-center gap-1.5 text-xs whitespace-nowrap"><Icon name="alert" />Broken reference</span>
-            {:else if changes && !fresh}<span class="text-muted-ink text-xs whitespace-nowrap">{changes} {changes === 1 ? 'change' : 'changes'}</span>{/if}
+            {#if fresh && changes && !s.app?.latest}<span class="text-muted-ink text-sm">Ready to deploy</span>{:else}<ServiceState service={s} why={false} />{/if}
+            {#if bad}<span class="text-warn flex items-center gap-1.5 text-xs whitespace-nowrap"><Icon name="alert" /><span class={failing ? 'sr-only' : ''}>Broken reference</span></span>
+            {:else if changes && !fresh && !failing}<span class="text-muted-ink text-xs whitespace-nowrap">{changes} {changes === 1 ? 'change' : 'changes'}</span>{/if}
           </span>
+          {#if failing}<span class="text-muted-ink truncate text-xs" title={failing.why}>{failing.why}</span>{/if}
         </a>
         {#if s.app}<span class="absolute -top-3.5 right-4 z-20"><AgentProposalMark {project} app={s.id} /></span>{/if}
         {#each s.volumes as volume (volume)}
