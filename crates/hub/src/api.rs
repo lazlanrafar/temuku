@@ -230,6 +230,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/deploy/apps/{app}/tenants/{tenant}", delete(deploy_api::drop_tenant))
         .route("/api/deploy/apps/{app}/tenants/{tenant}/use", post(deploy_api::use_tenant))
         .route("/api/deploy/apps/{app}/logs", get(deployer::logs))
+        .route("/api/deploy/apps/{app}/logs/history", get(log_history::get))
         .route("/api/deploy/apps/{app}/cron", get(cron::runs))
         .route("/api/deploy/apps/{app}/cron/{name}/run", post(cron::run))
         .route("/api/deploy/apps/{app}/backups", get(backup_runs::get).patch(backup_runs::update).post(backup_runs::start))

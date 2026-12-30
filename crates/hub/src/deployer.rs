@@ -21,7 +21,7 @@ use futures_util::stream::{self, Stream};
 use rusqlite::{params, OptionalExtension};
 use serde::Deserialize;
 use std::{collections::HashMap, convert::Infallible, time::Duration};
-use temuku_proto::deploy::{check, Backup, Docker, Dumped, FromDeployer, Restore, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
+use temuku_proto::deploy::{check, Backup, Docker, Dumped, FindLogs, FromDeployer, LogLine, Restore, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
 use tokio::{
     sync::{
         mpsc::{self, error::TrySendError},
@@ -499,6 +499,17 @@ pub async fn restore(app: &App, server: &str, slug: String, restore: Restore) ->
         Ok(Ok(FromDeployer::Restore { tables, .. })) => Ok(tables),
         Ok(_) => Err(("The deployer lost its connection during the restore, or it was busy with other questions.".into(), true)),
         Err(_) => Err((format!("The deployer did not answer within {} hours.", BACKUP.as_secs() / 3600), true)),
+    }
+}
+
+/// Lines of the stored log of the app `slug`, the newest first, and whether older ones match. Values are still in them.
+pub async fn find_logs(app: &App, server: &str, slug: String, find: FindLogs) -> Result<(Vec<LogLine>, bool), ApiError> {
+    let ask = Box::new(move |ask| ToDeployer::FindLogs { ask, app: slug, find });
+    match timeout(LOOK, asked(app, server, ask)?).await {
+        Ok(Ok(FromDeployer::LogLines { error: Some(why), .. })) => Err(ApiError::conflict("logs_not_read", &deploy::plain(&why))),
+        Ok(Ok(FromDeployer::LogLines { lines, more, .. })) => Ok((lines, more)),
+        Ok(_) => Err(busy()),
+        Err(_) => Err(ApiError::new(StatusCode::GATEWAY_TIMEOUT, "deployer_slow", "The deployer did not answer in time. Try again.")),
     }
 }
 

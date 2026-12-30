@@ -457,6 +457,14 @@ pub struct Setup {
     pub mounts: Vec<Mount>,
 }
 
+impl Setup {
+    /// What must not reach a log: the values of its env and the content of its files.
+    pub fn secrets(&self) -> Vec<String> {
+        let env = self.env.iter().filter_map(|e| Some(e.split_once('=')?.1.to_string()));
+        env.chain(self.mounts.iter().filter(|m| m.r#type == "bind").filter_map(|m| std::fs::read_to_string(&m.source).ok())).collect()
+    }
+}
+
 pub fn setup(id: &str) -> Result<Setup> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
@@ -781,6 +789,17 @@ pub fn logs(name: &str, tail: u32, follow: bool) -> Result<(impl Read, UnixStrea
         handle.set_read_timeout(None)?;
     }
     Ok((Frames { from: answer.body, left: 0, kind: 1, stderr: None }, handle))
+}
+
+/// What a container wrote from a moment on, in Unix nanoseconds, and what it writes from now on, as Docker sends it: with
+/// its headers, and its time before each piece. Returns what came with the answer already, and the rest without waiting.
+pub fn follow(id: &str, from: i64) -> Result<(Vec<u8>, UnixStream)> {
+    let path = format!("/containers/{id}/logs?stdout=1&stderr=1&follow=1&timestamps=1&since={}.{:09}", from / 1_000_000_000, from % 1_000_000_000);
+    let body = open("GET", &path, "", None, QUICK)?.body;
+    let early = body.buffer().to_vec();
+    let stream = body.into_inner();
+    stream.set_nonblocking(true)?;
+    Ok((early, stream))
 }
 
 /// Takes out the 8 byte headers that Docker puts between the pieces of stdout and stderr.

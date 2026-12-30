@@ -17,6 +17,7 @@ mod disk;
 mod github_app;
 mod hub_backup;
 mod live;
+mod log_history;
 mod managed;
 mod mcp;
 mod monitor;
@@ -29,8 +30,8 @@ mod proposals;
 mod redact;
 mod references;
 mod tenants;
-#[cfg(test)]
 mod traffic;
+#[cfg(test)]
 mod tests;
 mod users;
 mod vault;

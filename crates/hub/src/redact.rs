@@ -7,7 +7,7 @@ use std::collections::HashMap;
 /// Shorter ones are words like `true` or `3000`, which would turn the text into holes.
 const SHORTEST: usize = 6;
 /// The deployer cuts a longer line into pieces.
-const LONG_LINE: usize = 8 * 1024;
+pub const LONG_LINE: usize = 8 * 1024;
 
 #[derive(Default)]
 pub struct Hidden {

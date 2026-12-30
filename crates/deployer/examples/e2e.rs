@@ -68,6 +68,15 @@ fn app() -> ! {
             sleep(Duration::from_micros(200));
         })),
         "slow" => sleep(Duration::from_secs(6)),
+        // Numbered lines, so that a gap or a double in the stored log can be seen, and one that Docker cuts into pieces.
+        "counts" => drop(thread::spawn(|| {
+            let var = |k: &str| env::var(k).unwrap_or_default();
+            println!("long {} {}", var("RUN"), "x".repeat(40_000));
+            for n in 1..=u64::MAX {
+                println!("{} {n} {}", var("RUN"), var("SECRET"));
+                sleep(ms(5));
+            }
+        })),
         _ => {}
     }
     let status: u16 = var("STATUS").parse().unwrap_or(200);
@@ -229,6 +238,7 @@ fn deployer() -> Child {
             ("TEMUKU_ROUTES", ROUTES),
             ("TEMUKU_NETWORK", "coolify"),
             ("TEMUKU_CERT_RESOLVER", "letsencrypt"),
+            ("TEMUKU_METRICS", "http://127.0.0.1:8082/metrics"),
             // Only the e2e build reads it: backups go to the fake GitHub of `uploads`.
             ("TEMUKU_E2E_UPLOADS", "127.0.0.1:8091"),
         ])
@@ -238,7 +248,6 @@ fn deployer() -> Child {
         .unwrap()
 }
 
-            ("TEMUKU_METRICS", "http://127.0.0.1:8082/metrics"),
 #[derive(Default)]
 struct Visits {
     answers: BTreeMap<String, usize>,
@@ -614,15 +623,6 @@ fn main() {
         until("no run is left", 20, || sh("docker ps -aq --filter name=-cron- | wc -l") == "0");
     }
 
-    if want("cleanup") {
-        title("docker cleanup");
-        for tag in ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "foreign"] {
-            build(tag, "normal", "");
-        }
-        let has = |tag: &str| !sh(&format!("docker images -q --filter label=t={tag}")).is_empty();
-        let ask = |n: u32, clean: bool| -> Docker {
-            let from = t.hub.mark();
-            t.hub.send(json!({ "type": "docker", "ask": n, "registries": ["localhost:5000"], "clean": clean }));
     if want("logs") {
         build("counts", "counts", "");
         stored_logs(&t);
@@ -632,6 +632,15 @@ fn main() {
         traffic(&t);
     }
 
+    if want("cleanup") {
+        title("docker cleanup");
+        for tag in ["c1", "c2", "c3", "c4", "c5", "c6", "c7", "foreign"] {
+            build(tag, "normal", "");
+        }
+        let has = |tag: &str| !sh(&format!("docker images -q --filter label=t={tag}")).is_empty();
+        let ask = |n: u32, clean: bool| -> Docker {
+            let from = t.hub.mark();
+            t.hub.send(json!({ "type": "docker", "ask": n, "registries": ["localhost:5000"], "clean": clean }));
             t.hub.wait("docker", from, 120, |m| if let FromDeployer::Docker(d) = m { (d.ask == n).then(|| d.clone()) } else { None }).1
         };
         t.good("tidy", t.spec("c1", "tidy.test", 201));
@@ -1156,15 +1165,6 @@ fn main() {
     exit(0)
 }
 
-/// Hex, as the deployer answers it.
-fn sha256(bytes: &[u8]) -> String {
-    data_encoding::HEXLOWER.encode(temuku_age::digest::digest(&temuku_age::digest::SHA256, bytes).as_ref())
-}
-
-/// The databases of the Postgres of the backups.
-fn databases() -> String {
-    sh("docker exec temuku-pgb-live psql -U postgres -tAc \"select string_agg(datname, ',' order by datname) from pg_database\"")
-}
 fn stored_logs(t: &Test) {
     title("logs are kept over deploys, a restart of the deployer and failed versions");
     let ask = AtomicI64::new(1000);
@@ -1300,6 +1300,15 @@ fn traffic(t: &Test) {
     t.good("traffic", json!({ "do": "remove" }));
 }
 
+/// Hex, as the deployer answers it.
+fn sha256(bytes: &[u8]) -> String {
+    data_encoding::HEXLOWER.encode(temuku_age::digest::digest(&temuku_age::digest::SHA256, bytes).as_ref())
+}
+
+/// The databases of the Postgres of the backups.
+fn databases() -> String {
+    sh("docker exec temuku-pgb-live psql -U postgres -tAc \"select string_agg(datname, ',' order by datname) from pg_database\"")
+}
 
 /// Restores of the backups that `backup` made: one into a new database that the app then uses, one of `postgres`, and the
 /// weekly test on a good and on a changed file. Asset 1 is shop, 2 postgres, 3 shop with one byte changed. Each comes with

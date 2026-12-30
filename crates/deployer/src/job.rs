@@ -6,6 +6,7 @@ use crate::{
     domains::Domains,
     docker::{self, Create, Endpoint, HostConfig, LogConfig, LogLimits, Mount, Networking, RestartPolicy},
     live::Outbox,
+    log_store::Logs,
     login, route,
     state::{self, Folder, Next, State, Version},
     web,
@@ -17,7 +18,7 @@ use std::{
     hash::{DefaultHasher, Hash, Hasher},
     io::Read,
     path::Path,
-    sync::{atomic::AtomicUsize, Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{atomic::{AtomicBool, AtomicUsize}, Arc, Condvar, Mutex, MutexGuard, PoisonError},
     thread::{self, sleep},
     time::{Duration, Instant},
 };
@@ -33,7 +34,7 @@ const MAX_PULLS: usize = 2;
 const MAX_JOBS: usize = 32;
 /// Of each app: the current version and four to roll back to.
 pub const KEEP_IMAGES: usize = 5;
-const MIN_FREE: u64 = 1 << 30;
+pub const MIN_FREE: u64 = 1 << 30;
 /// An image can be many times larger than its download, so a pull ends when less than this is left.
 const LAST_FREE: u64 = 512 << 20;
 /// How long a version that was stopped is started again. Docker may need the room of the new one first.
@@ -55,10 +56,10 @@ pub struct Deployer {
     /// One backup at a time.
     pub backing: Mutex<()>,
     pub domains: Domains,
-}
     pub logs: Logs,
     /// The hub wants `traffic`.
     pub traffic: AtomicBool,
+}
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -290,6 +291,7 @@ impl Deployer {
         let name = route::container(app, job, false);
         docker::create(&name, &self.container(app, &version, spec, mounts)).map_err(text)?;
         docker::start(&name).map_err(|e| format!("The new version does not start. {e}."))?;
+        self.logs.follow(app, job);
 
         self.step(folder, state, job, Step::Checking)?;
         self.healthy(&name, spec).inspect_err(|_| keep_log(folder, &name)).map_err(|why| {
@@ -643,7 +645,10 @@ impl Deployer {
         create.networking_config.endpoints_config.values_mut().for_each(|e| e.aliases.clear());
         remove_pre(app, &version.job).map_err(text)?;
         let (limit, started) = (Duration::from_secs(spec.health_secs.into()), Instant::now());
-        let ran = docker::create(&name, &create).and_then(|()| docker::start(&name)).and_then(|()| docker::wait(&name, limit));
+        let ran = docker::create(&name, &create).and_then(|()| docker::start(&name)).and_then(|()| {
+            self.logs.follow(app, &format!("{}-pre", version.job));
+            docker::wait(&name, limit)
+        });
         let result = match ran {
             Ok(0) => Ok(()),
             Ok(code) => Err(format!("The pre-deploy command ended with exit code {code}")),
@@ -747,6 +752,9 @@ impl Deployer {
             // A run of a scheduled job can end and remove itself meanwhile.
             docker::stop(&c.id, state.current.as_ref().map_or(30, |c| c.stop_secs)).or_else(|e| if e.missing() { Ok(()) } else { Err(e) }).map_err(text)?;
             docker::remove(&c.id).map_err(text)?;
+        }
+        if data {
+            self.logs.forget(app);
         }
         let mut left = vec![];
         for image in std::mem::take(&mut state.images) {
@@ -894,11 +902,12 @@ pub fn last_lines<'a>(name: &str, secrets: impl Iterator<Item = &'a String>) -> 
         }
         lines.insert(0, line);
     }
-    let mut text = lines.join(" / ");
-    for secret in secrets.filter(|v| v.len() >= 6) {
-        text = text.replace(secret.as_str(), "[hidden]");
-    }
-    text
+    scrub(&lines.join(" / "), secrets)
+}
+
+/// Shorter values are words like `true` or `3000`, which would turn the text into holes.
+pub fn scrub<'a>(text: &str, secrets: impl Iterator<Item = &'a String>) -> String {
+    secrets.filter(|v| v.len() >= 6).fold(text.to_string(), |text, secret| text.replace(secret.as_str(), "[hidden]"))
 }
 
 /// Only on the server: a log can hold secrets, so it never goes into a message.
@@ -931,7 +940,7 @@ fn name_free(cfg: &Config, app: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn enough_disk(docker: &Path, enough: impl Fn(u64, u64) -> bool) -> Result<(), String> {
+pub fn enough_disk(docker: &Path, enough: impl Fn(u64, u64) -> bool) -> Result<(), String> {
     // Newer Docker versions keep images beside its own folder.
     for path in [docker, Path::new("/var/lib/containerd")].iter().filter(|p| p.exists()) {
         let mut s: libc::statvfs = unsafe { std::mem::zeroed() };

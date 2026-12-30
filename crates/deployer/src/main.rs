@@ -9,13 +9,14 @@ mod domains;
 mod fake;
 mod job;
 mod live;
+mod log_store;
 mod login;
 mod logs;
 mod route;
 mod state;
 mod tenant;
-mod web;
 mod traffic;
+mod web;
 
 use std::{env, process::ExitCode, sync::Arc};
 
@@ -36,9 +37,9 @@ fn start() -> Result<(), String> {
     deployer.recover();
     deployer.schedule();
     deployer.watch_domains();
-    temuku_link::stay(&url, &token, &live::DOOR, "connection to the hub", |ws, tcp| live::follow(ws, tcp, &deployer))
     deployer.keep_logs();
     deployer.count_traffic();
+    temuku_link::stay(&url, &token, &live::DOOR, "connection to the hub", |ws, tcp| live::follow(ws, tcp, &deployer))
 }
 
 fn main() -> ExitCode {
