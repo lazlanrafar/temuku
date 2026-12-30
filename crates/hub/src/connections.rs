@@ -43,7 +43,8 @@ pub struct Caller {
 }
 
 impl Caller {
-    /// A user who is no longer an admin leaves their agents with reading.
+    /// Reading is what a connection is: one that may not even do that has no use, so it cannot be left out, and what it can
+    /// read is limited by its servers. A user who is no longer an admin leaves their agents with reading.
     pub fn may(&self, right: Right) -> bool {
         right == Right::Read || self.user.admin && self.rights.contains(&right)
     }

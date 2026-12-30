@@ -378,14 +378,6 @@ pub fn publish(app: &App, conn: &Connection, id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// Every app the viewer may see, for a browser that missed events.
-pub fn events(app: &App, viewer: Option<&str>) -> Result<Vec<String>, ApiError> {
-    let conn = app.conn();
-    let rows = list(&conn, viewer, None)?;
-    let servers: Vec<String> = rows.iter().map(|row| row.server_id.clone()).collect();
-    servers.into_iter().zip(views(&conn, rows, false)?).map(|(server, view)| event(&server, &view)).collect()
-}
-
 fn view_one(conn: &Connection, row: Row, admin: bool) -> Result<DeployApp, ApiError> {
     let names = projects::names(conn, &row.project_id)?;
     view(conn, row, admin, &names)

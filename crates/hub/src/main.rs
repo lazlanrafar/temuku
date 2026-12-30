@@ -16,6 +16,7 @@ mod domains;
 mod disk;
 mod github_app;
 mod hub_backup;
+mod listen;
 mod live;
 mod managed;
 mod mcp;
@@ -58,6 +59,8 @@ pub struct Config {
     pub agent_dir: Option<PathBuf>,
     /// The key of the encrypted columns. `temuku.key` in the data folder when not set.
     pub key_file: Option<PathBuf>,
+    /// A reverse proxy stands in front, so its X-Forwarded-For tells who asks.
+    pub behind_proxy: bool,
 }
 
 pub struct App {
@@ -67,6 +70,8 @@ pub struct App {
     pub events: broadcast::Sender<live::Event>,
     /// Open event streams.
     pub viewers: watch::Sender<usize>,
+    /// The user and the session of each open event stream.
+    pub streams: Mutex<Vec<(String, [u8; 32])>>,
     /// Open event streams per server whose page asks for the whole report.
     pub chosen: Mutex<HashMap<String, usize>>,
     /// The live connection of each server. Dropping the sender ends it.
@@ -82,7 +87,12 @@ pub struct App {
     pub calls: Mutex<HashMap<String, connections::Calls>>,
     pub codes: Mutex<oauth::Codes>,
     pub token_requests: Mutex<oauth::Requests>,
+    /// One password check at a time for browsers that logged in before, links and open sessions, and one for everybody
+    /// else, so that strangers never hold up people who use this hub. argon2 takes 19 MB for each.
     pub hashing: Semaphore,
+    pub hashing_strangers: Semaphore,
+    /// When somebody last asked for a look at the domains of an app.
+    pub domain_checks: Mutex<HashMap<String, i64>>,
     pub downloads: Arc<Semaphore>,
     pub started: i64,
     pub telegram_api: String,
@@ -111,6 +121,7 @@ impl App {
             config,
             events: broadcast::channel(256).0,
             viewers: watch::channel(0).0,
+            streams: Mutex::default(),
             chosen: Mutex::default(),
             agents: Mutex::default(),
             deployers: Mutex::default(),
@@ -122,6 +133,8 @@ impl App {
             codes: Mutex::default(),
             token_requests: Mutex::default(),
             hashing: Semaphore::new(1),
+            hashing_strangers: Semaphore::new(1),
+            domain_checks: Mutex::default(),
             downloads: Arc::new(Semaphore::new(api::DOWNLOADS)),
             started,
             telegram_api: "https://api.telegram.org".into(),
@@ -200,15 +213,27 @@ fn public_url(value: &str) -> Result<String, String> {
     }
 }
 
+/// The hub speaks no TLS, so an https address means a proxy.
+fn behind_proxy(value: Option<&str>, public_url: &str) -> Result<bool, String> {
+    match value {
+        None => Ok(public_url.starts_with("https://")),
+        Some("1") => Ok(true),
+        Some("0") => Ok(false),
+        Some(_) => Err("TEMUKU_BEHIND_PROXY must be 1 when a reverse proxy stands in front of the hub, or 0 when none does".into()),
+    }
+}
+
 fn config() -> Result<Config, String> {
     let var = |name: &str| env::var(name).ok().filter(|v| !v.is_empty());
+    let public_url = public_url(&var("TEMUKU_PUBLIC_URL").unwrap_or_default())?;
     Ok(Config {
+        behind_proxy: behind_proxy(var("TEMUKU_BEHIND_PROXY").as_deref(), &public_url)?,
         listen: var("TEMUKU_LISTEN")
             .unwrap_or_else(|| "0.0.0.0:8090".into())
             .parse()
             .map_err(|_| "TEMUKU_LISTEN must look like 0.0.0.0:8090")?,
         data_dir: var("TEMUKU_DATA_DIR").unwrap_or_else(|| "./data".into()).into(),
-        public_url: public_url(&var("TEMUKU_PUBLIC_URL").unwrap_or_default())?,
+        public_url,
         agent_dir: var("TEMUKU_AGENT_DIR").map(Into::into),
         key_file: var("TEMUKU_KEY_FILE").map(Into::into),
     })
@@ -274,11 +299,6 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
         tokio::spawn(backup_runs::schedule(app.clone()));
         tokio::spawn(hub_backup::schedule(app.clone()));
         println!("temuku-hub {VERSION} listens on {}", listener.local_addr()?);
-        let mut stopping = app.stopping.subscribe();
-        let server = axum::serve(listener, api::router(app.clone()).into_make_service_with_connect_info::<SocketAddr>())
-            .with_graceful_shutdown(async move {
-                let _ = stopping.wait_for(|s| *s).await;
-            });
         let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
         let shutdown = async {
             tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
@@ -286,7 +306,8 @@ fn serve() -> Result<(), Box<dyn std::error::Error>> {
             app.stopping.send_replace(true);
             tokio::time::sleep(Duration::from_secs(5)).await;
         };
-        tokio::select! { r = async { server.await } => r, () = shutdown => Ok(()) }
+        tokio::select! { () = listen::serve(listener, app.clone(), listen::CONNECTIONS, listen::FIRST) => {}, () = shutdown => {} }
+        std::io::Result::Ok(())
     })?;
     Ok(())
 }
@@ -349,5 +370,13 @@ mod setting_tests {
         ] {
             assert_eq!(super::public_url(given).unwrap(), kept);
         }
+    }
+
+    #[test]
+    fn an_https_address_means_a_proxy_unless_it_is_said() {
+        let is = |value, url| super::behind_proxy(value, url);
+        assert_eq!((is(None, "https://a.test"), is(None, "http://a.test"), is(None, "")), (Ok(true), Ok(false), Ok(false)));
+        assert_eq!((is(Some("0"), "https://a.test"), is(Some("1"), "")), (Ok(false), Ok(true)));
+        assert!(is(Some("yes"), "").is_err());
     }
 }

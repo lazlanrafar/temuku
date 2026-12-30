@@ -380,7 +380,7 @@ pub async fn token(State(app): State<Shared>, req: Request) -> Response {
     if let Err(e) = hub(&app) {
         return e.into_response();
     }
-    let from = auth::caller_ip(req.headers(), req.extensions());
+    let from = auth::caller_ip(&app, req.headers(), req.extensions());
     let form = form(req).await;
     let done = app.blocking(move |app| Ok(answer(app, from, form))).await.unwrap_or_else(|e| Err(failed(e)));
     match done {

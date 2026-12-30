@@ -110,11 +110,11 @@ Each app writes `TEMUKU_ROUTES/temuku-NAME.yml` atomically (temp file beside the
 
 ## Connection
 
-The deployer connects to `GET /api/deployer/live` over TLS with `Authorization: Bearer tmr_...` (rejecting browser `Origin` headers). One connection per server; duplicate active clients trigger an hourly alert. Pings every 20 s, 60 s silence timeout, 2 to 60 s backoff.
+The deployer connects to `GET /api/deployer/live` over TLS with `Authorization: Bearer tmr_...` (rejecting browser `Origin` headers). One connection per server. Telegram and the webhook hear, at most once an hour, when two programs use one token, and when a deployer connects from another public address or reports other public addresses than before. That compares with the last 8 addresses since the token was made. A peer address that is never the server's own and keeps changing (a CDN in front of the hub, a line without a fixed address) is told twice and then ignored. Pings every 20 s, 60 s silence timeout, 2 to 60 s backoff.
 
 - `hello`: verifies protocol version and reports server public IPs (`addresses`) and running container IPs (`address`).
 - `run`: executes or returns cached results for a job ID (CUID2 string since v1.1.0; pre-1.1.0 deployers are rejected).
-- `check_domains` (v1.3.0+), `run_cron`, `docker`, `tenant`, `backup` (`others` in v1.0.3+), `restore`, `remove` (`data: true` in v0.6.1+): RPC messages handled concurrently (up to 4 background ops).
+- `check_domains` (v1.3.0+; viewers may ask too, once in 10 s per app, else `429 too_soon`), `run_cron`, `docker`, `tenant`, `backup` (`others` in v1.0.3+), `restore`, `remove` (`data: true` in v0.6.1+): RPC messages handled concurrently (up to 4 background ops).
 - **Log streams**: max 4 per server, 500-line backlog, 64 KB/s cap (drops and counts overflow). Always follows the app's newest container without blocking deploys.
 
 ## Hub API

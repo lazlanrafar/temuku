@@ -2,9 +2,9 @@
 use crate::{
     alerts, apps, backup_runs, backups,
     auth::{self, User},
-    cloudflare, connections, cron, db, deploy, deploy_api, deployer, disk, github_app,
+    cloudflare, connections, cron, db, deploy_api, deployer, disk, github_app,
     live::{self, Viewer},
-    mcp, monitor, notify, oauth, passkey, projects, projects_api, proposals, users, App, Shared, VERSION,
+    mcp, monitor, notify, oauth, passkey, projects_api, proposals, users, App, Shared, VERSION,
 };
 use axum::{
     body::{to_bytes, Body as Content},
@@ -145,7 +145,9 @@ async fn csrf(State(app): State<Shared>, req: Request, next: Next) -> Response {
 
 async fn security_headers(State(app): State<Shared>, req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
-    // Over http the header would be ignored, and a hub on a LAN address must stay reachable that way.
+    // Over http the header would be ignored, and a hub on a LAN address must stay reachable that way. Without
+    // includeSubDomains and preload: they would also bind other sites of the owner below this name, which may still speak
+    // http, and cannot be taken back for a year. The login cookies need neither, their __Host- prefix keeps them to https.
     if app.config.public_url.starts_with("https://") {
         res.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
     }
@@ -821,16 +823,13 @@ async fn put_settings(State(app): State<Shared>, Body(body): Body<NewSettings>) 
         return Err(ApiError::bad("invalid_chat_id", "Use the numeric chat id or the @name of a channel."));
     }
     let ping_url = body.ping_url.trim().to_owned();
-    let url_ok = |url: &str| {
-        let http = |u: Uri| matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some_and(|h| !h.is_empty());
-        url.is_empty() || (url.len() <= 2048 && url.parse().is_ok_and(http))
-    };
+    let url_ok = |url: &str| url.is_empty() || notify::url_ok(url);
     if !url_ok(&ping_url) {
-        return Err(ApiError::bad("invalid_ping_url", "Use a ping URL that starts with http:// or https://."));
+        return Err(ApiError::bad("invalid_ping_url", "Use a ping URL that starts with http:// or https:// and does not lead to a link-local or cloud metadata address."));
     }
     let webhook_url = body.webhook_url.map(|u| u.trim().to_owned());
     if webhook_url.as_deref().is_some_and(|u| !url_ok(u)) {
-        return Err(ApiError::bad("invalid_webhook_url", "Use a webhook URL that starts with http:// or https://."));
+        return Err(ApiError::bad("invalid_webhook_url", "Use a webhook URL that starts with http:// or https:// and does not lead to a link-local or cloud metadata address."));
     }
     app.blocking(move |app| {
         let conn = app.conn();
@@ -901,7 +900,7 @@ async fn events(
     let mut recheck = tokio::time::interval(Duration::from_secs(60));
     recheck.reset();
     let chosen: Option<String> = query.ok().and_then(|q| q.0.server);
-    let viewer = Viewer::new(&app, chosen.clone());
+    let viewer = Viewer::new(&app, &user, chosen.clone())?;
     let mut queue: VecDeque<(&str, Arc<str>)> = VecDeque::new();
     let mut doubt = false;
     let next = async move || loop {
@@ -928,24 +927,9 @@ async fn events(
                 // Only an admin has no limits.
                 Ok(live::Event::Proposal { json }) if scope.is_none() => queue.push_back(("proposal", json)),
                 Ok(_) => {}
-                // A slow browser missed updates: send the current state of every server and app instead.
-                Err(RecvError::Lagged(_)) => {
-                    rx = rx.resubscribe();
-                    let who = user.clone();
-                    let all = app.blocking(move |app| summaries(app, who.viewer())).await.ok()?;
-                    queue.extend(all.iter().filter_map(|s| serde_json::to_string(s).ok()).map(|json| ("server", json.into())));
-                    let who = user.clone();
-                    let apps = app.blocking(move |app| deploy::events(app, who.viewer())).await.ok()?;
-                    queue.extend(apps.into_iter().map(|json| ("deploy", json.into())));
-                    let who = user.clone();
-                    let projects = app.blocking(move |app| Ok(projects::events(&app.conn(), who.viewer())?)).await.ok()?;
-                    queue.extend(projects.into_iter().map(|json| ("project", json.into())));
-                    if scope.is_none() {
-                        let proposal = app.blocking(move |app| Ok(proposals::latest(&app.conn())?)).await.ok()?;
-                        queue.extend(proposal.map(|json| ("proposal", json.into())));
-                    }
-                }
-                Err(RecvError::Closed) => return None,
+                // Also of a slow browser that missed updates: it connects again and asks for everything, as after any
+                // break. So one that never reads costs the hub nothing.
+                Err(RecvError::Lagged(_) | RecvError::Closed) => return None,
             },
             _ = recheck.tick() => doubt = true,
             _ = access.changed() => doubt = true,

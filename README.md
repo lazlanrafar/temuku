@@ -68,7 +68,7 @@ curl -fsSL https://github.com/lazlanrafar/temuku/releases/latest/download/instal
 
 ### Reverse proxy and first login
 
-Both Docker Compose and native installs listen on `127.0.0.1:8090`. Put an HTTPS proxy in front and do not expose port `8090` directly, since the hub relies on the proxy to enforce request timeouts. A minimal Caddy config:
+Both Docker Compose and native installs listen on `127.0.0.1:8090`. Put an HTTPS proxy in front and do not expose port `8090` directly: the hub speaks no TLS itself. A minimal Caddy config:
 
 ```
 temuku.example.com {
@@ -76,6 +76,8 @@ temuku.example.com {
 	reverse_proxy 127.0.0.1:8090
 }
 ```
+
+With an `https://` address the hub expects the proxy and takes the address of a visitor from its `X-Forwarded-For`. Set `TEMUKU_BEHIND_PROXY=1` if you use a proxy with an `http://` address, or `0` if the hub has no proxy. Without a proxy anybody could write that header.
 
 Open your URL and create the first admin account using the setup code. Until a user exists, the hub prints the code on startup and stores it in `setup-code` inside its data directory:
 
@@ -149,7 +151,7 @@ Paste a webhook URL under **Hub settings**. Discord and Slack URLs are formatted
 
 ### Dead-man's switch
 
-If the hub's own host goes down, it cannot send alerts. Add a check at a service like Healthchecks.io and enter its ping URL under **Hub settings**.
+If the hub's own host goes down, it cannot send alerts. Add a check at a service like Healthchecks.io and enter its ping URL under **Hub settings**. Enter the final address: the hub does not follow redirects.
 
 ## Update and remove
 
@@ -161,6 +163,8 @@ If the hub's own host goes down, it cannot send alerts. Add a check at a service
 
 ### Upgrade notes
 
+- `1.5` no longer follows redirects of the ping URL. If yours answers with one (for example from `http` to `https`), save the address it leads to.
+- `1.5` takes the address of a visitor from `X-Forwarded-For` only behind a proxy. If your proxy serves the hub at an `http://` address, set `TEMUKU_BEHIND_PROXY=1`.
 - Upgrading from `0.7` or older to `1.0` over HTTPS renames the session cookie, so everyone signs in again once.
 - Upgrading from `0.3` or older renames the initial account to `admin` (same password). You can rename it under **Account**.
 - Always update the hub before updating agents. The hub flags outdated agents, and you can update them with:
@@ -234,7 +238,9 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 - **Backups**: The hub uploads its database and key file only encrypted. Whoever has the downloaded private key and access to the repository can open every stored secret, so keep that key offline.
 - **Cookies and transport**: Over HTTPS, login cookies use the `__Host-` prefix (blocking sibling subdomain injection) and the hub sends HSTS.
 - **Release provenance**: Installers verify SHA-256 checksums for download integrity. Since v1.3.4 releases are built on the maintainer's computer, without signed provenance. Releases up to v1.3.3 were built by GitHub Actions; verify those with `gh attestation verify FILE --repo lazlanrafar/temuku`.
-- **Login rate limiting**: Failed logins are capped, with a separate bucket for browsers that signed in before so brute-force attacks cannot lock you out. From a new browser, restart the hub to reset counters.
+- **Login rate limiting**: Failed logins are capped, with a separate count for browsers that signed in before, so brute-force attacks cannot lock you out. Those browsers, open sessions and passkeys also never wait behind strangers. From a new browser, restart the hub to reset counters.
+- **Stolen deployer token**: You get a message when a deployer connects from another public address or machine than before, or when two programs use its token. If it was not you, make a new install command and change the secrets of its apps.
+- **Outgoing calls**: The hub never calls link-local or cloud metadata addresses, whatever URL an admin saves. Private and loopback addresses are allowed, for receivers you host yourself.
 
 ## Develop
 

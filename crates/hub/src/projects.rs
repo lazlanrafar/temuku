@@ -142,11 +142,6 @@ fn event(server: &str, project: &str) -> String {
     json!({ "server_id": server, "project_id": project }).to_string()
 }
 
-/// One for every project the viewer may see, for a browser that missed events.
-pub fn events(conn: &Connection, viewer: Option<&str>) -> rusqlite::Result<Vec<String>> {
-    Ok(list(conn, viewer, None)?.iter().map(|p| event(&p.server_id, &p.id)).collect())
-}
-
 // ---- services
 
 /// Apps and external services share their names and ids.
