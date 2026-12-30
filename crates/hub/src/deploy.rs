@@ -4,7 +4,7 @@ use crate::{
     alerts::clip,
     api::ApiError,
     auth::User,
-    deployer, live, managed, monitor, notify,
+    deployer, health, live, managed, monitor, notify,
     projects::{self, Change, Loaded, Names, Owner, Project, Ref, Secrets},
     redact::Hidden,
     references::{self, Used},
@@ -14,7 +14,7 @@ use rusqlite::{params, types::Type, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
-use temuku_proto::deploy::{check, Action, AppState, AppStatus, CronJob, DomainState, Job, JobResult, MountedFile, Restart, Spec, Step, ToDeployer, Volume};
+use temuku_proto::deploy::{check, Action, AppState, AppStatus, CronJob, DomainState, Failing, Job, JobResult, MountedFile, RateLimit, Restart, Spec, Step, ToDeployer, Volume};
 
 /// Waiting this long without a deployer, or running this long, ends in `failed`.
 const MAX_WAIT: i64 = 15 * 60;
@@ -49,6 +49,8 @@ pub struct Config {
     restart: Restart,
     pub cron: Vec<CronJob>,
     noindex: bool,
+    maintenance: bool,
+    rate_limit: Option<RateLimit>,
 }
 
 impl Default for Config {
@@ -70,6 +72,8 @@ impl Default for Config {
             restart: Restart::Always,
             cron: Vec::new(),
             noindex: false,
+            maintenance: false,
+            rate_limit: None,
         }
     }
 }
@@ -130,6 +134,9 @@ impl Config {
         if self.memory_mb.is_some_and(|m| !(16..=1_048_576).contains(&m)) || self.milli_cpus.is_some_and(|c| !(10..=256_000).contains(&c)) {
             return bad("Use at least 16 MB of memory and 10 thousandths of a CPU.");
         }
+        if self.rate_limit.is_some_and(|r| !(1..=10_000).contains(&r.average) || !(1..=20_000).contains(&r.burst)) {
+            return bad("Use a rate limit of 1 to 10000 requests per second and a burst of 1 to 20000.");
+        }
         let names: HashSet<_> = self.volumes.iter().map(|v| &v.name).collect();
         if self.volumes.len() > 10 || names.len() != self.volumes.len() || !self.volumes.iter().all(|v| check::name(&v.name) && check::mount(&v.path)) {
             return bad("Use at most 10 volumes, each with its own name like data and a path like /var/lib/data.");
@@ -188,6 +195,7 @@ pub struct Row {
     /// tags, keep it.
     pub named_as: String,
     pub domain_states: Vec<DomainState>,
+    pub failing: Option<health::Watch>,
 }
 
 impl Row {
@@ -203,7 +211,7 @@ impl Row {
 
 const APPS: &str = "SELECT a.id, s.project_id, a.server_id, p.name, s.name, a.slug, a.image, a.tag, a.config, s.env_keys, s.refs, a.file_paths, a.changes,
     a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision, a.exit_code, a.managed, a.address, a.runtime,
-    coalesce(CAST(s.old_id AS TEXT), s.id), a.domain_states
+    coalesce(CAST(s.old_id AS TEXT), s.id), a.domain_states, a.failing
     FROM deploy_apps a JOIN services s ON s.id = a.id JOIN projects p ON p.id = s.project_id";
 
 pub fn parsed<T: DeserializeOwned>(r: &rusqlite::Row, column: usize) -> rusqlite::Result<T> {
@@ -240,6 +248,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         runtime: r.get(24)?,
         named_as: r.get(25)?,
         domain_states: parsed(r, 26)?,
+        failing: parsed(r, 27)?,
     })
 }
 
@@ -281,6 +290,11 @@ pub fn list(conn: &Connection, viewer: Option<&str>, server: Option<&str>) -> ru
     .collect()
 }
 
+/// The apps that fail, or did when they were last heard of.
+pub fn failing(conn: &Connection) -> rusqlite::Result<Vec<Row>> {
+    conn.prepare_cached(&format!("{APPS} WHERE a.failing <> 'null'"))?.query_map([], row)?.collect()
+}
+
 pub fn of_project(conn: &Connection, project: &str) -> rusqlite::Result<Vec<Row>> {
     conn.prepare_cached(&format!("{APPS} WHERE s.project_id = ? ORDER BY s.name"))?.query_map([&project], row)?.collect()
 }
@@ -306,6 +320,7 @@ pub struct DeployApp {
     runtime: Option<String>,
     /// What the deployer last saw of each domain, in the order of `domains`.
     domain_states: Vec<DomainState>,
+    failing: Option<Failing>,
     current: Option<Deploy>,
     latest: Option<Deploy>,
     config: Option<AppConfig>,
@@ -349,6 +364,7 @@ pub fn view(conn: &Connection, app: Row, admin: bool, names: &Names) -> Result<D
         image: app.image,
         domain_states: app.domain_states.into_iter().filter(|d| app.config.domains.contains(&d.domain)).collect(),
         domains: app.config.domains.clone(),
+        failing: app.failing.map(|w| w.failing).filter(|_| app.status == "failing"),
         status: app.status,
         exit_code: app.exit_code,
         managed: app.managed,
@@ -814,8 +830,8 @@ fn build(conn: &Connection, row: &Row, loaded: &Loaded, tag: &str) -> Result<Sto
         after_start,
         noindex: config.noindex,
         network: projects::network(conn, row)?,
-        maintenance: false,
-        rate_limit: None,
+        maintenance: config.maintenance,
+        rate_limit: config.rate_limit,
     };
     // References can make it larger than what was saved.
     if monitor::to_json(&spec)?.len() > MAX_SPEC {
@@ -904,6 +920,10 @@ pub fn ask_rollback(app: &App, conn: &Connection, row: &Row, to: &str, asker: &A
     stored.spec.digest = old.digest;
     // That of its project now, not of then: on the old one the other apps would not find it.
     stored.spec.network = projects::network(conn, row)?;
+    // Whether visitors are let in belongs to now, not to a version.
+    let serves = row.current_id.as_ref().map(|id| self::stored(app, conn, id)).transpose()?.flatten();
+    stored.spec.maintenance = serves.is_some_and(|s| s.spec.maintenance);
+    stored.source.config.maintenance = stored.spec.maintenance;
     enqueue(app, conn, row, "rollback", &old.tag, asker, Some(&stored))
 }
 
@@ -1098,6 +1118,7 @@ fn end(app: &App, server: &str, id: &str, from: &str, result: &JobResult, late: 
         (true, "deploy" | "rollback") => drop(crate::cron::evaluate(&tx, &row, app.now())?),
         (true, "remove") => {
             crate::cron::forget(&tx, &app_id, app.now())?;
+            health::forget(&tx, &app_id, app.now())?;
             crate::backup_runs::forget(&tx, &app_id, app.now())?;
         }
         _ => {}
@@ -1196,9 +1217,11 @@ pub fn states(app: &App, server: &str, states: &[AppState], all: bool) -> Result
         // Only domains of the app, so that a deployer cannot put words on the page of another.
         let domains: Vec<DomainState> = state.map_or(vec![], |s| s.domains.iter().filter(|d| row.config.domains.contains(&d.domain)).cloned().collect());
         alerted |= crate::domains::watch(&conn, &place, &row, &domains, now)?;
-        if row.status != status || row.current_id != current || row.exit_code != exit_code || row.address != address || row.domain_states != domains {
-            conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ?, exit_code = ?, address = ?, domain_states = ? WHERE id = ?")?
-                .execute(params![status, current, exit_code, address, monitor::to_json(&domains)?, row.id])?;
+        let (failing, ended) = health::hear(&conn, &place, &row, status, state, now)?;
+        alerted |= ended;
+        if row.failing != failing || row.status != status || row.current_id != current || row.exit_code != exit_code || row.address != address || row.domain_states != domains {
+            conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ?, exit_code = ?, address = ?, domain_states = ?, failing = ? WHERE id = ?")?
+                .execute(params![status, current, exit_code, address, monitor::to_json(&domains)?, monitor::to_json(&failing)?, row.id])?;
             if row.current_id != current {
                 // Only what the page shows as waiting depends on it.
                 let _ = projects::refresh(app, &conn, &row.project_id);

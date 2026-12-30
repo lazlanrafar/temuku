@@ -20,6 +20,7 @@ mod backups;
 mod cloudflare;
 mod cuid;
 mod deploy;
+mod health;
 mod mcp;
 mod oauth;
 mod observe;

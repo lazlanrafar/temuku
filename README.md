@@ -132,6 +132,8 @@ Temuku sends one notification when an alert opens and another when it resolves. 
 
 Labeled project apps are watched automatically after running for 30 minutes. An alert fires if a watched app disappears for 5 minutes, avoiding noise during normal deploys. Toggle watching per app, container, or service under **Apps and processes**.
 
+Apps that Temuku deploys are also checked every 30 seconds while they run. An alert opens when one fails its health check or keeps restarting for 2 minutes. Temuku only tells you; it does not restart or roll back.
+
 ### Maintenance
 
 Mute a single server or all servers during maintenance. Alerts are still logged; any alert still open when the mute expires is sent then.

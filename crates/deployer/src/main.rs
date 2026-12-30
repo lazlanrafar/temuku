@@ -7,6 +7,7 @@ mod docker;
 mod domains;
 #[cfg(test)]
 mod fake;
+mod health;
 mod job;
 mod live;
 mod log_store;
@@ -39,6 +40,7 @@ fn start() -> Result<(), String> {
     deployer.watch_networks();
     deployer.schedule();
     deployer.watch_domains();
+    deployer.watch_health();
     deployer.keep_logs();
     deployer.count_traffic();
     temuku_link::stay(&url, &token, &live::DOOR, "connection to the hub", |ws, tcp| live::follow(ws, tcp, &deployer))
