@@ -5,6 +5,7 @@ mod apps;
 mod auth;
 mod backup_runs;
 mod backups;
+mod bucket;
 mod cloudflare;
 mod connections;
 mod cron;
@@ -92,6 +93,8 @@ pub struct App {
     pub github: backups::GitHub,
     /// `backups::upload_github`, as above.
     pub upload: backups::Upload,
+    /// `bucket::put`, as above.
+    pub bucket: bucket::Put,
     /// `cloudflare::call`; the tests put in a Cloudflare of their own.
     pub cloudflare: cloudflare::Cloudflare,
     /// The GitHub Apps for the backups that admins started to make.
@@ -128,6 +131,7 @@ impl App {
             check_repository: backups::check_github,
             github: Box::new(backups::call_github),
             upload: Box::new(backups::upload_github),
+            bucket: Box::new(bucket::put),
             cloudflare: Box::new(cloudflare::call),
             github_states: Mutex::default(),
             passkeys: Default::default(),

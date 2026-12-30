@@ -1,5 +1,8 @@
 //! The WebSocket that a program on a server opens to the hub: where it may go, its limits and its retries.
 //! What the messages mean is up to the caller.
+mod http;
+
+pub use http::{answer, Answer};
 use rustls::{pki_types::ServerName, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::{
     io::{self, ErrorKind, Read, Write},

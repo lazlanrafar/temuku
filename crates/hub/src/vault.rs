@@ -34,7 +34,7 @@ fn has_values(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM services WHERE secrets IS NOT NULL) OR EXISTS (SELECT 1 FROM projects WHERE secrets IS NOT NULL)
            OR EXISTS (SELECT 1 FROM deploys WHERE spec IS NOT NULL) OR EXISTS (SELECT 1 FROM proposals WHERE content IS NOT NULL)
-           OR EXISTS (SELECT 1 FROM settings WHERE backup_token IS NOT NULL OR backup_identity IS NOT NULL OR backup_app_key IS NOT NULL)
+           OR EXISTS (SELECT 1 FROM settings WHERE backup_token IS NOT NULL OR backup_identity IS NOT NULL OR backup_app_key IS NOT NULL OR bucket_access_key IS NOT NULL OR bucket_secret_key IS NOT NULL)
            OR EXISTS (SELECT 1 FROM tenants WHERE secrets IS NOT NULL)
            OR EXISTS (SELECT 1 FROM settings WHERE 'blob' IN (typeof(telegram_token), typeof(webhook_url), typeof(ping_url), typeof(cloudflare_token)))",
         [],
@@ -118,6 +118,8 @@ mod tests {
         assert!(super::has_values(&conn).unwrap());
         conn.execute_batch("DELETE FROM tenants; UPDATE settings SET backup_app_key = x'00';").unwrap();
         assert!(super::has_values(&conn).unwrap(), "the key of the GitHub App of the backups");
+        conn.execute_batch("UPDATE settings SET backup_app_key = NULL, bucket_secret_key = x'00';").unwrap();
+        assert!(super::has_values(&conn).unwrap(), "the key of the bucket");
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }

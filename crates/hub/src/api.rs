@@ -1,6 +1,6 @@
 //! Routes, errors and request rules. The contract is docs/architecture/contract.md.
 use crate::{
-    alerts, apps, backup_runs, backups,
+    alerts, apps, backup_runs, backups, bucket,
     auth::{self, User},
     cloudflare, connections, cron, db, deploy, deploy_api, deployer, disk, github_app,
     live::{self, Viewer},
@@ -244,6 +244,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/deploy/apps/{app}/domains/cloudflare", post(cloudflare::add))
         .route("/api/settings/test-webhook", post(test_webhook))
         .route("/api/settings/backups", get(backups::get).put(backups::save))
+        .route("/api/settings/bucket", get(bucket::get).put(bucket::save).delete(bucket::remove))
         .route("/api/settings/backups/key", post(backups::key))
         .route("/api/settings/backups/github", delete(github_app::disconnect))
         .route("/api/settings/backups/github/start", post(github_app::start))

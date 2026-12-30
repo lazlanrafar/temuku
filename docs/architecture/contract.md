@@ -71,6 +71,9 @@ Browser endpoints authenticate with the `temuku_session` cookie (`HttpOnly`, `Sa
 | `PUT /api/settings/cloudflare` (admin) | `{token}` (`""` clears) | `204` after verifying zone access; `400 invalid_cloudflare_token`, `cloudflare_token_refused`, `cloudflare_no_zone` |
 | `GET /api/settings/backups` (admin) | | `BackupSettings` |
 | `PUT /api/settings/backups` (admin) | `{repository, token}` (`owner/name` + fine-grained `github_pat_...` with Contents R/W) | `BackupSettings`; `400` validation errors or `502` GitHub errors (nothing saved on error) |
+| `GET /api/settings/bucket` (admin) | | `BucketSettings` ([setup](../guides/backup-bucket.md)) |
+| `PUT /api/settings/bucket` (admin) | `{endpoint, region?, name, access_key?, secret_key?}` (left out or empty keys stay) | `BucketSettings` after a test file was written; `400 bucket_refused`, `invalid_endpoint`, `invalid_bucket`, `missing_keys` |
+| `DELETE /api/settings/bucket` (admin) | | `204` (its files stay) |
 | `POST /api/settings/backups/key` (admin) | | `{identity}` (`AGE-SECRET-KEY-1...`), logged and alerted; `409 backups_not_set` |
 | `POST /api/settings/backups/github/start` (admin) | `{organization?}` | `{url, manifest, state}` (state valid 10 min, single use); `409 public_url_not_https` |
 | `POST /api/settings/backups/github/created` (admin) | `{code, state}` | `{install_url}` (seals App private key, drops client/webhook secrets); `400` on invalid state |
@@ -100,6 +103,8 @@ type User = { id: string; username: string; email: string | null; role: Role; st
   link_expires_at: number | null }          // unused link expiry
 type Invited = { user: User; link: string } // https://hub/welcome#TOKEN
 type ServerGroup = { id: string; name: string; server_ids: string[]; user_ids: string[] }
+type BucketSettings = { set: boolean; endpoint: string; region: string; name: string // never the keys
+  error: string; worked_at: number | null } // why the last copy failed, or ''
 type BackupSettings = { set: boolean; repository: string | null
   public_key: string | null // age1..., created on first save and kept across repo changes
   key_downloaded_at: number | null; key_downloaded_by: string | null
@@ -124,7 +129,7 @@ type BackupSettings = { set: boolean; repository: string | null
 - Machine totals are sampled every 10 s and groups every 5 min (kept 24 h); hourly averages are kept 30 d. Full server reports persist once per minute.
 - Default thresholds: CPU 90% (10 min), RAM 90% (2 min), disk 85%, offline 120 s. Notifications name the top consumer.
 - Labeled project apps (`project/app`) are watched automatically after 30 min; other containers and services require opt-in. Missing for 5 min opens an `app` alert (excluding offline gaps and unnamed 12-hex containers). Unwatched apps unseen for 7 d are pruned; turning watching off silently resolves open alerts.
-- Scheduled job failures open a `cron` alert ([deployer.md](deployer.md#scheduled-jobs)); backup or restore-test failures (or 26 h without a successful backup) open a `backup` alert ([deployer.md](deployer.md#backups)). A failed backup of the hub's own data only notifies ([deployer.md](deployer.md#hub-data)).
+- Scheduled job failures open a `cron` alert ([deployer.md](deployer.md#scheduled-jobs)); backup or restore-test failures, two intervals without a successful backup, or a day of failed copies in the bucket open a `backup` alert ([deployer.md](deployer.md#backups)). A failed backup of the hub's own data only notifies ([deployer.md](deployer.md#hub-data)).
 - SSD forecast uses 3 to 14 days of hourly averages since the last drop. `disk_soon` opens at 7 days or fewer, resolves at 10 days or more, and stays suppressed while `disk` is open.
 - Alert history is kept for 90 days. Muting suppresses notifications without stopping logging; alerts still open when mute ends are sent then.
 - Disk growth compares the newest scan against the first scan of each day (up to 30 days), omitting unchanged items and folders present in only one scan.
@@ -133,7 +138,7 @@ type BackupSettings = { set: boolean; repository: string | null
 
 ### Backups, IDs, and environment
 
-- Backups encrypt with age (X25519) and upload to GitHub Releases in a private repository (requires at least one commit). On save, the hub verifies repository privacy and write permissions via `api.github.com` (10 s timeout, no redirects) without exposing GitHub error bodies. The deployer uploads managed Postgres; the hub uploads its own database and key file. See [deployer.md](deployer.md#backups).
+- Backups encrypt with age (X25519) and upload to GitHub Releases in a private repository (requires at least one commit). On save, the hub verifies repository privacy and write permissions via `api.github.com` (10 s timeout, no redirects) without exposing GitHub error bodies. The deployer uploads databases, volumes and roles; the hub uploads its own database and key file. A second copy goes to an S3 bucket when one is set, whose keys are sealed like the token. See [deployer.md](deployer.md#backups).
 - Since v1.1.0, IDs are 24-character CUID2 strings (`[a-z][a-z0-9]{23}`). Existing pre-1.1.0 hubs migrate IDs in one transaction while preserving legacy numeric IDs used externally (sealed values, backup releases, running container jobs).
 - **Hub env**: `TEMUKU_LISTEN` (`0.0.0.0:8090`), `TEMUKU_DATA_DIR` (`./data`, holds `temuku.db`), `TEMUKU_PUBLIC_URL`, `TEMUKU_AGENT_DIR`.
 - **Agent env** (`/etc/temuku/agent.env`, `0600`): `TEMUKU_HUB` (HTTPS required unless loopback or `TEMUKU_ALLOW_HTTP=1`), `TEMUKU_TOKEN`, `TEMUKU_INTERVAL` (`10`), `TEMUKU_DISK_SCAN_HOURS` (`6`).
