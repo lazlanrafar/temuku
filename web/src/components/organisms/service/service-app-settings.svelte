@@ -45,7 +45,7 @@
 
   const SECTIONS = {
     source: ['name', 'image', 'tag'],
-    network: ['domains', 'port', 'blocked_paths', 'noindex'],
+    network: ['domains', 'port', 'blocked_paths', 'noindex', 'maintenance', 'rate_limit'],
     scale: ['memory_mb', 'milli_cpus'],
     deploy: ['health_path', 'health_secs', 'drain_secs', 'stop_secs', 'single', 'pre_deploy', 'command', 'restart'],
     volumes: ['volumes'],
@@ -144,7 +144,7 @@
 {#snippet network()}
   {#snippet fields()}
     <ServiceAppFields bind:draft part="network" {app} />
-    <SettingBlock title="Private address" note="Other containers on this server reach it here, without leaving the server.">
+    <SettingBlock title="Private address" note="Other services reach it here, without leaving the server.">
       <div class="flex min-h-10 items-center gap-2.5 rounded-lg border px-3 py-2">
         <span class="text-ok"><Icon name="check" /></span>
         <code class="min-w-0 break-all">{app.slug}{config.port ? `:${config.port}` : ''}</code>
@@ -155,7 +155,7 @@
   {@render part(SECTIONS.network, 'Saved. Used from the next deploy.', fields)}
 {/snippet}
 {#snippet scale()}
-  {#snippet fields()}<ServiceAppFields bind:draft part="scale" />{/snippet}
+  {#snippet fields()}<ServiceAppFields bind:draft part="memory" /><ServiceAppFields bind:draft part="cpu" />{/snippet}
   {@render part(SECTIONS.scale, 'Saved. Used from the next deploy.', fields)}
 {/snippet}
 {#snippet deploys()}
@@ -178,12 +178,7 @@
   {@render part(['name'], 'Saved.', fields)}
 {/snippet}
 {#snippet memory()}
-  {#snippet fields()}
-    <label class="grid gap-1 sm:max-w-xs">
-      <span>Memory limit (MB)</span>
-      <Input type="number" min="1" step="1" placeholder="No limit" bind:value={draft.memory_mb} />
-    </label>
-  {/snippet}
+  {#snippet fields()}<ServiceAppFields bind:draft part="memory" />{/snippet}
   {@render part(['memory_mb'], 'Saved. Used from the next deploy.', fields)}
 {/snippet}
 {#snippet danger()}<div><Button variant="danger" onclick={() => (deleting = true)}>Delete service</Button></div>{/snippet}
@@ -201,7 +196,7 @@
   <SettingsSections
     sections={[
       { id: 'source', title: 'Source', icon: 'image', note: 'What the next deploy runs.', find: 'name image tag version', body: source },
-      { id: 'network', title: 'Networking', icon: 'network', note: 'How visitors and other services reach it.', find: 'domain port path certificate host', body: network },
+      { id: 'network', title: 'Networking', icon: 'network', note: 'How visitors and other services reach it.', find: 'domain port path certificate host maintenance rate limit requests burst', body: network },
       { id: 'scale', title: 'Scale', icon: 'cpu', note: 'The most it may use.', find: 'memory ram cpu limit', body: scale },
       { id: 'deploy', title: 'Deploy', icon: 'deploy', note: 'How a new version takes over.', find: 'health check seconds drain stop single version pre-deploy migration start command restart', body: deploys },
       { id: 'schedule', title: 'Schedule', icon: 'process', note: 'Commands that run on a schedule, like cron. Times are in UTC.', find: 'cron job scheduled task timer backup', body: schedule },
