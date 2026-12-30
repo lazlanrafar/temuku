@@ -160,7 +160,7 @@ pub async fn run(app: Shared, plan: Plan) {
         Ok((release, dumps, others)) => {
             // shortcut: one token for the whole job, and one of the App lasts an hour, so dumps that take longer fail to
             // upload; make one per database when a server's dumps take that long.
-            let backup = Backup { recipient: target.recipient.clone(), repository: target.repository.clone(), release, token: target.token.to_string(), dumps: dumps.clone(), others };
+            let backup = Backup { recipient: target.recipient.clone(), repository: target.repository.clone(), release, token: target.token.to_string(), dumps: dumps.clone(), others, globals: None, copy: None };
             deployer::backup(&app, &row.server_id, row.slug.clone(), backup).await.map(|(done, others)| (dumps, done, others))
         }
         Err(e) => Err(e),
@@ -683,6 +683,7 @@ pub async fn restore(app: Shared, plan: Restoring) {
             mark: item.mark.clone(),
             database: item.into.as_ref().map(|(name, _)| name.clone()),
             sha256: item.sha256.clone(),
+            sandbox: None,
         };
         let mut result = match ready {
             Ok(()) => deployer::restore(&app, &row.server_id, row.slug.clone(), restore).await,

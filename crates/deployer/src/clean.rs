@@ -125,6 +125,7 @@ impl Deployer {
             cert_resolver: cfg.cert_resolver.clone(),
             wildcard_resolver: cfg.wildcard_resolver.clone(),
             weekly_cleanup: cfg.weekly_cleanup,
+            metrics: false,
         }
     }
 

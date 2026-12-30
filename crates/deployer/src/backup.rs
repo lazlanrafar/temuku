@@ -75,7 +75,7 @@ impl Deployer {
             let asset = format!("{name}{time}.dump.age");
             dumps.push(match check::foreign(&name) && check::foreign(&owner) {
                 true => Dumped { owner: Some(owner.clone()), asset: Some(asset.clone()), ..self.dumped(&container, b, &name, Some(&owner), &asset, &to) },
-                false => Dumped { database: name, bytes: 0, error: Some(UNSAFE.into()), asset_id: None, sha256: None, owner: None, asset: None },
+                false => Dumped { database: name, bytes: 0, error: Some(UNSAFE.into()), asset_id: None, sha256: None, owner: None, asset: None, copy_error: None },
             });
         }
         Ok((dumps, vec![]))
@@ -85,8 +85,8 @@ impl Deployer {
     fn dumped(&self, container: &str, b: &Backup, database: &str, owner: Option<&str>, asset: &str, to: &Recipient) -> Dumped {
         let done = self.dump(container, database, owner, to).and_then(|(mut file, bytes, sha256)| upload(b, asset, &mut file, bytes).map(|id| (bytes, id, sha256)));
         match done {
-            Ok((bytes, id, sha256)) => Dumped { database: database.into(), bytes, error: None, asset_id: Some(id), sha256: Some(sha256), owner: None, asset: None },
-            Err(e) => Dumped { database: database.into(), bytes: 0, error: Some(e), asset_id: None, sha256: None, owner: None, asset: None },
+            Ok((bytes, id, sha256)) => Dumped { database: database.into(), bytes, error: None, asset_id: Some(id), sha256: Some(sha256), owner: None, asset: None, copy_error: None },
+            Err(e) => Dumped { database: database.into(), bytes: 0, error: Some(e), asset_id: None, sha256: None, owner: None, asset: None, copy_error: None },
         }
     }
 
@@ -667,7 +667,7 @@ mod tests {
 
     fn backup(identity: &temuku_age::Identity, dumps: &[(&str, &str)]) -> Backup {
         let dumps = dumps.iter().map(|(database, asset)| Dump { database: database.to_string(), asset: asset.to_string(), owner: None }).collect();
-        Backup { recipient: identity.recipient().to_string(), repository: "acme/backups".into(), release: 42, token: "github_pat_11A_secret".into(), dumps, others: None }
+        Backup { recipient: identity.recipient().to_string(), repository: "acme/backups".into(), release: 42, token: "github_pat_11A_secret".into(), dumps, others: None, globals: None, copy: None }
     }
 
     /// No file of a backup is left in the state folder.
@@ -776,7 +776,7 @@ mod tests {
         let mark = if owner == "postgres" { String::new() } else { "0c".repeat(16) };
         let identity = file().0.to_secret().to_string();
         let sha256 = sha256(&if asset == 5 { changed() } else { file().1.clone() });
-        Restore { repository: "acme/backups".into(), asset, token: "github_pat_11A_secret".into(), identity, owner: owner.into(), mark, database: database.map(String::from), sha256 }
+        Restore { repository: "acme/backups".into(), asset, token: "github_pat_11A_secret".into(), identity, owner: owner.into(), mark, database: database.map(String::from), sha256, sandbox: None }
     }
 
     fn dropped(database: &str) -> String {

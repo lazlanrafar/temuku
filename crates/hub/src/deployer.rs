@@ -352,12 +352,13 @@ async fn follow(app: &Shared, server: &str, ws: &mut WebSocket, ended: &mut ones
                 app.blocking({ let server = server.to_string(); move |app| deploy::done(app, &server, result) }).await
             }
             FromDeployer::Cron(run) => app.blocking({ let server = server.to_string(); move |app| cron::record(app, &server, run) }).await,
-            FromDeployer::Docker(Docker { ask, .. }) | FromDeployer::Tenant { ask, .. } | FromDeployer::Backup { ask, .. } | FromDeployer::Restore { ask, .. } => {
+            FromDeployer::Docker(Docker { ask, .. }) | FromDeployer::Tenant { ask, .. } | FromDeployer::Backup { ask, .. } | FromDeployer::Restore { ask, .. } | FromDeployer::LogLines { ask, .. } | FromDeployer::Archive { ask, .. } => {
                 if let Some(to) = asks.remove(&ask) {
                     let _ = to.send(message);
                 }
                 continue;
             }
+            FromDeployer::Traffic { .. } => continue,
             FromDeployer::Apps { mut apps } => {
                 apps.truncate(2 * deploy::MAX_APPS);
                 app.blocking({ let server = server.to_string(); move |app| deploy::states(app, &server, &apps, false) }).await

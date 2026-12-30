@@ -804,6 +804,9 @@ fn build(row: &Row, loaded: &Loaded, tag: &str) -> Result<Stored, ApiError> {
         health_cmd,
         after_start,
         noindex: config.noindex,
+        network: None,
+        maintenance: false,
+        rate_limit: None,
     };
     // References can make it larger than what was saved.
     if monitor::to_json(&spec)?.len() > MAX_SPEC {

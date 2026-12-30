@@ -32,6 +32,101 @@ pub enum ToDeployer {
     Restore { ask: u32, app: String, restore: Restore },
     /// Checks the domains of one app now instead of at the next round. Only a hub that knows `domains` in app states asks.
     CheckDomains { app: String },
+    /// What the deployer may send without being asked, because this hub knows it. Said once after `hello`, only to a
+    /// deployer of 1.5.0 or later. Until then it sends no `traffic`.
+    Watch { traffic: bool },
+    /// Lines of the stored log of an app, the newest first. Answered with `log_lines`. Only a hub that knows the answer asks.
+    FindLogs { ask: u32, app: String, find: FindLogs },
+    /// The volumes or the Redis data of one app, encrypted and uploaded like a backup. Answered with `archive`. Only a hub
+    /// that knows the answer asks.
+    Archive { ask: u32, app: String, archive: Archive },
+    /// One backup of a volume put back: the app stops, what is in the volume now is kept in another volume, and the app
+    /// starts again on every path. Answered with `restore`, `tables` is the number of files. Only a hub that knows it asks.
+    RestoreVolume { ask: u32, app: String, volume: String, restore: Restore },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct FindLogs {
+    /// Unix milliseconds: from this moment on, and before that one. `before` is also how the next page is asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
+    /// Lines that hold this text, whatever the case. Empty for all. Never a pattern.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub text: String,
+    /// 1 to 500.
+    pub limit: u32,
+}
+
+/// An S3 bucket for the second copy of backups, such as Cloudflare R2. The keys are for this one job, in memory only.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Bucket {
+    /// `https://ACCOUNT.r2.cloudflarestorage.com`, without a path.
+    pub endpoint: String,
+    /// `auto` for R2.
+    pub region: String,
+    pub name: String,
+    pub access_key: String,
+    pub secret_key: String,
+    /// The object of a file is `PREFIX/ASSET`: the tag of the release, so both copies have the same names.
+    pub prefix: String,
+}
+
+impl Drop for Bucket {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.access_key.zeroize();
+        self.secret_key.zeroize();
+    }
+}
+
+impl fmt::Debug for Bucket {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Bucket({}/{}/{})", self.endpoint, self.name, self.prefix)
+    }
+}
+
+/// What of one app goes into a backup besides databases. Either `volumes` or `redis`.
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Archive {
+    pub recipient: String,
+    pub repository: String,
+    pub release: u64,
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<Bucket>,
+    /// Each as a tar, gzipped. The container is paused, not stopped, while they are read.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<ArchivedVolume>,
+    /// The asset for the RDB file of a Redis that Temuku runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redis: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ArchivedVolume {
+    /// As in the spec of the app, like `data`.
+    pub name: String,
+    /// `NAME.tar.gz.age`, or `NAME.HHMMSS.tar.gz.age` for another backup of the same day.
+    pub asset: String,
+}
+
+impl Drop for Archive {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.token.zeroize();
+    }
+}
+
+impl fmt::Debug for Archive {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "Archive({}, release {}, {} volumes, redis: {:?})", self.repository, self.release, self.volumes.len(), self.redis)
+    }
 }
 
 /// The id of a job, part of container names, labels and routes: a CUID2 from a hub since 1.1.0, a number from an older
@@ -96,6 +191,12 @@ pub struct Backup {
     /// off, because a deployer before 1.0.3 refuses fields it does not know.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub others: Option<String>,
+    /// Also `pg_dumpall --globals-only` as this asset: roles, their passwords and grants. Left out for a deployer before 1.5.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub globals: Option<String>,
+    /// Every file also goes there. A copy that fails does not fail the backup. Left out for a deployer before 1.5.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy: Option<Bucket>,
 }
 
 impl Drop for Backup {
@@ -145,6 +246,19 @@ pub struct Restore {
     /// Hex SHA-256 of the encrypted file as the deployer uploaded it. age proves only that a file is for the key, not who
     /// made it, and whoever may write to the repository can put another one there: a file that differs is never restored.
     pub sha256: String,
+    /// For a weekly test: into a Postgres of its own, a container of the same image without a network and with nothing kept,
+    /// so that databases Temuku did not make are tested too. Left out for a deployer before 1.5.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<Sandbox>,
+}
+
+/// The roles that the test needs first: policies and grants in a dump name them.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Sandbox {
+    /// The asset of the globals of the same backup and its hex SHA-256. None when that backup has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub globals: Option<(u64, String)>,
 }
 
 impl Drop for Restore {
@@ -179,6 +293,9 @@ pub struct Dumped {
     pub owner: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asset: Option<String>,
+    /// Why the copy in the bucket failed. None when it worked or none was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_error: Option<String>,
 }
 
 /// A database with an owner role of the same name, and `NAME_read` with SELECT only while `read_password` is there.
@@ -272,9 +389,47 @@ pub struct Spec {
     /// Every answer says `X-Robots-Tag: noindex, nofollow, noarchive`. Left out when off, for a deployer before 1.0.1.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub noindex: bool,
+    // The fields below need a deployer of 1.5.0.
+    /// The network of its project. None: the network that all apps without one share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Network>,
+    /// Visitors get 503 while the app keeps running.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maintenance: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit: Option<RateLimit>,
+}
+
+/// The apps of a project on a Docker network of their own (`temuku-net-NAME`). The services of shared projects join the
+/// network of every project, so projects reach them and never each other. The proxy joins every network.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Network {
+    /// The id of the project.
+    pub name: String,
+    /// The app belongs to a shared project: it joins the networks of all projects, also of later ones.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared: bool,
+    /// Apps whose running containers join the network now, because they may still be on the old one: the others of the
+    /// project and the services of shared projects. Not part of what makes a version new.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub guests: Vec<String>,
+}
+
+/// Requests per second of one visitor address, and how many may come at once.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimit {
+    pub average: u32,
+    pub burst: u32,
 }
 
 impl Spec {
+    /// Whether it needs a deployer of 1.5.0 or later.
+    pub fn uses_fields_of_1_5(&self) -> bool {
+        self.network.is_some() || self.maintenance || self.rate_limit.is_some()
+    }
+
     /// Whether it needs a deployer of 0.6.1 or later.
     pub fn uses_new_fields(&self) -> bool {
         !self.pre_deploy.is_empty() || !self.command.is_empty() || !self.restart.is_always() || !self.cron.is_empty() || !self.health_cmd.is_empty() || !self.after_start.is_empty()
@@ -381,6 +536,45 @@ pub enum FromDeployer {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Requests of the last minute per app, from the metrics of the proxy. Only after a `watch` that asks for it.
+    Traffic { at: i64, apps: Vec<Traffic> },
+    /// The answer to `find_logs`. `more`: older lines match too.
+    LogLines {
+        ask: u32,
+        #[serde(default)]
+        lines: Vec<LogLine>,
+        #[serde(default)]
+        more: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// The answer to `archive`: one entry per file, with the name of the volume or `redis` as `database`.
+    Archive {
+        ask: u32,
+        #[serde(default)]
+        files: Vec<Dumped>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Traffic {
+    pub app: String,
+    pub requests: u64,
+    /// Answers of 400 to 499, and of 500 and more.
+    pub client_errors: u64,
+    pub server_errors: u64,
+    /// Milliseconds, estimated from the buckets of the proxy. None without a request.
+    pub p50: Option<u32>,
+    pub p95: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct LogLine {
+    /// Unix milliseconds.
+    pub at: i64,
+    pub text: String,
 }
 
 /// Holds no secret and no user name: of a login only whether the server has one.
@@ -395,6 +589,9 @@ pub struct Docker {
     pub wildcard_resolver: String,
     /// `TEMUKU_CLEANUP=weekly`: on Sundays at 03:00 UTC.
     pub weekly_cleanup: bool,
+    /// Whether the proxy gives its metrics to the deployer. Older deployers do not say.
+    #[serde(default)]
+    pub metrics: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -524,6 +721,15 @@ pub struct AppState {
     /// until it checked them once.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub domains: Vec<DomainState>,
+    /// Why the version that serves is `failing`, in plain English without a value, and since when in Unix seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Failing>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Failing {
+    pub why: String,
+    pub since: i64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -552,7 +758,7 @@ pub enum DomainCheck {
 #[serde(rename_all = "snake_case")]
 pub enum AppStatus {
     Running,
-    /// Docker says it is unhealthy or keeps restarting.
+    /// It does not pass its health check, or keeps restarting.
     Failing,
     Stopped,
     /// Docker could not be asked. Never a reason to remove anything.
@@ -869,7 +1075,7 @@ mod tests {
     #[test]
     fn a_backup_names_only_safe_databases_assets_and_tokens() {
         let dump = |database: &str, asset: &str| Dump { database: database.into(), asset: asset.into(), owner: None };
-        let b = |dumps: Vec<Dump>| Backup { recipient: "age1abc".into(), repository: "acme/backups".into(), release: 7, token: "github_pat_11A_b".into(), dumps, others: None };
+        let b = |dumps: Vec<Dump>| Backup { recipient: "age1abc".into(), repository: "acme/backups".into(), release: 7, token: "github_pat_11A_b".into(), dumps, others: None, globals: None, copy: None };
         assert!(check::backup(&b(vec![dump("postgres", "postgres.dump.age"), dump("shop-2", "shop-2.031500.dump.age")])));
         for bad in [
             vec![],
@@ -946,6 +1152,7 @@ mod tests {
             mark: mark.into(),
             database: database.map(String::from),
             sha256: "5e".repeat(32),
+            sandbox: None,
         };
         let mark = "0b".repeat(16);
         for good in [r("shop", &mark, Some("shop_restored_20261219")), r("shop", &mark, None), r("postgres", "", Some("postgres_restored_20261219_2")), r("postgres", "", None)] {

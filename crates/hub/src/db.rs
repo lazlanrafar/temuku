@@ -568,6 +568,47 @@ CREATE TABLE hub_backups (
   -- The GitHub release.
   tag TEXT NOT NULL
 );
+","
+-- 1.5.0. Apps of an isolated project have a Docker network of their own. Existing projects are switched on one by one.
+ALTER TABLE projects ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0;
+-- Why the serving version fails and since when, a JSON Failing or 'null', and the open alert about it.
+ALTER TABLE deploy_apps ADD COLUMN failing TEXT NOT NULL DEFAULT 'null';
+ALTER TABLE deploy_apps ADD COLUMN health_alert TEXT;
+-- Hours between two backups of a service: 1, 6, 12 or 24.
+ALTER TABLE deploy_apps ADD COLUMN backup_hours INTEGER NOT NULL DEFAULT 6;
+-- Requests of each app per minute, kept a day, and per hour, kept 30 days. Response times in milliseconds.
+CREATE TABLE app_traffic (
+  app_id TEXT NOT NULL REFERENCES deploy_apps(id) ON DELETE CASCADE,
+  t INTEGER NOT NULL,
+  requests INTEGER NOT NULL, client_errors INTEGER NOT NULL, server_errors INTEGER NOT NULL,
+  p50 INTEGER, p95 INTEGER,
+  PRIMARY KEY (app_id, t)
+) WITHOUT ROWID;
+CREATE TABLE app_traffic_hourly (
+  app_id TEXT NOT NULL REFERENCES deploy_apps(id) ON DELETE CASCADE,
+  t INTEGER NOT NULL,
+  requests INTEGER NOT NULL, client_errors INTEGER NOT NULL, server_errors INTEGER NOT NULL,
+  p50 INTEGER, p95 INTEGER,
+  PRIMARY KEY (app_id, t)
+) WITHOUT ROWID;
+-- Who logged in and who changed users, settings, servers and tokens. Never a value. Deploys stay in deploy_activity.
+CREATE TABLE audit (
+  id TEXT PRIMARY KEY NOT NULL DEFAULT (cuid()),
+  at INTEGER NOT NULL,
+  -- The name at that time: the user may be gone later. The name that was typed for a login that failed is never stored.
+  by TEXT NOT NULL,
+  address TEXT NOT NULL DEFAULT '',
+  what TEXT NOT NULL
+);
+CREATE INDEX audit_at ON audit (at);
+-- The S3 bucket for the second copy of backups. The keys are sealed. bucket_error: why the last copy failed, '' when it worked.
+ALTER TABLE settings ADD COLUMN bucket_endpoint TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN bucket_region TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE settings ADD COLUMN bucket_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN bucket_access_key BLOB;
+ALTER TABLE settings ADD COLUMN bucket_secret_key BLOB;
+ALTER TABLE settings ADD COLUMN bucket_error TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN bucket_worked_at INTEGER;
 "];
 
 /// The migration after which `cuid_ids` runs.

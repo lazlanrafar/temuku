@@ -797,9 +797,9 @@ impl Deployer {
             match loaded {
                 Ok(s) => s.current.map(|c| {
                     let (status, exit_code, address) = status(&app, &c.job);
-                    AppState { status, exit_code, job: Some(c.job.clone()), domains: self.domain_states(&app), app, address }
+                    AppState { status, exit_code, job: Some(c.job.clone()), domains: self.domain_states(&app), app, address, failing: None }
                 }),
-                Err(_) => Some(AppState { app, status: AppStatus::Unknown, job: None, exit_code: None, address: None, domains: vec![] }),
+                Err(_) => Some(AppState { app, status: AppStatus::Unknown, job: None, exit_code: None, address: None, domains: vec![], failing: None }),
             }
         });
         known.collect()
@@ -1231,7 +1231,7 @@ mod tests {
         let fake = Fake::start(vec![container("1", "temuku-shop-1", "exited", "Exited (1) 5 seconds ago")], |_| None);
         let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Never, cron: vec![] };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
-        assert_eq!(fake.deployer.apps(), [AppState { app: "shop".into(), status: AppStatus::Stopped, job: Some("1".into()), exit_code: Some(1), address: None, domains: vec![] }]);
+        assert_eq!(fake.deployer.apps(), [AppState { app: "shop".into(), status: AppStatus::Stopped, job: Some("1".into()), exit_code: Some(1), address: None, domains: vec![], failing: None }]);
     }
 
     #[test]
