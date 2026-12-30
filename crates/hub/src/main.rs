@@ -30,6 +30,7 @@ mod redact;
 mod references;
 mod tenants;
 #[cfg(test)]
+mod traffic;
 mod tests;
 mod users;
 mod vault;

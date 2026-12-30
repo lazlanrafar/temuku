@@ -56,6 +56,9 @@ pub struct Deployer {
     pub backing: Mutex<()>,
     pub domains: Domains,
 }
+    pub logs: Logs,
+    /// The hub wants `traffic`.
+    pub traffic: AtomicBool,
 
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -84,7 +87,8 @@ fn text(e: docker::Error) -> String {
 
 impl Deployer {
     pub fn new(cfg: Config, hub: Outbox) -> Self {
-        Self { cfg, hub, running: Mutex::default(), pulls: Default::default(), switch: Mutex::default(), cron: Cron::default(), cleaning: Mutex::default(), asks: AtomicUsize::new(0), backing: Mutex::default(), domains: Domains::default() }
+        let logs = Logs::new(&cfg.state).expect("a pair of sockets");
+        Self { logs, traffic: AtomicBool::new(false), cfg, hub, running: Mutex::default(), pulls: Default::default(), switch: Mutex::default(), cron: Cron::default(), cleaning: Mutex::default(), asks: AtomicUsize::new(0), backing: Mutex::default(), domains: Domains::default() }
     }
 
     /// Finishes or undoes what a crash or a reboot left, while the connection to the hub is already up.

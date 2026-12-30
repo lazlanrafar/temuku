@@ -980,9 +980,15 @@ fn agent(addr: std::net::SocketAddr, token: &str) -> Agent {
 
 /// The next text from the hub, or None once it ended the connection.
 fn heard(ws: &mut Agent) -> Option<String> {
+/// Said to every deployer of 1.5.0 after its hello, see `watch_is_said_once`.
+fn is_watch(text: &str) -> bool {
+    text.starts_with("{\"type\":\"watch\"")
+}
+
     loop {
         match ws.read() {
             Ok(tungstenite::Message::Text(t)) => return Some(t.to_string()),
+            Ok(tungstenite::Message::Text(t)) if is_watch(&t) => {}
             Ok(tungstenite::Message::Close(_)) => return None,
             Ok(_) => {}
             Err(tungstenite::Error::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => panic!("the connection stayed open"),
@@ -1142,6 +1148,7 @@ const EVERYONE: &[(&str, &str)] = &[
     ("GET", "/api/deploy/apps/{app}/deploys"),
     ("POST", "/api/deploy/apps/{app}/domains/check"),
     ("GET", "/api/alerts"),
+    ("GET", "/api/deploy/apps/{app}/traffic"),
     ("GET", "/api/connections"),
     ("POST", "/api/connections"),
     ("DELETE", "/api/connections/{id}"),

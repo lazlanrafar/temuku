@@ -439,6 +439,8 @@ const NOINDEX_SINCE: &str = "1.0.1";
 const CUID_JOBS_SINCE: &str = "1.1.0";
 /// Deployers that look at domains on their own and report them.
 pub const DOMAINS_SINCE: &str = "1.3.0";
+/// The first version of the deployer that keeps logs, counts requests and knows `watch`.
+pub const LOGS_SINCE: &str = "1.5.0";
 
 fn takes_cuid_jobs(conn: &Connection, server: &str) -> Result<(), ApiError> {
     match older_than(conn, server, CUID_JOBS_SINCE)? {

@@ -16,7 +16,7 @@ use std::{
     thread::{self, sleep},
     time::{Duration, Instant},
 };
-use temuku_proto::deploy::{CronOutcome, CronRun, Docker, DomainCheck, FromDeployer, Job, JobResult, LoginState, Unused};
+use temuku_proto::deploy::{CronOutcome, CronRun, Docker, DomainCheck, FromDeployer, Job, JobResult, LogLine, LoginState, Traffic, Unused};
 use tungstenite::{accept, Error, Message};
 
 #[path = "../src/web.rs"]
@@ -238,6 +238,7 @@ fn deployer() -> Child {
         .unwrap()
 }
 
+            ("TEMUKU_METRICS", "http://127.0.0.1:8082/metrics"),
 #[derive(Default)]
 struct Visits {
     answers: BTreeMap<String, usize>,
@@ -414,8 +415,8 @@ fn main() {
     title("setup");
     fs::create_dir_all(ROUTES).unwrap();
     sh("docker network create coolify; docker run -d --restart always --name registry -p 127.0.0.1:5000:5000 registry:2");
-    sh("docker run -d --restart always --name coolify-proxy --network coolify -p 80:80 -p 443:443 -p 443:443/udp -v /var/run/docker.sock:/var/run/docker.sock:ro -v /data/coolify/proxy:/traefik traefik:v3.8 \
-        --entrypoints.https.http3 --entrypoints.https.http2.maxconcurrentstreams=250 \
+    sh("docker run -d --restart always --name coolify-proxy --network coolify -p 80:80 -p 443:443 -p 443:443/udp -p 127.0.0.1:8082:8082 -v /var/run/docker.sock:/var/run/docker.sock:ro -v /data/coolify/proxy:/traefik traefik:v3.8 \
+        --metrics.prometheus=true --metrics.prometheus.addrouterslabels=true --metrics.prometheus.buckets=0.01,0.025,0.05,0.1,0.25,0.5,1,2.5,5,10 --entrypoints.traefik.address=:8082 --entrypoints.https.http3 --entrypoints.https.http2.maxconcurrentstreams=250 \
         --entrypoints.http.forwardedheaders.trustedips=10.0.0.0/8 --entrypoints.https.forwardedheaders.trustedips=10.0.0.0/8 \
         --log.level=DEBUG --ping=true --ping.entrypoint=http --api.dashboard=true --api.insecure=false --entrypoints.http.address=:80 --entrypoints.https.address=:443 \
         --entrypoints.http.http.encodequerysemicolons=true --entrypoints.https.http.encodequerysemicolons=true --providers.file.directory=/traefik/dynamic/ --providers.file.watch=true \
@@ -622,6 +623,15 @@ fn main() {
         let ask = |n: u32, clean: bool| -> Docker {
             let from = t.hub.mark();
             t.hub.send(json!({ "type": "docker", "ask": n, "registries": ["localhost:5000"], "clean": clean }));
+    if want("logs") {
+        build("counts", "counts", "");
+        stored_logs(&t);
+    }
+
+    if want("traffic") {
+        traffic(&t);
+    }
+
             t.hub.wait("docker", from, 120, |m| if let FromDeployer::Docker(d) = m { (d.ask == n).then(|| d.clone()) } else { None }).1
         };
         t.good("tidy", t.spec("c1", "tidy.test", 201));
@@ -1122,7 +1132,7 @@ fn main() {
     let v = neighbour();
     title("the container of somebody else");
     println!("     {:?}", v.answers);
-    if !want("docker") && !want("docker-single") {
+    if !want("docker") && !want("docker-single") && !want("traffic") {
         assert_eq!(v.failed(), 0);
     }
 
@@ -1155,6 +1165,141 @@ fn sha256(bytes: &[u8]) -> String {
 fn databases() -> String {
     sh("docker exec temuku-pgb-live psql -U postgres -tAc \"select string_agg(datname, ',' order by datname) from pg_database\"")
 }
+fn stored_logs(t: &Test) {
+    title("logs are kept over deploys, a restart of the deployer and failed versions");
+    let ask = AtomicI64::new(1000);
+    let find = |app: &str, text: &str, before: Option<i64>| -> (Vec<LogLine>, bool) {
+        let (n, from) = (ask.fetch_add(1, SeqCst), t.hub.mark());
+        let mut find = json!({ "text": text, "limit": 500 });
+        if let Some(at) = before {
+            find["before"] = json!(at);
+        }
+        t.hub.send(json!({ "type": "find_logs", "ask": n, "app": app, "find": find }));
+        t.hub.wait("lines", from, 20, |m| match m {
+            FromDeployer::LogLines { ask, lines, more, error } if *ask == n as u32 => {
+                assert_eq!(*error, None);
+                Some((lines.clone(), *more))
+            }
+            _ => None,
+        }).1
+    };
+    let version = |run: &str| {
+        let mut s = t.spec("counts", "logs.test", 201);
+        s["env"]["RUN"] = json!(run);
+        s
+    };
+    t.good("logs", version("one"));
+    sleep(Duration::from_secs(3));
+    t.kill();
+    sleep(Duration::from_secs(3));
+    let from = t.hub.mark();
+    t.revive();
+    t.hub.wait("hello", from, 20, |m| matches!(m, FromDeployer::Hello { .. }).then_some(()));
+    sleep(Duration::from_secs(3));
+    t.good("logs", version("two"));
+    t.one("logs", "logs.test", &[201]);
+    // Both containers are gone within a moment, and what they wrote is still there.
+    let mut fails = json_with(version("three"), "pre_deploy", json!(["/e2e"]));
+    t.bad("logs", fails.clone(), "exit code 2");
+    fails["pre_deploy"] = json!([]);
+    fails["env"]["STATUS"] = json!("500");
+    fails["health_secs"] = json!(5);
+    t.bad("logs", fails, "still the active version");
+    assert_eq!(find("logs", "USE SCRIPTS/test-deployer", None).0.len(), 1, "the pre-deploy command");
+
+    for run in ["one", "two", "three"] {
+        let (mut numbers, mut before, mut pages) = (vec![], None, 0);
+        loop {
+            let (lines, more) = find("logs", &format!("{run} "), before);
+            before = lines.last().map(|l| l.at);
+            pages += 1;
+            numbers.extend(lines.iter().filter(|l| !l.text.starts_with("long")).map(|l| {
+                let words: Vec<_> = l.text.split(' ').collect();
+                assert!(words[0] == run && words[2] == "[hidden]", "{}", l.text);
+                words[1].parse::<u64>().unwrap()
+            }));
+            if !more {
+                break;
+            }
+        }
+        let last = numbers[0];
+        assert!(numbers.iter().copied().eq((1..=last).rev()), "{run}: {} lines of {last}", numbers.len());
+        println!("     {run}: {last} lines in {pages} pages, none missing and none twice");
+    }
+    assert!(find("logs", "s3cret", None).0.is_empty());
+    let long = find("logs", "long one", None).0;
+    assert!(long.len() == 1 && long[0].text.len() == 8192, "a line in pieces is one line");
+    let dir = "/var/lib/temuku-deployer/logs";
+    assert_eq!(sh(&format!("find {dir} -type f ! -perm 600 | wc -l; find {dir} -type d ! -perm 700 | wc -l; grep -rl s3cret {dir} | wc -l")), "0\n0\n0");
+    t.good("logs", json!({ "do": "remove" }));
+    assert!(!find("logs", "one ", None).0.is_empty(), "kept without the app");
+    t.good("logs", version("four"));
+    t.good("logs", json!({ "do": "remove", "data": true }));
+    assert!(find("logs", "", None).0.is_empty() && sh(&format!("ls {dir}/logs 2>/dev/null | wc -l")) == "0");
+
+    // An app that writes 5000 lines a second.
+    let cpu = |pid: u32| -> u64 {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        stat.rsplit(')').next().unwrap().split_whitespace().skip(11).take(2).map(|x| x.parse::<u64>().unwrap() * 10).sum()
+    };
+    let pid = t.child.lock().unwrap().id();
+    t.good("loud", t.spec("chatty", "loud.test", 201));
+    let before = cpu(pid);
+    sleep(Duration::from_secs(20));
+    println!("     loud: {} KB kept, {} ms of CPU in 20 s, {}", sh(&format!("du -sk {dir}/loud | cut -f1")), cpu(pid) - before, memory(pid));
+    let began = Instant::now();
+    assert!(find("loud", "not there", None).0.is_empty());
+    println!("     a search without a match took {} ms, then {}", began.elapsed().as_millis(), memory(pid));
+    t.good("loud", json!({ "do": "remove", "data": true }));
+}
+
+/// The proxy restarts in between, which also ends the visits of `neighbour`.
+fn traffic(t: &Test) {
+    title("requests per minute from the metrics of the proxy");
+    let sums = |from: usize| {
+        let all = t.hub.seen.lock().unwrap();
+        let mine: Vec<Traffic> = all[from..].iter().filter_map(|(_, m)| if let FromDeployer::Traffic { apps, .. } = m { apps.iter().find(|a| a.app == "traffic").cloned() } else { None }).collect();
+        let sum = |f: fn(&Traffic) -> u64| mine.iter().map(f).sum::<u64>();
+        (mine.len(), sum(|a| a.requests), sum(|a| a.server_errors), mine.iter().filter_map(|a| a.p50.zip(a.p95)).next_back())
+    };
+    assert!(t.hub.seen.lock().unwrap().iter().all(|(_, m)| !matches!(m, FromDeployer::Traffic { .. })), "a hub that did not ask gets none");
+    t.good("traffic", t.spec("v1", "traffic.test", 201));
+    let from = t.hub.mark();
+    t.hub.send(json!({ "type": "watch", "traffic": true }));
+    until("the first minute, without a request", 130, || sums(from).0 == 1);
+    assert_eq!(sums(from).1, 0);
+    let ask = |path: &str| web::get("127.0.0.1:443", true, "traffic.test", path, ms(5000));
+    for n in 0..60 {
+        assert_eq!(ask(if n % 6 == 0 { "/file" } else { "/" }), Ok(if n % 6 == 0 { 500 } else { 201 }));
+    }
+    assert_eq!(ask("/internal"), Ok(418));
+    until("60 requests", 130, || sums(from).1 >= 60);
+    let (_, requests, errors, times) = sums(from);
+    let (p50, p95) = times.unwrap();
+    println!("     {requests} requests, {errors} failed, half within {p50} ms, 95% within {p95} ms");
+    assert!((requests, errors) == (60, 10) && (10..=500).contains(&p50) && p95 >= p50);
+
+    sh("docker restart coolify-proxy");
+    until("the proxy answers", 40, || ask("/") == Ok(201));
+    let from = t.hub.mark();
+    // Each request that the proxy held while the app was away counts once.
+    let mut single = t.spec("v2", "traffic.test", 202);
+    single["single"] = json!(true);
+    t.good("traffic", single);
+    for _ in 0..9 {
+        assert_eq!(ask("/"), Ok(202));
+    }
+    until("two minutes", 190, || sums(from).0 >= 2);
+    let (minutes, requests, errors, _) = sums(from);
+    println!("     after a restart of the proxy: {requests} requests in {minutes} minutes, {errors} failed");
+    assert!((9..=15).contains(&requests) && errors <= 3, "only what came after the restart");
+
+    let from = t.hub.mark();
+    t.hub.send(json!({ "type": "docker", "ask": 77, "registries": [], "clean": false }));
+    assert!(t.hub.wait("docker", from, 30, |m| if let FromDeployer::Docker(d) = m { Some(d.metrics) } else { None }).1);
+    t.good("traffic", json!({ "do": "remove" }));
+}
+
 
 /// Restores of the backups that `backup` made: one into a new database that the app then uses, one of `postgres`, and the
 /// weekly test on a good and on a changed file. Asset 1 is shop, 2 postgres, 3 shop with one byte changed. Each comes with

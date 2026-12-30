@@ -3,7 +3,7 @@
 use crate::{
     api::{self, ApiError},
     auth::{self, User},
-    cron, deploy, lock, App, Shared,
+    cron, deploy, lock, traffic, App, Shared,
 };
 use axum::{
     extract::{
@@ -237,6 +237,11 @@ async fn follow(app: &Shared, server: &str, ws: &mut WebSocket, ended: &mut ones
     let (mut asks, mut next_ask) = (HashMap::<u32, oneshot::Sender<FromDeployer>>::new(), 0u32);
     // The first look also repeats what runs: the deployer may have missed it.
     let (mut look, mut again) = (true, true);
+    // An older deployer would only say that it does not know the message.
+    let new = app.blocking({ let server = server.to_string(); move |app| Ok(!deploy::older_than(&app.conn(), &server, deploy::LOGS_SINCE)?) }).await;
+    if matches!(new, Ok(true)) && !say(ws, &ToDeployer::Watch { traffic: true }).await {
+        return;
+    }
     loop {
         if std::mem::take(&mut look) {
             let again = std::mem::take(&mut again);
@@ -358,7 +363,7 @@ async fn follow(app: &Shared, server: &str, ws: &mut WebSocket, ended: &mut ones
                 }
                 continue;
             }
-            FromDeployer::Traffic { .. } => continue,
+            FromDeployer::Traffic { at, apps } => app.blocking({ let server = server.to_string(); move |app| traffic::store(app, &server, at, apps) }).await,
             FromDeployer::Apps { mut apps } => {
                 apps.truncate(2 * deploy::MAX_APPS);
                 app.blocking({ let server = server.to_string(); move |app| deploy::states(app, &server, &apps, false) }).await

@@ -864,7 +864,7 @@ fn ids(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
 }
 
 /// Drops what is older or newer. Two statements, because one with OR would read every row.
-fn keep(conn: &Connection, table: &str, owner: &str, id: &str, from: i64, to: i64) -> rusqlite::Result<()> {
+pub fn keep(conn: &Connection, table: &str, owner: &str, id: &str, from: i64, to: i64) -> rusqlite::Result<()> {
     conn.prepare_cached(&format!("DELETE FROM {table} WHERE {owner} = ? AND t < ?"))?.execute(params![id, from])?;
     conn.prepare_cached(&format!("DELETE FROM {table} WHERE {owner} = ? AND t > ?"))?.execute(params![id, to]).map(drop)
 }
@@ -904,6 +904,7 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
             keep(&tx, "group_samples", "group_id", &group, day, ahead)?;
             keep(&tx, "group_samples_hourly", "group_id", &group, month, ahead)?;
         }
+        crate::traffic::rollup(&tx, &id, day, month, ahead)?;
         // Containers get a new name on each deploy: forget the ones with no history left.
         tx.execute(
             "DELETE FROM groups WHERE server_id = ?

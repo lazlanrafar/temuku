@@ -160,6 +160,7 @@ pub struct DockerView {
     cert_resolver: String,
     wildcard_resolver: String,
     weekly_cleanup: bool,
+    metrics: bool,
 }
 
 impl DockerView {
@@ -177,6 +178,7 @@ impl DockerView {
             cert_resolver: name(d.cert_resolver),
             wildcard_resolver: name(d.wildcard_resolver),
             weekly_cleanup: d.weekly_cleanup,
+            metrics: d.metrics,
         }
     }
 }

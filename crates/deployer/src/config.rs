@@ -16,6 +16,8 @@ pub struct Config {
     pub entrypoints: Vec<String>,
     /// Where those entrypoints answer on this server, in any order.
     pub proxy: Vec<Proxy>,
+    /// Address and path of the Prometheus metrics of the proxy, when it has them.
+    pub metrics: Option<(String, String)>,
     pub state: PathBuf,
     /// `TEMUKU_CLEANUP=weekly`.
     pub weekly_cleanup: bool,
@@ -60,7 +62,13 @@ impl Config {
                 valid.then(|| Proxy { tls: scheme == "https", address: address.into() }).ok_or(format!("TEMUKU_PROXY: {url} must look like http://127.0.0.1:80"))
             })
             .collect::<Result<_, _>>()?;
+        let metrics = Some(var("TEMUKU_METRICS")).filter(|v| !v.is_empty()).map(|url| {
+            let (address, path) = url.strip_prefix("http://").and_then(|u| u.split_once('/')).unwrap_or_default();
+            let valid = address.rsplit_once(':').is_some_and(|(h, p)| word(h) && !h.is_empty() && p.parse::<u16>().is_ok()) && path.split('/').all(word);
+            valid.then(|| (address.to_string(), format!("/{path}"))).ok_or("TEMUKU_METRICS must look like http://127.0.0.1:8082/metrics, or be empty.")
+        });
         let config = Self {
+            metrics: metrics.transpose()?,
             hub: temuku_link::check_hub(&var("TEMUKU_HUB"), var("TEMUKU_ALLOW_HTTP") == "1")?,
             token,
             images,
@@ -110,6 +118,8 @@ pub mod tests {
         assert_eq!(config(&[]).map(|c| c.images).unwrap(), ["ghcr.io/acme/*", "r.test/a"]);
         assert!(config(&[("TEMUKU_IMAGES", "")]).unwrap().images.is_empty());
         assert!(config(&[("TEMUKU_CLEANUP", "weekly")]).unwrap().weekly_cleanup && !config(&[]).unwrap().weekly_cleanup);
+        assert_eq!(config(&[("TEMUKU_METRICS", "http://127.0.0.1:8082/metrics")]).unwrap().metrics, Some(("127.0.0.1:8082".into(), "/metrics".into())));
+        assert_eq!(config(&[]).unwrap().metrics, None);
         for (key, bad) in [
             ("TEMUKU_TOKEN", ""),
             ("TEMUKU_HUB", "http://hub.example.com"),
@@ -128,6 +138,9 @@ pub mod tests {
             ("TEMUKU_PROXY", "ftp://127.0.0.1:80"),
             ("TEMUKU_PROXY", "http://127.0.0.1"),
             ("TEMUKU_CLEANUP", "daily"),
+            ("TEMUKU_METRICS", "127.0.0.1:8082/metrics"),
+            ("TEMUKU_METRICS", "http://127.0.0.1/metrics"),
+            ("TEMUKU_METRICS", "http://127.0.0.1:8082/a b"),
         ] {
             assert!(config(&[(key, bad)]).is_err(), "{key}={bad}");
         }

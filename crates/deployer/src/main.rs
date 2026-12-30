@@ -15,6 +15,7 @@ mod route;
 mod state;
 mod tenant;
 mod web;
+mod traffic;
 
 use std::{env, process::ExitCode, sync::Arc};
 
@@ -36,6 +37,8 @@ fn start() -> Result<(), String> {
     deployer.schedule();
     deployer.watch_domains();
     temuku_link::stay(&url, &token, &live::DOOR, "connection to the hub", |ws, tcp| live::follow(ws, tcp, &deployer))
+    deployer.keep_logs();
+    deployer.count_traffic();
 }
 
 fn main() -> ExitCode {
