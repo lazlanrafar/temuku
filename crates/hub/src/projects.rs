@@ -887,7 +887,7 @@ fn external_row(r: &rusqlite::Row) -> rusqlite::Result<ExternalRow> {
     })
 }
 
-fn externals(conn: &Connection, now: i64, project: &str) -> rusqlite::Result<Vec<ExternalRow>> {
+pub fn externals(conn: &Connection, now: i64, project: &str) -> rusqlite::Result<Vec<ExternalRow>> {
     conn.prepare_cached(&format!("{EXTERNALS} WHERE s.project_id = ?2 ORDER BY s.name"))?.query_map(params![now, project], external_row)?.collect()
 }
 

@@ -24,6 +24,7 @@ mod mcp;
 mod oauth;
 mod observe;
 mod passkey;
+mod project_file;
 mod projects;
 
 const PASSWORD: &str = "correct horse battery";
@@ -1175,6 +1176,9 @@ const ADMINS: &[(&str, &str)] = &[
     ("DELETE", "/api/projects/{project}"),
     ("PUT", "/api/projects/{project}/shared"),
     ("GET", "/api/projects/{project}/shared/env"),
+    ("POST", "/api/projects/file"),
+    ("GET", "/api/projects/{project}/file"),
+    ("POST", "/api/projects/{project}/file"),
     ("PATCH", "/api/projects/{project}/layout"),
     ("POST", "/api/projects/{project}/apps"),
     ("POST", "/api/projects/{project}/externals"),
