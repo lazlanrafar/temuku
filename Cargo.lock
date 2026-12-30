@@ -1076,6 +1076,7 @@ dependencies = [
  "hmac",
  "hyper",
  "hyper-util",
+ "libc",
  "rusqlite",
  "rust-embed",
  "serde",

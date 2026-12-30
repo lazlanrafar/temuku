@@ -842,6 +842,7 @@ async fn a_new_app_by_proposal() {
             "image added null \"ghcr.io/acme/worker\"",
             "tag added null \"v1\"",
             "domains added null \"w.example.com\"",
+            "memory_mb added null \"512\"",
             "port added null \"80\"",
             "env:KEY added null null",
             "file:/a.yml added null \"x\"",
@@ -1121,12 +1122,12 @@ async fn a_proposal_applies_only_what_its_page_lists() {
     deployed(&hub, &mut ws, &app, "v1").await;
     let (_, token) = connection(&hub, "agent", ALL, Value::Null).await;
     // The tag is the one of now, so the page has nothing to say about it.
-    let made = propose(&hub, &token, &app, json!({ "settings": { "tag": "v1", "memory_mb": 512 } })).await;
+    let made = propose(&hub, &token, &app, json!({ "settings": { "tag": "v1", "memory_mb": 256 } })).await;
     assert_eq!(made["changes"], json!(["memory_mb"]));
     deployed(&hub, &mut ws, &app, "v2").await;
     hub.json("POST", &format!("/api/proposals/{}/approve", made["proposal"].as_str().unwrap()), json!({})).await;
     let config = deploy::app(&hub, &app).await["config"].clone();
-    assert_eq!((&config["tag"], &config["memory_mb"]), (&json!("v2"), &json!(512)));
+    assert_eq!((&config["tag"], &config["memory_mb"]), (&json!("v2"), &json!(256)));
 }
 
 #[tokio::test]

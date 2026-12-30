@@ -16,6 +16,7 @@ mod deployer;
 mod domains;
 mod disk;
 mod github_app;
+mod health;
 mod hub_backup;
 mod listen;
 mod live;
@@ -25,6 +26,7 @@ mod monitor;
 mod notify;
 mod oauth;
 mod passkey;
+mod project_file;
 mod projects;
 mod projects_api;
 mod proposals;
@@ -333,6 +335,7 @@ fn spawn_background(app: &Shared) -> std::io::Result<()> {
     thread::Builder::new().name("ticker".into()).spawn(move || {
         let mut maintained = 0;
         loop {
+            log("health", health::tick(&ticker, now()));
             log("alerts", alerts::tick(&ticker, now()));
             log("deploys", deploy::tick(&ticker, now()));
             log("proposals", proposals::settle(&ticker, &ticker.conn()));

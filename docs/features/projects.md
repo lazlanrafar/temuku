@@ -9,7 +9,17 @@ A project groups services on a single server canvas and tracks variable referenc
 - **Managed database**: Postgres, pgvector, or Redis created and managed by Temuku as an app (`deploy_apps.managed`).
 - **External service**: an existing externally managed service represented with a name, icon, optional container monitor, and variables. Temuku never starts or modifies it.
 
-Service names share one namespace per project (`shared` is reserved). Limits: 50 projects per server, 50 services per project. Activity logs reference services as `PROJECT/NAME`. All services on a server share one Docker network.
+Service names share one namespace per project (`shared` is reserved). Limits: 50 projects per server, 50 services per project. Activity logs reference services as `PROJECT/NAME`. The apps of an [isolated](#isolation) project have a Docker network of their own; all others share one.
+
+## Isolation
+
+With `isolated`, the apps of a project reach each other and the services of shared projects, and nothing else on the server by container name or address. New projects are isolated. Projects from before 1.5.0 are not, until an admin turns it on.
+
+- Turning it on or off marks the apps of the project as pending (change `network`). Each app moves with its next deploy, and apps that moved and apps that did not still reach each other. Discard does not undo it: switch it back instead.
+- The services of an isolated shared project join the network of every project, so its consumers need no deploy. Turning `is_shared` on or off is then a pending change of that project too.
+- A container that Temuku did not make (an [external service](#model) on this server, for example) is not on the network of the project. Keep a project that uses one by container name on the shared network, or connect that container yourself once the first app moved: `docker network connect temuku-net-PROJECTID CONTAINER`.
+- A rollback keeps the network that the project has now.
+- Needs a deployer of 1.5.0 or later (`409 deployer_outdated`). How it works: [deployer.md](../architecture/deployer.md#networks).
 
 ## References
 
@@ -62,6 +72,27 @@ Editing service settings marks affected services `pending` (including downstream
 - `changes` reports diff keys (`env:KEY`, `file:PATH`, `image`, `tag`, etc.) without exposing secret values.
 - `POST /api/projects/{id}/discard` reverts pending edits back to the running deploy's config (`409 not_deployed` for named undeployed apps).
 
+## Project file
+
+A project as one JSON file, to keep in git, copy to another server or bring back (`crates/hub/src/project_file.rs`). It holds services, settings, references and the names of variables and files. It never holds a value: only a variable made of nothing but references is written out, one that mixes a reference with other text is only a name.
+
+```ts
+type ProjectFile = { temuku: 1; name: string; isolated: boolean; shared: Var[]; services: Service[] }   // sorted by name
+type Var = { key: string; value?: string }   // value only when it is nothing but references
+type Service =
+  | { kind: 'app'; name: string; image: string; tag: string | null; config: AppConfig; env: Var[]; files: string[] }   // config: the settings only
+  | { kind: 'postgres' | 'pgvector' | 'redis'; name: string; config: { memory_mb: number | null } }
+  | { kind: 'external'; name: string; icon: string; container: string | null; env: Var[] }
+```
+
+- **Commands are written out** as they are (start, pre-deploy, scheduled jobs). Keep secrets in variables, never in a command.
+- **Import into a project** changes and adds services as pending changes, in one transaction, and deploys nothing. Services, variables, files and volumes that the file does not name stay. The project keeps its name.
+- **What the file names wins**: a reference in it takes the place of the value that is set, a setting in `config` that of the current one. Settings, a `tag` of `null` and an `isolated` that the file leaves out stay as they are.
+- **Import as a new project** creates it on the given server. Its databases get passwords of their own, and domains must be free there.
+- **`missing`** in the answer names each variable and file without a value, as `web.TOKEN`, `shared.KEY` or `web./etc/app.yml`. Nothing is stored for them, so an app that is deployed before they are set runs without them. Import the same file again to see what is still missing.
+- **Rules** are those of the other routes, with the same error codes. Also refused: another `temuku` number (`400 other_version`), an unknown field (`400 invalid_file`), a value that is more than references (`400 value_in_file`), and a service that is of another kind in the project (`409 other_kind`).
+- **Not in the file**: values, the content of files, places on the canvas, data, backups, deploy tokens and whether the project is shared. Like every request, an import takes at most 64 KB.
+
 ## Hub API
 
 Users who can view a server can view its projects; all mutations require admin. Secret values are never returned in project responses.
@@ -71,11 +102,14 @@ Users who can view a server can view its projects; all mutations require admin. 
 | `GET /api/projects` | | `ProjectSummary[]` |
 | `POST /api/projects` | `{server_id, name}` | `Project`; `409 name_taken`, `no_deployer` |
 | `GET /api/projects/{id}` | | `Project` |
-| `PATCH /api/projects/{id}` | `{name?, is_shared?}` | `Project` (slugs unchanged); `409 in_use` if unsharing while used |
+| `PATCH /api/projects/{id}` | `{name?, is_shared?, isolated?}` | `Project` (slugs unchanged); `409 in_use` if unsharing while used |
 | `DELETE /api/projects/{id}` | `{name}` (typed confirmation) | `204`; `409 has_apps`, `in_use` |
 | `PUT /api/projects/{id}/shared` | `{set: {KEY: value}, remove: [KEY]}` | `Project` |
 | `GET /api/projects/{id}/shared/env` | | `{env: {KEY: value}}` (audited) |
 | `PATCH /api/projects/{id}/layout` | `{services: [{id, x, y}]}` | `204` (`-20000` to `20000`, does not mark pending) |
+| `GET /api/projects/{id}/file` | | `ProjectFile` (admin, in the activity log) |
+| `POST /api/projects/{id}/file` | `ProjectFile` | `Project & {missing: string[]}` |
+| `POST /api/projects/file` | `{server_id, file: ProjectFile}` | `Project & {missing: string[]}` of the new project; `409 name_taken` |
 | `POST /api/projects/{id}/apps` | `NewApp & {tag?, x?, y?}` or `{name, managed, x?, y?}` | `DeployApp`; `409 deployer_outdated` (< 0.6.1) |
 | `POST /api/deploy/apps/{id}/password` | | `{deploy: Deploy \| null, users: string[]}` |
 | `GET /api/deploy/apps/{id}/tenants` | | `Tenant[]` |
@@ -99,9 +133,9 @@ type Ref = { key: string; service: string; service_id: string | null; target: st
   // `key` uses `${service.target}`; `service` is `project.name` for shared projects; service_id is null for `shared` or broken refs
 type Change = { what: string; how: 'added' | 'changed' | 'removed'; before: string | null; after: string | null }
   // before/after populated only for non-secret settings and standalone references
-type ProjectSummary = { id: string; server_id: string; name: string; is_shared: boolean
+type ProjectSummary = { id: string; server_id: string; name: string; is_shared: boolean; isolated: boolean
   services: { id: string; name: string; icon: string; status: string; image: string | null; runtime: string | null }[]; pending: number; last_deploy: number | null }
-type Project = { id: string; server_id: string; name: string; is_shared: boolean; shared: { keys: string[]; refs: Ref[] } | null   // null for viewer
+type Project = { id: string; server_id: string; name: string; is_shared: boolean; isolated: boolean; shared: { keys: string[]; refs: Ref[] } | null   // null for viewer
   apps: DeployApp[]; externals: External[]; linked: Linked[] }
 type Tenant = { id: string; name: string | null; redis: number | null; project_id: string | null; project: string | null; ready: boolean }
   // project null = leftover; ready = provisioned in Postgres

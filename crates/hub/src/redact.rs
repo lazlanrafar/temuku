@@ -460,6 +460,14 @@ mod tests {
         assert_eq!(cut("hunter2-ver", &["y-secret."])[1], "[hidden: PW].");
     }
 
+    /// What this thread worked. A clock would also count the other programs of a busy computer.
+    fn cpu_time() -> std::time::Duration {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: it only writes into `t`.
+        assert_eq!(unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) }, 0);
+        std::time::Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+
     #[test]
     fn large_logs_are_quick() {
         let mut h = Hidden::default();
@@ -467,10 +475,10 @@ mod tests {
             h.value(&format!("K{n}"), &format!("postgres://app:password-{n}-{}@db/{n}", "z".repeat(50)));
         }
         let lines: Vec<String> = (0..500).map(|n| format!("{n} postgres://app:password-{n}-{}", "line ".repeat(200))).collect();
-        let began = std::time::Instant::now();
+        let began = cpu_time();
         assert_eq!(h.log(&lines, false).len(), 500);
-        // About 1 s in a debug build. The rest is for a busy computer.
-        assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
+        // About 2 s in a debug build.
+        assert!((cpu_time() - began).as_secs() < 20, "{:?}", cpu_time() - began);
     }
 
     /// Before, every find in a long word looked at the whole word again: 12 s for this in a release build.
@@ -478,11 +486,11 @@ mod tests {
     fn a_word_full_of_values_takes_linear_time() {
         let h = hidden(&[("PW", "hunter2-very-secret-x")]);
         let word = "aHVudGVyMi12ZXJ5LXNlY3JldC14".repeat(20_000);
-        let began = std::time::Instant::now();
+        let began = cpu_time();
         assert_eq!(log(&h, &[&format!("a {word} b"), "end"]), ["a [hidden: PW] b", "end"]);
         let pieces: Vec<String> = word.as_bytes().chunks(1000).map(|c| String::from_utf8_lossy(c).into_owned()).collect();
         assert!(h.log(&pieces, false).iter().all(|line| line == "[hidden: PW]"));
-        assert!(began.elapsed().as_secs() < 20, "{:?}", began.elapsed());
+        assert!((cpu_time() - began).as_secs() < 20, "{:?}", cpu_time() - began);
     }
 
     #[test]

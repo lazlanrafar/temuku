@@ -415,6 +415,8 @@ pub struct Container {
 pub struct State {
     pub running: bool,
     pub restarting: bool,
+    #[serde(default)]
+    pub paused: bool,
     pub exit_code: i64,
     pub started_at: String,
     pub health: Option<Health>,
@@ -430,6 +432,13 @@ pub struct Health {
 #[serde(rename_all = "PascalCase")]
 pub struct NetworkSettings {
     pub networks: Option<HashMap<String, Attached>>,
+}
+
+impl Container {
+    /// On that network, once Docker gave it one.
+    pub fn address(&self, network: &str) -> Option<String> {
+        self.network_settings.networks.as_ref()?.get(network).map(|n| n.ip.clone()).filter(|ip| !ip.is_empty())
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -512,17 +521,34 @@ pub struct Listed {
     /// Unix seconds.
     #[serde(default)]
     pub created: i64,
+    #[serde(default)]
+    pub ports: Option<Vec<Port>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Port {
+    /// On the server.
+    pub public_port: Option<u16>,
 }
 
 impl Listed {
     pub fn label(&self, key: &str) -> Option<&str> {
         self.labels.as_ref()?.get(key).map(String::as_str)
     }
+    /// Whether the server gives it one of these ports.
+    pub fn publishes(&self, ports: &[u16]) -> bool {
+        self.ports.iter().flatten().any(|p| p.public_port.is_some_and(|p| ports.contains(&p)))
+    }
     pub fn made_by_us(&self) -> bool {
         self.label(MANAGED).is_some() && self.label(APP).is_some_and(|app| self.name().strip_prefix("temuku-").is_some_and(|n| n.strip_prefix(app).is_some_and(|n| n.starts_with('-'))))
     }
     pub fn name(&self) -> &str {
         self.names.iter().flatten().next().map_or("", |n| n.trim_start_matches('/'))
+    }
+    /// Also while it is stopped.
+    pub fn on(&self, network: &str) -> bool {
+        self.network_settings.as_ref().and_then(|s| s.networks.as_ref()).is_some_and(|n| n.contains_key(network))
     }
     /// On that network, while Docker knows one.
     pub fn address(&self, network: &str) -> Option<String> {
@@ -709,6 +735,83 @@ pub fn exec_output(name: &str, cmd: &[String], stdin: bool, silence: Duration) -
     let id = new_exec(name, cmd, &[], stdin, true)?;
     let answer = open("POST", &format!("/exec/{id}/start"), UPGRADE, Some(br#"{"Detach":false,"Tty":false}"#.to_vec()), silence)?;
     Ok(Output { id, frames: Frames { from: answer.body, left: 0, kind: 1, stderr: Some(Vec::new()) } })
+}
+
+// ---- networks
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Net {
+    name: String,
+    driver: String,
+    labels: Option<BTreeMap<String, String>>,
+}
+
+impl Net {
+    fn ours(&self) -> bool {
+        self.driver == "bridge" && self.labels.as_ref().is_some_and(|l| l.get(MANAGED).is_some_and(|v| v == "true"))
+    }
+}
+
+/// Makes sure the network exists and is one that we made: on another one could be anybody.
+pub fn network(name: &str) -> Result<()> {
+    let wanted = Net { name: name.into(), driver: "bridge".into(), labels: Some(BTreeMap::from([(MANAGED.into(), "true".into())])) };
+    match get::<Net>(&format!("/networks/{name}")) {
+        Err(e) if e.missing() => send("POST", "/networks/create", Some(bytes(&wanted)?), QUICK).map(drop),
+        Ok(found) if !found.ours() => Err(Error::Refused { status: 409, message: format!("the network {name} exists and was not made by Temuku") }),
+        found => found.map(drop),
+    }
+}
+
+/// The names of the networks that we made.
+pub fn networks() -> Result<Vec<String>> {
+    // {"label":["temuku.managed=true"]}
+    let all: Vec<Net> = get("/networks?filters=%7B%22label%22%3A%5B%22temuku.managed%3Dtrue%22%5D%7D")?;
+    Ok(all.into_iter().filter(Net::ours).map(|n| n.name).collect())
+}
+
+/// Also while the container runs, which notices nothing. Fine when it is on the network already, or when one of the two is
+/// gone by now.
+pub fn connect(network: &str, container: &str, aliases: &[String]) -> Result<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Connect<'a> {
+        container: &'a str,
+        endpoint_config: Config<'a>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Config<'a> {
+        aliases: &'a [String],
+        /// Below that of the network it was made on. Without it Docker sends what leaves the server through the network whose
+        /// name comes first, which cuts the open connections of the proxy. A Docker before 28 does not know it.
+        gw_priority: i32,
+    }
+    let body = bytes(&Connect { container, endpoint_config: Config { aliases, gw_priority: -1 } })?;
+    match send("POST", &format!("/networks/{network}/connect"), Some(body), QUICK) {
+        Err(e) if gone(&e) || e.to_string().contains("already exists in network") => Ok(()),
+        other => other.map(drop),
+    }
+}
+
+/// The network or the container, or it is on its way out.
+fn gone(e: &Error) -> bool {
+    e.missing() || e.to_string().contains("marked for removal")
+}
+
+pub fn disconnect(network: &str, container: &str) -> Result<()> {
+    match send("POST", &format!("/networks/{network}/disconnect"), Some(bytes(&BTreeMap::from([("Container", container)]))?), QUICK) {
+        Err(e) if gone(&e) => Ok(()),
+        other => other.map(drop),
+    }
+}
+
+/// Docker refuses while a running container is on it.
+pub fn remove_network(name: &str) -> Result<()> {
+    match send("DELETE", &format!("/networks/{name}"), None, QUICK) {
+        Err(e) if e.missing() => Ok(()),
+        other => other.map(drop),
+    }
 }
 
 // ---- volumes

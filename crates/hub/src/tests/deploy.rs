@@ -1171,7 +1171,7 @@ async fn who_changed_what() {
             "admin: settings changed: stop_secs",
             "admin: domains are now new.example.com",
             "admin: env changed: set A, B",
-            "admin: app added with the image ghcr.io/acme/shop, set: domains, port",
+            "admin: app added with the image ghcr.io/acme/shop, set: domains, memory_mb, port",
             "admin: project added",
             "admin: new deployer token",
         ]

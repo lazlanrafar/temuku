@@ -62,6 +62,7 @@ pub struct Name {
 pub struct Edit {
     name: Option<String>,
     is_shared: Option<bool>,
+    isolated: Option<bool>,
 }
 
 pub async fn update(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Edit>) -> Result<Json<View>, ApiError> {
@@ -78,6 +79,12 @@ pub async fn update(State(app): State<Shared>, Extension(user): Extension<User>,
             let what = if shared { "project shared with the other projects of its server" } else { "project no longer shared" };
             deploy::note(&tx, &project.server_id, Some(&project.name), &by, what, app.now())?;
             different = projects::refresh(app, &tx, &project.id)?;
+        }
+        if let Some(isolated) = body.isolated.filter(|isolated| *isolated != project.isolated) {
+            projects::set_isolated(&tx, &project.id, isolated)?;
+            let what = if isolated { "project set to a network of its own" } else { "project set to the network that projects share" };
+            deploy::note(&tx, &project.server_id, Some(&project.name), &by, what, app.now())?;
+            different.extend(projects::refresh(app, &tx, &project.id)?);
         }
         if let Some(name) = body.name.as_deref().map(str::trim).filter(|name| *name != project.name) {
             projects::set_title(app, &tx, &project, name)?;
@@ -159,21 +166,24 @@ fn change_env(
     let mut conn = app.conn();
     let tx = conn.transaction()?;
     let (server, project, owner, title) = find(&tx)?;
-    let mut secrets = projects::secrets(app, &tx, owner.clone())?;
-    let mut different = Vec::new();
-    if let Some(what) = projects::edit("env", &mut secrets.env, change.set, &change.remove) {
-        projects::set_secrets(app, &tx, owner, &secrets)?;
-        different = projects::refresh(app, &tx, &project)?;
-        let by = deploy::actor(&tx, user)?;
-        deploy::note(&tx, &server, Some(&title), &by, &what, app.now())?;
-        deploy::tell(&tx, &server, Some(&title), &by, &what, "env", app.now())?;
-    }
+    let changed = change_vars(app, &tx, &server, owner, &title, &deploy::actor(&tx, user)?, change)?;
+    let different = if changed { projects::refresh(app, &tx, &project)? } else { Vec::new() };
     tx.commit()?;
     for id in different {
         deploy::publish(app, &conn, &id)?;
     }
     projects::changed(app, &server, &project);
     Ok(())
+}
+
+/// The one way to other variables of what is no app, also for a project file. The caller works out afterwards what waits.
+pub fn change_vars(app: &App, conn: &Connection, server: &str, owner: Owner, title: &str, by: &str, change: EnvChange) -> Result<bool, ApiError> {
+    let mut secrets = projects::secrets(app, conn, owner.clone())?;
+    let Some(what) = projects::edit("env", &mut secrets.env, change.set, &change.remove) else { return Ok(false) };
+    projects::set_secrets(app, conn, owner, &secrets)?;
+    deploy::note(conn, server, Some(title), by, &what, app.now())?;
+    deploy::tell(conn, server, Some(title), by, &what, "env", app.now())?;
+    Ok(true)
 }
 
 #[derive(Deserialize)]
@@ -230,6 +240,9 @@ pub async fn create_app(
     .await
 }
 
+/// One app without a limit can take the memory of the whole server.
+const NEW_APP_MEMORY_MB: u32 = 512;
+
 /// The one way to a new app, for the web app and for proposals. The caller works out afterwards what waits.
 pub fn add_app(app: &App, conn: &Connection, user: &User, project: &Project, mut body: Map<String, Value>) -> Result<String, ApiError> {
     let mut place = |key: &str| match body.remove(key) {
@@ -243,6 +256,8 @@ pub fn add_app(app: &App, conn: &Connection, user: &User, project: &Project, mut
     }
     let image = text(&mut body, "image")?.unwrap_or_default();
     let tag = text(&mut body, "tag")?;
+    // Not in `Config::default`, which also reads what was stored before. A null keeps it without a limit.
+    body.entry("memory_mb").or_insert(NEW_APP_MEMORY_MB.into());
     let config = deploy::Config::default().with(body, &[])?;
     let id = projects::add_service(conn, &project.id, &name, x, y)?;
     deploy::create(conn, project, &id, &name, &image, tag.as_deref(), &config)?;

@@ -139,7 +139,7 @@ impl Deployer {
 }
 
 /// The state of every app, or None when the folder or any state cannot be read: `state::apps` would leave those out.
-fn every_state(root: &std::path::Path) -> Option<Vec<(String, State)>> {
+pub fn every_state(root: &std::path::Path) -> Option<Vec<(String, State)>> {
     let dir = match std::fs::read_dir(root.join("apps")) {
         Ok(dir) => dir,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Vec::new()),
@@ -214,7 +214,7 @@ mod tests {
     }
 
     fn version(job: &str, n: u32) -> Version {
-        Version { job: job.into(), image: "ghcr.io/acme/shop".into(), tag: format!("v{n}"), digest: digest(n), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![] }
+        Version { job: job.into(), image: "ghcr.io/acme/shop".into(), tag: format!("v{n}"), digest: digest(n), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![], network: None, health: None }
     }
 
     /// `shop` serves v8 and keeps v8 to v4; v3, v2 and v1 are past those. Docker has every image, a Coolify container

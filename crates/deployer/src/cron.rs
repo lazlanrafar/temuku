@@ -197,7 +197,7 @@ impl Deployer {
             secrets = setup.env.iter().filter_map(|e| Some(e.split_once('=')?.1.to_string())).collect();
             secrets.extend(setup.mounts.iter().filter(|m| m.r#type == "bind").filter_map(|m| fs::read_to_string(&m.source).ok()));
             remove_labelled(app, &label)?;
-            docker::create(&name, &self.cron_container(app, version, job, &label, setup))?;
+            self.make(&name, app, version, &self.cron_container(app, version, job, &label, setup))?;
             made = true;
             docker::start(&name)?;
             docker::wait(&name, limit)
@@ -321,7 +321,7 @@ mod tests {
         ]);
         app["Body"] = json!({ "Env": ["A=s3cret-value", "PATH=/bin"], "HostConfig": { "Memory": 64 << 20, "NanoCpus": 500_000_000, "Mounts": mounts } });
         fake.containers.lock().unwrap().push(app);
-        let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 5, single: false, domains: vec![], restart: Restart::Always, cron: jobs };
+        let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 5, single: false, domains: vec![], restart: Restart::Always, cron: jobs, network: None, health: None };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
         fake
     }

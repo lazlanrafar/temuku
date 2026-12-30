@@ -16,7 +16,7 @@ use std::{
     thread::{self, sleep},
     time::{Duration, Instant},
 };
-use temuku_proto::deploy::{CronOutcome, CronRun, Docker, DomainCheck, FromDeployer, Job, JobResult, LoginState, Unused};
+use temuku_proto::deploy::{AppStatus, CronOutcome, CronRun, Docker, DomainCheck, FromDeployer, Job, JobResult, LoginState, Unused};
 use tungstenite::{accept, Error, Message};
 
 #[path = "../src/web.rs"]
@@ -399,6 +399,8 @@ fn main() {
             println!("tick {}", env::var("SECRET").unwrap_or_default());
             exit(0)
         }
+        // Whether an app answers at HOST:PORT, asked from inside a container.
+        Some("reach") => exit(i32::from(web::get(&env::args().nth(2).unwrap(), false, "x", "/health", ms(1000)).is_err())),
         Some("sleep") => {
             sleep(Duration::from_secs(3600));
             exit(0)
@@ -413,13 +415,14 @@ fn main() {
 
     title("setup");
     fs::create_dir_all(ROUTES).unwrap();
-    sh("docker network create coolify; docker run -d --restart always --name registry -p 127.0.0.1:5000:5000 registry:2");
-    sh("docker run -d --restart always --name coolify-proxy --network coolify -p 80:80 -p 443:443 -v /var/run/docker.sock:/var/run/docker.sock:ro -v /data/coolify/proxy:/traefik traefik:v3.6 \
+    sh("docker network create --subnet 172.30.0.0/16 coolify; docker run -d --restart always --name registry -p 127.0.0.1:5000:5000 registry:2");
+    let proxy = || sh("docker run -d --restart always --name coolify-proxy --network coolify -p 80:80 -p 443:443 -v /var/run/docker.sock:/var/run/docker.sock:ro -v /data/coolify/proxy:/traefik traefik:v3.6 \
         --log.level=DEBUG --ping=true --ping.entrypoint=http --api.dashboard=true --api.insecure=false --entrypoints.http.address=:80 --entrypoints.https.address=:443 \
-        --entrypoints.http.http.encodequerysemicolons=true --entrypoints.https.http.encodequerysemicolons=true --providers.file.directory=/traefik/dynamic/ --providers.file.watch=true \
+        --entrypoints.https.forwardedheaders.trustedips=172.30.9.0/24 --entrypoints.http.http.encodequerysemicolons=true --entrypoints.https.http.encodequerysemicolons=true --providers.file.directory=/traefik/dynamic/ --providers.file.watch=true \
         --certificatesresolvers.letsencrypt.acme.httpchallenge=true --certificatesresolvers.letsencrypt.acme.httpchallenge.entrypoint=http \
         --certificatesresolvers.letsencrypt.acme.storage=/traefik/acme.json --certificatesresolvers.letsencrypt.acme.caserver=http://127.0.0.1:9/ \
         --providers.docker=true --providers.docker.exposedbydefault=false");
+    proxy();
     until("the registry answers", 30, || web::get("127.0.0.1:5000", false, "localhost", "/v2/", ms(1000)) == Ok(200));
     let build = |tag: &str, mode: &str, more: &str| {
         sh(&format!("cd /t && printf 'FROM scratch\\nCOPY e2e /e2e\\nENV MODE={mode}\\nLABEL t={tag}\\n{more}CMD [\"/e2e\",\"app\"]\\n' > Dockerfile && docker build -qt {REPO}:{tag} . && docker push -q {REPO}:{tag} && docker rmi {REPO}:{tag}"))
@@ -565,6 +568,152 @@ fn main() {
         t.bad("cmd", json_with(json_with(fails, "pre_deploy", json!(["/e2e", "app"])), "health_secs", json!(5)), "did not end within 5 seconds");
         assert!(none_left());
         assert_eq!(t.one("cmd", "cmd.test", &[201]), 201, "the old version still serves");
+    }
+
+    if want("health") {
+        title("an app that stops working after its deploy is failing");
+        let ids = |app: &str| sh(&format!("docker ps -aq --no-trunc --filter label=temuku.app={app}"));
+        let pid = |app: &str| sh(&format!("docker inspect -f '{{{{.State.Pid}}}}' {}", ids(app)));
+        // Every state of an app that was said since then.
+        let said = |app: &str, from: usize| -> Vec<(AppStatus, Option<String>)> {
+            let all = t.hub.seen.lock().unwrap();
+            let states = all[from..].iter().filter_map(|(_, m)| if let FromDeployer::Apps { apps } = m { apps.iter().find(|a| a.app == app) } else { None });
+            states.map(|a| (a.status, a.failing.clone().map(|f| f.why))).collect()
+        };
+        // On the network of a project, not on the one of the settings.
+        t.good("hang", json_with(t.spec("v1", "hang.test", 201), "network", json!({ "name": "h1" })));
+        t.good("loop", t.spec("v1", "loop.test", 202));
+        // As a deployer before 1.5.0 left it: nobody knows its health path, so only Docker counts.
+        t.good("older", t.spec("v1", "older.test", 203));
+        t.kill();
+        let path = "/var/lib/temuku-deployer/apps/older/state.json";
+        let mut state: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(state["current"].as_object_mut().unwrap().remove("health"), Some(json!([8080, "/health"])));
+        fs::write(path, state.to_string()).unwrap();
+        let from = t.hub.mark();
+        t.revive();
+        t.hub.wait("hello", from, 90, |m| matches!(m, FromDeployer::Hello { .. }).then_some(()));
+
+        // Both take connections and never answer.
+        let (hang, before, start) = (pid("hang"), ids("hang"), Instant::now());
+        sh(&format!("kill -STOP {hang} {}", pid("older")));
+        until("hang is failing", 150, || said("hang", from).last().is_some_and(|(s, _)| *s == AppStatus::Failing));
+        println!("     after {:.0} s: {:?}", start.elapsed().as_secs_f64(), said("hang", from).last());
+        assert_eq!(said("hang", from).last().unwrap().1.as_deref(), Some("/health on port 8080: no answer in time"));
+        let start = Instant::now();
+        sh(&format!("kill -CONT {hang}"));
+        until("hang works again", 60, || said("hang", from).last() == Some(&(AppStatus::Running, None)));
+        println!("     works again after {:.0} s, in the same container", start.elapsed().as_secs_f64());
+        assert_eq!((ids("hang"), pid("hang")), (before, hang), "nothing was restarted");
+        assert!(said("older", from).iter().all(|s| *s == (AppStatus::Running, None)), "{:?}", said("older", from));
+        // Asked again with the next deploy, also with one that replaces nothing.
+        assert!(t.good("older", t.spec("v1", "older.test", 203)).message.contains("already runs"));
+        let state: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(state["current"]["health"], json!([8080, "/health"]));
+
+        title("a container that keeps stopping is failing, also between two crashes");
+        let id = ids("loop");
+        let (stop, from) = (Arc::new(AtomicBool::new(false)), t.hub.mark());
+        let killer = {
+            let (stop, id) = (stop.clone(), id.clone());
+            thread::spawn(move || {
+                while !stop.load(SeqCst) {
+                    // It has none while Docker waits.
+                    if let Some(pid) = sh(&format!("docker inspect -f '{{{{.State.Pid}}}}' {id}")).parse::<i32>().ok().filter(|p| *p > 1) {
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                    // Long enough to answer its health path.
+                    sleep(ms(2000));
+                }
+            })
+        };
+        until("loop is failing", 120, || said("loop", from).last().is_some_and(|(_, why)| why.is_some()));
+        let mark = t.hub.mark();
+        sleep(Duration::from_secs(75));
+        let states = said("loop", mark);
+        println!("     {} restarts, said {:?}", sh(&format!("docker inspect -f '{{{{.RestartCount}}}}' {id}")), said("loop", from).last());
+        assert!(states.iter().all(|(s, why)| *s == AppStatus::Failing && why.as_deref() == Some("the container keeps stopping, with exit code 137")), "{states:?}");
+        stop.store(true, SeqCst);
+        killer.join().unwrap();
+        let start = Instant::now();
+        until("loop works again", 240, || said("loop", from).last() == Some(&(AppStatus::Running, None)));
+        println!("     works again {:.0} s after the last crash", start.elapsed().as_secs_f64());
+        // A stop that somebody asked for is no failure.
+        let mark = t.hub.mark();
+        t.good("loop", json!({ "do": "stop" }));
+        until("loop is stopped", 20, || said("loop", mark).last() == Some(&(AppStatus::Stopped, None)));
+        for app in ["hang", "loop", "older"] {
+            t.good(app, json!({ "do": "remove" }));
+        }
+    }
+
+    if want("limits") {
+        title("maintenance and a rate limit without a new container");
+        let container = |app: &str| sh(&format!("docker inspect -f '{{{{.Id}}}} {{{{.State.StartedAt}}}}' $(docker ps -aq --filter label=temuku.app={app})"));
+        t.good("limits", t.spec("v1", "limits.test", 201));
+        t.one("limits", "limits.test", &[201]);
+        let (before, job) = (container("limits"), {
+            let state: Value = serde_json::from_str(&fs::read_to_string("/var/lib/temuku-deployer/apps/limits/state.json").unwrap()).unwrap();
+            state["current"]["job"].as_str().unwrap().to_string()
+        });
+        let closed = || json_with(t.spec("v1", "limits.test", 201), "maintenance", json!(true));
+        t.good("limits", closed());
+        assert_eq!(status("limits.test"), Ok(503), "at once, because the deploy waits for Traefik");
+        let get = |path: &str| web::get("127.0.0.1:443", true, "limits.test", path, ms(3000));
+        assert_eq!((get(&format!("/.well-known/temuku/{job}")), get("/internal")), (Ok(418), Ok(418)), "the proof and closed paths answer as before");
+        assert_eq!(container("limits"), before, "the app was not touched");
+        // A new version goes through behind it, and one that fails leaves it closed.
+        t.good("limits", json_with(json_with(closed(), "tag", json!("v2")), "env", json!({ "STATUS": "202" })));
+        assert_eq!(status("limits.test"), Ok(503));
+        t.bad("limits", json_with(json_with(closed(), "tag", json!("never")), "health_secs", json!(5)), "was not healthy");
+        assert_eq!(status("limits.test"), Ok(503));
+        let open = || json_with(t.spec("v2", "limits.test", 202), "env", json!({ "STATUS": "202" }));
+        // Traefik takes no change at all: the job says so, and the old route stays.
+        until("one container", 30, || sh("docker ps -aq --filter label=temuku.app=limits | wc -l") == "1");
+        let before = container("limits");
+        sh(&format!("printf 'http: [broken' > {ROUTES}/somebody.yaml"));
+        t.bad("limits", open(), "somebody.yaml");
+        sh(&format!("rm {ROUTES}/somebody.yaml"));
+        t.good("limits", open());
+        assert_eq!((status("limits.test"), container("limits")), (Ok(202), before.clone()));
+        // An app that hangs needs it the most: no deploy of it would work.
+        sh(&format!("docker stop -t 1 {}", &before[..12]));
+        let stopped = container("limits");
+        let r = t.good("limits", json_with(open(), "maintenance", json!(true)));
+        assert!(r.warnings.iter().any(|w| w.contains("Only the route was changed")), "{r:?}");
+        assert_eq!((status("limits.test"), container("limits")), (Ok(503), stopped));
+        t.good("limits", json!({ "do": "start" }));
+
+        let before = container("limits");
+        t.good("limits", json_with(open(), "rate_limit", json!({ "average": 1, "burst": 5 })));
+        assert_eq!(container("limits"), before);
+        // Visitors with addresses of their own. Traefik trusts 172.30.9.0/24, as it trusts Cloudflare on a real server.
+        for (name, ip) in [("a", "172.30.8.1"), ("b", "172.30.8.2"), ("cdn", "172.30.9.1")] {
+            sh(&format!("docker run -d --name visitor-{name} --network coolify --ip {ip} redis:8-alpine sleep 3600"));
+        }
+        // 12 requests at once, much faster than the one a second that comes back: how many were served, and how many got 429.
+        let ask = |from: &str, header: &dyn Fn(usize) -> String| -> (usize, usize) {
+            let calls: String = (0..12).map(|n| format!("wget -S -O /dev/null -T 5 --no-check-certificate --header 'Host: limits.test' {} https://coolify-proxy/ 2>&1 & ", header(n))).collect();
+            let out = sh(&format!("docker exec visitor-{from} sh -c \"{calls} wait\""));
+            (out.matches("HTTP/1.1 202").count(), out.matches("error: HTTP/1.1 429").count())
+        };
+        let xff = |value: String| format!("--header 'X-Forwarded-For: {value}'");
+        let limited = |what: &str, (served, refused): (usize, usize)| {
+            println!("     {what}: {served} served, {refused} refused");
+            assert!(served + refused == 12 && (5..=9).contains(&served), "{what}: {served} served, {refused} refused");
+        };
+        limited("a direct visitor", ask("a", &|_| String::new()));
+        limited("another one, right after, with a new forged address each time", ask("b", &|n| xff(format!("203.0.113.{n}"))));
+        sleep(Duration::from_secs(8));
+        limited("a visitor of the trusted proxy", ask("cdn", &|_| xff("198.51.100.1".into())));
+        limited("another visitor of the same proxy, right after, forging the front of the list", ask("cdn", &|n| xff(format!("203.0.113.{n}, 198.51.100.2"))));
+        limited("one who changes the address within an IPv6 /64", ask("cdn", &|n| xff(format!("2001:db8:1:1::{n}"))));
+        assert_eq!(ask("cdn", &|n| xff(format!("192.0.2.{n}"))), (12, 0), "12 visitors of the proxy share nothing");
+        for path in ["/.well-known/temuku/0", "/internal"] {
+            assert_ne!(get(path), Ok(429));
+        }
+        sh("docker rm -f visitor-a visitor-b visitor-cdn");
+        t.good("limits", json!({ "do": "remove" }));
     }
 
     if want("cron") {
@@ -781,6 +930,105 @@ fn main() {
             answer = status("data.test");
         }
         assert_eq!(answer, Ok(404), "the route must be gone; files: {}", sh(&format!("ls -la {ROUTES}; cat {ROUTES}/temuku.yml")));
+    }
+
+    if want("network") {
+        title("a project moves to a network of its own while visitors come");
+        let on = |s: Value, name: &str, guests: Value| json_with(s, "network", json!({ "name": name, "guests": guests }));
+        // By name and by address, from the container of one app to that of another.
+        let id = |app: &str| sh(&format!("docker ps -q --filter label=temuku.app={app}"));
+        let ask = |from: &str, to: &str| Command::new("docker").args(["exec", &id(from), "/e2e", "reach", &format!("{to}:8080")]).status().unwrap().success();
+        let nets = |c: &str| sh(&format!("docker inspect -f '{{{{range $n, $_ := .NetworkSettings.Networks}}}}{{{{println $n}}}}{{{{end}}}}' {c}")).split_whitespace().map(String::from).collect::<Vec<_>>();
+        let quiet = || json_with(t.spec("v1", "x.test", 201), "domains", json!([]));
+        t.good("p-web", t.spec("v1", "pweb.test", 201));
+        t.good("p-api", quiet());
+        t.good("infra-db", quiet());
+        t.one("p-web", "pweb.test", &[201]);
+        assert!(ask("p-web", "p-api") && ask("p-api", "p-web"));
+        let api = id("p-api");
+        let (stop, others) = (visit("pweb.test"), visit("label.test"));
+        for n in 2..=9u16 {
+            let spec = t.spec(&format!("v{n}"), "pweb.test", 200 + n);
+            t.good("p-web", if n % 2 == 0 { on(spec, "p1", json!(["p-api", "infra-db"])) } else { spec });
+            assert_eq!(t.one("p-web", "pweb.test", &[200 + n]), 200 + n);
+            assert!(ask("p-web", "p-api") && ask("p-api", "p-web") && ask("p-web", "infra-db"), "half-moved, version {n}: {:?} {:?}", nets(&id("p-web")), nets(&api));
+        }
+        t.good("p-web", on(t.spec("v10", "pweb.test", 210), "p1", json!(["p-api", "infra-db"])));
+        t.one("p-web", "pweb.test", &[210]);
+        let (v, o) = (stop(), others());
+        println!("     moved: {:?}, slowest {:.2} s; the app beside it: {:?}", v.answers, v.slowest.as_secs_f64(), o.answers);
+        assert_eq!((v.failed(), o.failed()), (0, 0), "{:?} {:?}", v.bad, o.bad);
+        assert_eq!((nets(&id("p-web")), id("p-api")), (vec!["temuku-net-p1".to_string()], api), "the guest was never restarted");
+        t.good("p-api", on(quiet(), "p1", json!(["p-web", "infra-db"])));
+        t.one("p-web", "pweb.test", &[210]);
+        until("the old p-api is gone", 30, || id("p-api").lines().count() == 1);
+        assert!(ask("p-web", "p-api") && ask("p-api", "p-web"));
+        println!("     half-moved and moved, the apps of the project reach each other by name");
+
+        // A service of a shared project that has no network of its own is deployed again.
+        t.good("infra-db", json_with(quiet(), "stop_secs", json!(4)));
+        until("one infra-db", 30, || id("infra-db").lines().count() == 1);
+        assert!(ask("p-web", "infra-db"), "{:?}", nets(&id("infra-db")));
+        // Then with its own, before and after another project comes.
+        let shared = |stop: u32| json_with(json_with(quiet(), "stop_secs", json!(stop)), "network", json!({ "name": "infra", "shared": true }));
+        t.good("infra-db", shared(5));
+        t.good("q-bank", on(t.spec("v1", "qbank.test", 201), "q1", json!(["infra-db"])));
+        t.one("q-bank", "qbank.test", &[201]);
+        until("one infra-db", 30, || id("infra-db").lines().count() == 1);
+        let both = || ask("p-web", "infra-db") && ask("q-bank", "infra-db") && ask("p-api", "infra-db");
+        assert!(both(), "{:?}", nets(&id("infra-db")));
+        t.good("infra-db", shared(6));
+        until("one infra-db", 30, || id("infra-db").lines().count() == 1);
+        assert!(both(), "after its own deploy: {:?}", nets(&id("infra-db")));
+        let address = |app: &str| sh(&format!("docker inspect -f '{{{{range .NetworkSettings.Networks}}}}{{{{.IPAddress}}}}{{{{end}}}}' {}", id(app)));
+        for (from, to) in [("p-web", "q-bank"), ("q-bank", "p-web"), ("q-bank", "p-api")] {
+            assert!(!ask(from, to) && !ask(from, &address(to)) && !ask(from, &format!("temuku-{to}-live")), "{from} reaches {to}");
+        }
+        assert!(ask("infra-db", &address("q-bank")), "the address is right, so the test above says something");
+        println!("     every project reaches the shared service, and no project another one, by name or address");
+
+        // Somebody updates the proxy.
+        sh("docker rm -f coolify-proxy");
+        let start = Instant::now();
+        proxy();
+        until("the routes work again", 60, || status("pweb.test") == Ok(210) && status("qbank.test") == Ok(201) && status("shop.test").is_ok_and(|s| s < 300));
+        println!("     routes work {:.1} s after the proxy was made again, on {:?}", start.elapsed().as_secs_f64(), nets("coolify-proxy"));
+        // The gateway stays the first network, which carries the published ports.
+        assert_eq!(sh("docker inspect -f '{{(index .NetworkSettings.Networks \"temuku-net-p1\").GwPriority}}' coolify-proxy"), "-1");
+
+        let from = t.hub.mark();
+        t.kill();
+        t.revive();
+        let (_, apps) = t.hub.wait("hello", from, 90, |m| if let FromDeployer::Hello { apps, .. } = m { Some(apps.clone()) } else { None });
+        assert_eq!(apps.iter().find(|a| a.app == "p-web").unwrap().address, Some(address("p-web")), "the address on its network");
+
+        // A first version that fails, somebody else on a network, and the last app of a project.
+        t.bad("r-web", on(json_with(t.spec("never", "rweb.test", 222), "health_secs", json!(5)), "r1", json!(["infra-db"])), "was not healthy");
+        let exists = |net: &str| !sh(&format!("docker network ls -q --filter name=^{net}$")).is_empty();
+        until("its network is gone", 20, || !exists("temuku-net-r1"));
+        sh(&format!("docker run -d --name theirs --network temuku-net-q1 {REPO}:v1"));
+        t.good("q-bank", json!({ "do": "remove" }));
+        for app in ["p-web", "p-api"] {
+            t.good(app, json!({ "do": "remove" }));
+        }
+        until("the network of p is gone", 20, || !exists("temuku-net-p1"));
+        assert!(exists("temuku-net-q1") && sh("docker inspect -f '{{.State.Running}}' theirs") == "true", "that of somebody else's container stays");
+        sh("docker rm -f theirs");
+        t.good("infra-db", json!({ "do": "remove" }));
+        until("no network is left", 20, || sh("docker network ls -q --filter name=^temuku-net-").is_empty());
+        assert_eq!(nets("coolify-proxy"), ["coolify"]);
+
+        title("kill -9 at every step of a move");
+        for (name, single) in [("network", false), ("network-single", true)] {
+            crashes(&t, name, single, &[0, 60], true, |t| {
+                t.kill();
+                let from = t.hub.mark();
+                t.revive();
+                t.hub.wait("hello", from, 90, |m| matches!(m, FromDeployer::Hello { .. }).then_some(()));
+            });
+            t.good(name, json!({ "do": "remove" }));
+        }
+        until("no network is left", 20, || sh("docker network ls -q --filter name=^temuku-net-").is_empty());
     }
 
     for (name, single) in [("crash", false), ("crash-single", true)] {
@@ -1120,7 +1368,8 @@ fn main() {
     let v = neighbour();
     title("the container of somebody else");
     println!("     {:?}", v.answers);
-    if !want("docker") && !want("docker-single") {
+    // Those restart Docker, and `network` the proxy, after it looked at this one itself.
+    if !want("docker") && !want("docker-single") && !want("network") {
         assert_eq!(v.failed(), 0);
     }
 
@@ -1353,7 +1602,11 @@ fn json_with(mut v: Value, key: &str, value: Value) -> Value {
 /// Deploys two versions in turn and breaks something at each step. One of the two must serve in the end.
 fn crashes(t: &Test, app: &str, single: bool, delays: &[u64], forgets: bool, broken: impl Fn(&Test)) {
     let host: &'static str = format!("{app}.test").leak();
-    let spec = |tag: &str, code: u16| json_with(t.spec(tag, host, code), "single", json!(single));
+    let spec = |tag: &str, code: u16| {
+        let s = json_with(t.spec(tag, host, code), "single", json!(single));
+        // Every second version is on the network of its project.
+        if app.starts_with("network") && code == 202 { json_with(s, "network", json!({ "name": "crash" })) } else { s }
+    };
     t.good(app, spec("v1", 201));
     let mut now = 201;
     for step in ["pulling", "starting", "checking", "switching", "draining"] {

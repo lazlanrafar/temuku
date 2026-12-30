@@ -1,6 +1,6 @@
 import type { IconName } from './components/atoms/icon.svelte'
 import { APP_STATUS, isBusy } from './deploy'
-import type { AppConfig, Change, DeployApp, External, ExternalIcon, Linked, Managed, Project, ProjectSummary, Ref, ServerSummary } from './types'
+import type { AppConfig, Change, DeployApp, External, ExternalIcon, Linked, Managed, Project, ProjectFile, ProjectSummary, Ref, ServerSummary } from './types'
 
 export const EXTERNALS: Record<ExternalIcon, { label: string; icon: IconName; address?: { key: string; example: string } }> = {
   postgres: { label: 'PostgreSQL', icon: 'volume', address: { key: 'DATABASE_URL', example: 'postgres://shop:password@postgres-1:5432/shop' } },
@@ -62,8 +62,10 @@ export const EXTERNAL_STATUS: Record<External['status'], Look> = { running: ['On
 
 export function look(s: Service): Look {
   if (s.external) return EXTERNAL_STATUS[s.external.status]
-  const { status, latest, exit_code } = s.app!
+  const { status, latest, exit_code, config } = s.app!
   if (status === 'stopped' && exit_code !== null) return [`Stopped, exit code ${exit_code}`, 'warn']
+  // Once the deploy that brings it went out: until then visitors still get the app.
+  if (status === 'running' && config?.maintenance && !changeOf(config, 'maintenance')) return ['Maintenance', 'warn']
   return status === 'new' && isBusy(latest) ? ['', ''] : APP_STATUS[status]
 }
 
@@ -140,7 +142,7 @@ const WHAT: Record<string, string> = {
   new: 'New service', image: 'Image', tag: 'Tag', port: 'Port', domains: 'Domains', blocked_paths: 'Closed paths', health_path: 'Health check', health_secs: 'Give up after',
   single: 'One version at a time', drain_secs: 'Finish requests', stop_secs: 'Time to stop', memory_mb: 'Memory limit', milli_cpus: 'CPU limit', volumes: 'Volumes',
   pre_deploy: 'Pre-deploy command', command: 'Start command', restart: 'Restart', cron: 'Scheduled jobs',
-  noindex: 'Hidden from search engines',
+  noindex: 'Hidden from search engines', maintenance: 'Maintenance', rate_limit: 'Rate limit', network: 'Network',
 }
 export const whatText = (what: string) => WHAT[what] ?? what.replace(/^(env|file):/, '')
 
@@ -150,4 +152,15 @@ const onTheWay = (a: DeployApp) => isBusy(a.latest) && a.latest!.kind === 'deplo
 export const waiting = (p: Project) => p.apps.filter((a) => a.config?.pending && !onTheWay(a)).map((app) => ({ app, changes: app.config!.changes }))
 export const countChanges = (list: { changes: Change[] }[]) => list.reduce((n, w) => n + Math.max(1, w.changes.length), 0)
 export const broken = (refs: Ref[]) => refs.filter((r) => r.broken)
-export const changeOf = (config: AppConfig | undefined, what: string) => config?.changes.find((c) => c.what === what)
+export const changeOf = (config: AppConfig | null | undefined, what: string) => config?.changes.find((c) => c.what === what)
+
+/** The project in a file that somebody chose. Throws in words when it is none. The hub checks the rest. */
+export function readProjectFile(text: string): ProjectFile {
+  let file: Partial<ProjectFile> | null = null
+  try {
+    file = JSON.parse(text)
+  } catch {}
+  if (typeof file?.temuku !== 'number' || typeof file.name !== 'string' || !Array.isArray(file.services ?? [])) throw new Error('This is not a project file of Temuku.')
+  if (file.temuku !== 1) throw new Error('This file comes from a newer Temuku. Update this hub first.')
+  return { shared: [], services: [], ...file } as ProjectFile
+}

@@ -82,7 +82,9 @@ macro_rules! settings {
         "single":{"type":"boolean","description":"Stop the old version before the new one starts"},
         "drain_secs":{"type":"integer"},
         "stop_secs":{"type":"integer"},
-        "memory_mb":{"type":["integer","null"]},
+        "memory_mb":{"type":["integer","null"],"description":"512 for a new app that does not say. null: no limit"},
+        "maintenance":{"type":"boolean","description":"Every visitor gets 503 while the app keeps running. Needs no new container"},
+        "rate_limit":{"type":["object","null"],"additionalProperties":false,"required":["average","burst"],"description":"Of one visitor address: requests per second, and how many may come at once. More get 429","properties":{"average":{"type":"integer","minimum":1,"maximum":10000},"burst":{"type":"integer","minimum":1,"maximum":20000}}},
         "milli_cpus":{"type":["integer","null"]},
         "volumes":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["name","path"],"properties":{"name":{"type":"string"},"path":{"type":"string"}}}},
         "pre_deploy":{"type":"array","items":{"type":"string"},"maxItems":50,"description":"Runs once in a container of the new version before it starts, like migrations. Arguments, no shell: [\"sh\",\"-c\",\"...\"] for one. Failing fails the deploy, the old version keeps serving. Empty: none"},
@@ -448,7 +450,7 @@ fn list_projects(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Va
     }
     let all = json_of(projects::summaries(app, &caller.user)?)?;
     let all = all.as_array().into_iter().flatten().filter(|p| server.is_none_or(|id| p["server_id"] == *id)).map(|p| {
-        let mut out = pick(p, &["id", "name", "server_id", "is_shared"]);
+        let mut out = pick(p, &["id", "name", "server_id", "is_shared", "isolated"]);
         let service = |s: &Value| json!({ "id": s["id"], "name": s["name"], "kind": s["icon"], "status": s["status"] });
         out["services"] = p["services"].as_array().into_iter().flatten().map(service).collect();
         (out["apps_with_waiting_changes"], out["last_deploy"]) = (p["pending"].clone(), ago(app.now(), &p["last_deploy"]));
@@ -468,7 +470,7 @@ fn get_project(app: &App, caller: &Caller, args: &Args, _: &Mark) -> Result<Valu
     // A service of a shared project goes by PROJECT/NAME.
     let linked = |id: &Value| view["linked"].as_array().into_iter().flatten().find(|s| s["id"] == *id).map(|s| json!(format!("{}/{}", s["project"].as_str().unwrap_or_default(), s["name"].as_str().unwrap_or_default())));
     let name = |id: &Value| both().find(|s| s["id"] == *id).map(|s| s["name"].clone()).or_else(|| linked(id));
-    let mut out = pick(&view, &["id", "name", "server_id", "is_shared"]);
+    let mut out = pick(&view, &["id", "name", "server_id", "is_shared", "isolated"]);
     out["services"] = both()
         .map(|s| {
             let mut service = pick(s, &["id", "name", "status", "image", "domains", "icon"]);
@@ -503,6 +505,9 @@ fn shown_deploy(now: i64, deploy: &Value, mark: &Mark) -> Value {
 fn get_app(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value, ApiError> {
     let view = json_of(deploy::read(app, &caller.user, text(args, "app"))?)?;
     let mut out = pick(&view, &["id", "name", "project_id", "server_id", "image", "status", "exit_code", "domains"]);
+    if let Some(why) = view["failing"]["why"].as_str() {
+        out["untrusted_failing"] = mark.text(why);
+    }
     for (name, key) in [("serves", "current"), ("newest_deploy", "latest")] {
         if !view[key].is_null() {
             out[name] = shown_deploy(app.now(), &view[key], mark);
@@ -513,7 +518,7 @@ fn get_app(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value
         out["note"] = "Only an admin's connection sees the settings.".into();
         return Ok(out);
     }
-    let settings = ["port", "tag", "blocked_paths", "noindex", "health_path", "health_secs", "single", "drain_secs", "stop_secs", "memory_mb", "milli_cpus", "volumes", "pre_deploy", "command", "restart", "cron"];
+    let settings = ["port", "tag", "blocked_paths", "noindex", "maintenance", "rate_limit", "health_path", "health_secs", "single", "drain_secs", "stop_secs", "memory_mb", "milli_cpus", "volumes", "pre_deploy", "command", "restart", "cron"];
     out["settings"] = pick(config, &settings);
     (out["env_names"], out["file_paths"]) = (config["env_keys"].clone(), config["file_paths"].clone());
     let reference = |r: &Value| {
