@@ -251,6 +251,11 @@ fn prune(dir: &Path, most: u64) {
     }
 }
 
+/// Twice what a pull needs, so that logs never take the room of a deploy.
+fn roomy(free: u64, all: u64) -> bool {
+    free >= 2 * MIN_FREE && free >= all / 10
+}
+
 impl Logs {
     pub fn new(state: &Path) -> io::Result<Self> {
         let bell = UnixStream::pair()?;
@@ -281,9 +286,8 @@ impl Logs {
         }
     }
 
-    /// A log must never take the space that a deploy needs.
     fn room(&self) -> bool {
-        enough_disk(self.root.parent().unwrap_or(&self.root), |free, all| free >= MIN_FREE && free >= all / 20).is_ok()
+        enough_disk(self.root.parent().unwrap_or(&self.root), roomy).is_ok()
     }
 
     /// False when it has to be tried again.
@@ -359,7 +363,7 @@ impl Logs {
                 looked = Some(Instant::now());
                 let had = std::mem::replace(&mut room, self.look(&mut read));
                 if had != room {
-                    eprintln!("{}", if room { "logs are stored again" } else { "logs are not stored until 1 GB and 5% of the disk are free" });
+                    eprintln!("{}", if room { "logs are stored again" } else { "logs are not stored until 2 GB and 10% of the disk are free" });
                 }
             }
             let watched = |fd: &UnixStream| libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
@@ -527,6 +531,13 @@ mod tests {
     fn put(root: &Path, source: &str, lines: &[(i64, &str)]) {
         let mut s = stream(root, source).0;
         s.store(&lines.iter().map(|(at, t)| (at * MILLI, t.to_string())).collect::<Vec<_>>()).unwrap();
+    }
+
+    #[test]
+    fn logs_leave_room_for_a_deploy() {
+        let gb = 1 << 30;
+        assert!(roomy(2 * gb, 20 * gb) && roomy(10 * gb, 100 * gb));
+        assert!(!roomy(2 * gb - 1, 10 * gb) && !roomy(9 * gb, 100 * gb), "a pull would still start");
     }
 
     #[test]
