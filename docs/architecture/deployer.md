@@ -44,6 +44,15 @@ Deploys serialize per app under `flock`, with at most 2 concurrent pulls per ser
 
 Failures before step 4 remove the new container, restart the previous container if it was stopped (evicting the new image if disk is full), and write the container log tail to `apps/NAME/failed.log` on disk. After a crash or reboot, the deployer recovers from `state.json` and the active route file, rolling back unfinished pre-switch jobs and finishing post-switch drains.
 
+## Health while it serves
+
+The deployer looks at every app about every 30 s, 8 at a time, for as long as it runs. It only tells the hub: nothing is restarted or rolled back.
+
+- **What it asks**: the health path of the version that serves, directly at its container, with the deadline (5 s) and the accepted answers (200 to 399) of a deploy. Three misses in a row make the app `failing`, one good answer ends that. Without a health path, Docker's own health check counts.
+- **Restart loops**: a container that Docker started again three times without settling is `failing` too, and stays so between two crashes. It has settled once it ran for a minute and twice as long as the longest time between its last starts, at most 5 minutes.
+- **Left out**: apps that are stopped or paused, and apps with a running job. `state.json` of a deployer before 1.5.0 names no health path, so only Docker counts until the next deploy.
+- **Alert**: the hub opens a `health` alert (subject `PROJECT/NAME`) after 2 minutes of failing and resolves it after 2 minutes well. A stop, a removal or another version ends it at once. The hub counts by its own clock and keeps the count in its database. It opens nothing while the deployer is offline, or while the `app` alert of the same app is open.
+
 ## Container
 
 Every container enforces `no-new-privileges`, drops all Linux capabilities except `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `KILL`, `NET_BIND_SERVICE`, `SETGID`, and `SETUID`, caps PIDs at 2048, and limits `json-file` logs to 3 x 10 MB.
@@ -169,6 +178,7 @@ type DeployApp = { id: string; server_id: string; name: string; image: string; d
   current: Deploy | null   // active deploy
   latest: Deploy | null    // queued, running, or failed
   config: AppConfig | null }
+  failing: { why: string; since: number } | null // while status is 'failing'
 type AppConfig = { port: number | null; domains: string[]; blocked_paths: string[]; health_path: string | null; health_secs: number
   noindex: boolean         // adds X-Robots-Tag
   single: boolean; drain_secs: number; stop_secs: number; memory_mb: number | null; milli_cpus: number | null

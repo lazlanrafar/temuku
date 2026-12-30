@@ -4,7 +4,7 @@ use crate::{
     alerts::clip,
     api::ApiError,
     auth::User,
-    deployer, live, managed, monitor, notify,
+    deployer, health, live, managed, monitor, notify,
     projects::{self, Change, Loaded, Names, Owner, Project, Ref, Secrets},
     redact::Hidden,
     references::{self, Used},
@@ -14,7 +14,7 @@ use rusqlite::{params, types::Type, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{hash_map::Entry, BTreeMap, HashMap, HashSet};
-use temuku_proto::deploy::{check, Action, AppState, AppStatus, CronJob, DomainState, Job, JobResult, MountedFile, Restart, Spec, Step, ToDeployer, Volume};
+use temuku_proto::deploy::{check, Action, AppState, AppStatus, CronJob, DomainState, Failing, Job, JobResult, MountedFile, RateLimit, Restart, Spec, Step, ToDeployer, Volume};
 
 /// Waiting this long without a deployer, or running this long, ends in `failed`.
 const MAX_WAIT: i64 = 15 * 60;
@@ -195,6 +195,7 @@ impl Row {
         !self.changes.is_empty()
     }
 
+    pub failing: Option<health::Watch>,
     /// How the history and messages name the app.
     pub fn title(&self) -> String {
         format!("{}/{}", self.project, self.name)
@@ -203,7 +204,7 @@ impl Row {
 
 const APPS: &str = "SELECT a.id, s.project_id, a.server_id, p.name, s.name, a.slug, a.image, a.tag, a.config, s.env_keys, s.refs, a.file_paths, a.changes,
     a.status, a.current_id, a.token_expires_at, a.token_last_used, s.x, s.y, a.agent_failures, a.revision, a.exit_code, a.managed, a.address, a.runtime,
-    coalesce(CAST(s.old_id AS TEXT), s.id), a.domain_states
+    coalesce(CAST(s.old_id AS TEXT), s.id), a.domain_states, a.failing
     FROM deploy_apps a JOIN services s ON s.id = a.id JOIN projects p ON p.id = s.project_id";
 
 pub fn parsed<T: DeserializeOwned>(r: &rusqlite::Row, column: usize) -> rusqlite::Result<T> {
@@ -247,6 +248,7 @@ fn no_app() -> ApiError {
     ApiError::not_found("This app does not exist. It may have been deleted.")
 }
 
+        failing: parsed(r, 27)?,
 /// The one way to an app for every route of a browser. An app on a server the user may not see answers like one that does not exist.
 pub fn find(conn: &Connection, user: &User, id: &str) -> Result<Row, ApiError> {
     conn.prepare_cached(&format!("{APPS} WHERE a.id = ?1 AND (?2 IS NULL OR a.server_id IN (SELECT server_id FROM visible WHERE user_id = ?2))"))?
@@ -288,6 +290,11 @@ pub fn of_project(conn: &Connection, project: &str) -> rusqlite::Result<Vec<Row>
 #[derive(Serialize)]
 pub struct DeployApp {
     id: String,
+/// The apps that fail, or did when they were last heard of.
+pub fn failing(conn: &Connection) -> rusqlite::Result<Vec<Row>> {
+    conn.prepare_cached(&format!("{APPS} WHERE a.failing <> 'null'"))?.query_map([], row)?.collect()
+}
+
     project_id: String,
     server_id: String,
     name: String,
@@ -313,6 +320,7 @@ pub struct DeployApp {
 
 #[derive(Serialize)]
 struct AppConfig {
+    failing: Option<Failing>,
     #[serde(flatten)]
     config: Config,
     tag: Option<String>,
@@ -356,6 +364,7 @@ pub fn view(conn: &Connection, app: Row, admin: bool, names: &Names) -> Result<D
         current,
         latest,
         config: admin.then(|| AppConfig {
+        failing: app.failing.map(|w| w.failing).filter(|_| app.status == "failing"),
             config: app.config,
             env_keys: app.env_keys,
             file_paths: app.file_paths,
@@ -1103,6 +1112,7 @@ fn end(app: &App, server: &str, id: &str, from: &str, result: &JobResult, late: 
     // Browsers load the project again: a removed app is gone, a rollback brought back other variables.
     if result.ok && (kind == "remove" || restored) {
         projects::changed(app, server, &project);
+            health::forget(&tx, &app_id, app.now())?;
     }
     app.deployed.send_replace(());
     let what = match (kind.as_str(), result.ok) {
@@ -1185,9 +1195,11 @@ pub fn states(app: &App, server: &str, states: &[AppState], all: bool) -> Result
         // Only domains of the app, so that a deployer cannot put words on the page of another.
         let domains: Vec<DomainState> = state.map_or(vec![], |s| s.domains.iter().filter(|d| row.config.domains.contains(&d.domain)).cloned().collect());
         alerted |= crate::domains::watch(&conn, &place, &row, &domains, now)?;
-        if row.status != status || row.current_id != current || row.exit_code != exit_code || row.address != address || row.domain_states != domains {
-            conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ?, exit_code = ?, address = ?, domain_states = ? WHERE id = ?")?
-                .execute(params![status, current, exit_code, address, monitor::to_json(&domains)?, row.id])?;
+        let (failing, ended) = health::hear(&conn, &place, &row, status, state, now)?;
+        alerted |= ended;
+        if row.failing != failing || row.status != status || row.current_id != current || row.exit_code != exit_code || row.address != address || row.domain_states != domains {
+            conn.prepare_cached("UPDATE deploy_apps SET status = ?, current_id = ?, exit_code = ?, address = ?, domain_states = ?, failing = ? WHERE id = ?")?
+                .execute(params![status, current, exit_code, address, monitor::to_json(&domains)?, monitor::to_json(&failing)?, row.id])?;
             if row.current_id != current {
                 // Only what the page shows as waiting depends on it.
                 let _ = projects::refresh(app, &conn, &row.project_id);

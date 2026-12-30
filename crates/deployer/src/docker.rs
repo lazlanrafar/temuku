@@ -415,6 +415,8 @@ pub struct Container {
 pub struct State {
     pub running: bool,
     pub restarting: bool,
+    #[serde(default)]
+    pub paused: bool,
     pub exit_code: i64,
     pub started_at: String,
     pub health: Option<Health>,
@@ -430,6 +432,14 @@ pub struct Health {
 #[serde(rename_all = "PascalCase")]
 pub struct NetworkSettings {
     pub networks: Option<HashMap<String, Attached>>,
+}
+
+impl Container {
+    /// The first one it has, whatever the network: the server reaches a container on each of them.
+    pub fn address(&self) -> Option<String> {
+        let networks = self.network_settings.networks.iter().flatten().filter(|(_, n)| !n.ip.is_empty());
+        networks.min_by_key(|(name, _)| *name).map(|(_, n)| n.ip.clone())
+    }
 }
 
 #[derive(Deserialize, Clone)]

@@ -16,7 +16,7 @@ use std::{
     thread::{self, sleep},
     time::{Duration, Instant},
 };
-use temuku_proto::deploy::{CronOutcome, CronRun, Docker, DomainCheck, FromDeployer, Job, JobResult, LoginState, Unused};
+use temuku_proto::deploy::{AppStatus, CronOutcome, CronRun, Docker, DomainCheck, FromDeployer, Job, JobResult, LoginState, Unused};
 use tungstenite::{accept, Error, Message};
 
 #[path = "../src/web.rs"]
@@ -565,6 +565,82 @@ fn main() {
         t.bad("cmd", json_with(json_with(fails, "pre_deploy", json!(["/e2e", "app"])), "health_secs", json!(5)), "did not end within 5 seconds");
         assert!(none_left());
         assert_eq!(t.one("cmd", "cmd.test", &[201]), 201, "the old version still serves");
+    }
+
+    if want("health") {
+        title("an app that stops working after its deploy is failing");
+        let ids = |app: &str| sh(&format!("docker ps -aq --no-trunc --filter label=temuku.app={app}"));
+        let pid = |app: &str| sh(&format!("docker inspect -f '{{{{.State.Pid}}}}' {}", ids(app)));
+        // Every state of an app that was said since then.
+        let said = |app: &str, from: usize| -> Vec<(AppStatus, Option<String>)> {
+            let all = t.hub.seen.lock().unwrap();
+            let states = all[from..].iter().filter_map(|(_, m)| if let FromDeployer::Apps { apps } = m { apps.iter().find(|a| a.app == app) } else { None });
+            states.map(|a| (a.status, a.failing.clone().map(|f| f.why))).collect()
+        };
+        t.good("hang", t.spec("v1", "hang.test", 201));
+        t.good("loop", t.spec("v1", "loop.test", 202));
+        // As a deployer before 1.5.0 left it: nobody knows its health path, so only Docker counts.
+        t.good("older", t.spec("v1", "older.test", 203));
+        t.kill();
+        let path = "/var/lib/temuku-deployer/apps/older/state.json";
+        let mut state: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(state["current"].as_object_mut().unwrap().remove("health"), Some(json!([8080, "/health"])));
+        fs::write(path, state.to_string()).unwrap();
+        let from = t.hub.mark();
+        t.revive();
+        t.hub.wait("hello", from, 90, |m| matches!(m, FromDeployer::Hello { .. }).then_some(()));
+
+        // Both take connections and never answer.
+        let (hang, before, start) = (pid("hang"), ids("hang"), Instant::now());
+        sh(&format!("kill -STOP {hang} {}", pid("older")));
+        until("hang is failing", 150, || said("hang", from).last().is_some_and(|(s, _)| *s == AppStatus::Failing));
+        println!("     after {:.0} s: {:?}", start.elapsed().as_secs_f64(), said("hang", from).last());
+        assert_eq!(said("hang", from).last().unwrap().1.as_deref(), Some("/health on port 8080: no answer in time"));
+        let start = Instant::now();
+        sh(&format!("kill -CONT {hang}"));
+        until("hang works again", 60, || said("hang", from).last() == Some(&(AppStatus::Running, None)));
+        println!("     works again after {:.0} s, in the same container", start.elapsed().as_secs_f64());
+        assert_eq!((ids("hang"), pid("hang")), (before, hang), "nothing was restarted");
+        assert!(said("older", from).iter().all(|s| *s == (AppStatus::Running, None)), "{:?}", said("older", from));
+        // Asked again with the next deploy, also with one that replaces nothing.
+        assert!(t.good("older", t.spec("v1", "older.test", 203)).message.contains("already runs"));
+        let state: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(state["current"]["health"], json!([8080, "/health"]));
+
+        title("a container that keeps stopping is failing, also between two crashes");
+        let id = ids("loop");
+        let (stop, from) = (Arc::new(AtomicBool::new(false)), t.hub.mark());
+        let killer = {
+            let (stop, id) = (stop.clone(), id.clone());
+            thread::spawn(move || {
+                while !stop.load(SeqCst) {
+                    // It has none while Docker waits.
+                    if let Some(pid) = sh(&format!("docker inspect -f '{{{{.State.Pid}}}}' {id}")).parse::<i32>().ok().filter(|p| *p > 1) {
+                        unsafe { libc::kill(pid, libc::SIGKILL) };
+                    }
+                    // Long enough to answer its health path.
+                    sleep(ms(2000));
+                }
+            })
+        };
+        until("loop is failing", 120, || said("loop", from).last().is_some_and(|(_, why)| why.is_some()));
+        let mark = t.hub.mark();
+        sleep(Duration::from_secs(75));
+        let states = said("loop", mark);
+        println!("     {} restarts, said {:?}", sh(&format!("docker inspect -f '{{{{.RestartCount}}}}' {id}")), said("loop", from).last());
+        assert!(states.iter().all(|(s, why)| *s == AppStatus::Failing && why.as_deref() == Some("the container keeps stopping, with exit code 137")), "{states:?}");
+        stop.store(true, SeqCst);
+        killer.join().unwrap();
+        let start = Instant::now();
+        until("loop works again", 240, || said("loop", from).last() == Some(&(AppStatus::Running, None)));
+        println!("     works again {:.0} s after the last crash", start.elapsed().as_secs_f64());
+        // A stop that somebody asked for is no failure.
+        let mark = t.hub.mark();
+        t.good("loop", json!({ "do": "stop" }));
+        until("loop is stopped", 20, || said("loop", mark).last() == Some(&(AppStatus::Stopped, None)));
+        for app in ["hang", "loop", "older"] {
+            t.good(app, json!({ "do": "remove" }));
+        }
     }
 
     if want("cron") {

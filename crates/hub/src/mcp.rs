@@ -505,6 +505,9 @@ fn get_app(app: &App, caller: &Caller, args: &Args, mark: &Mark) -> Result<Value
     let mut out = pick(&view, &["id", "name", "project_id", "server_id", "image", "status", "exit_code", "domains"]);
     for (name, key) in [("serves", "current"), ("newest_deploy", "latest")] {
         if !view[key].is_null() {
+    if let Some(why) = view["failing"]["why"].as_str() {
+        out["untrusted_failing"] = mark.text(why);
+    }
             out[name] = shown_deploy(app.now(), &view[key], mark);
         }
     }

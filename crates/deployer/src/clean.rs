@@ -214,7 +214,7 @@ mod tests {
     }
 
     fn version(job: &str, n: u32) -> Version {
-        Version { job: job.into(), image: "ghcr.io/acme/shop".into(), tag: format!("v{n}"), digest: digest(n), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![] }
+        Version { job: job.into(), image: "ghcr.io/acme/shop".into(), tag: format!("v{n}"), digest: digest(n), spec: 0, stop_secs: 1, single: false, domains: vec![], restart: Restart::Always, cron: vec![], health: None }
     }
 
     /// `shop` serves v8 and keeps v8 to v4; v3, v2 and v1 are past those. Docker has every image, a Coolify container

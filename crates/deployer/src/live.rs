@@ -99,10 +99,12 @@ fn talk(ws: &mut Socket, tcp: &TcpStream, d: &Arc<Deployer>) -> Result<(), End> 
     eprintln!("connected to the hub");
     let (mut heard, mut looked, mut known) = (Instant::now(), Instant::now(), None);
     loop {
-        if out.look.swap(false, SeqCst) || looked.elapsed() >= LOOK {
+        let woken = out.look.swap(false, SeqCst);
+        if woken || looked.elapsed() >= LOOK {
             looked = Instant::now();
             let apps = d.apps();
-            if known.as_ref() != Some(&apps) {
+            // After a job also when nothing is new: the hub takes an app for well once its job worked.
+            if woken || known.as_ref() != Some(&apps) {
                 say(ws, serde_json::to_string(&FromDeployer::Apps { apps: apps.clone() }).map_err(lost)?)?;
                 known = Some(apps);
             }
