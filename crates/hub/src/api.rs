@@ -1,10 +1,10 @@
 //! Routes, errors and request rules. The contract is docs/architecture/contract.md.
 use crate::{
-    alerts, apps, backup_runs, backups, bucket,
+    alerts, apps, audit, backup_runs, backups, bucket,
     auth::{self, User},
-    cloudflare, connections, cron, db, deploy, deploy_api, deployer, disk, github_app,
+    cloudflare, connections, cron, db, deploy_api, deployer, disk, github_app,
     live::{self, Viewer},
-    mcp, monitor, notify, oauth, passkey, project_file, projects, projects_api, proposals, users, App, Shared, VERSION,
+    mcp, monitor, notify, oauth, passkey, project_file, projects_api, proposals, users, App, Shared, VERSION,
 };
 use axum::{
     body::{to_bytes, Body as Content},
@@ -19,7 +19,7 @@ use axum::{
     Extension, Json, Router,
 };
 use futures_util::stream::{self, Stream};
-use rusqlite::params;
+use rusqlite::{params, types::Value as Sql};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{collections::VecDeque, convert::Infallible, fmt::Display, fs::File, io::Read, sync::Arc, time::Duration};
 use tokio::{
@@ -145,7 +145,9 @@ async fn csrf(State(app): State<Shared>, req: Request, next: Next) -> Response {
 
 async fn security_headers(State(app): State<Shared>, req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
-    // Over http the header would be ignored, and a hub on a LAN address must stay reachable that way.
+    // Over http the header would be ignored, and a hub on a LAN address must stay reachable that way. Without
+    // includeSubDomains and preload: they would also bind other sites of the owner below this name, which may still speak
+    // http, and cannot be taken back for a year. The login cookies need neither, their __Host- prefix keeps them to https.
     if app.config.public_url.starts_with("https://") {
         res.headers_mut().insert(header::STRICT_TRANSPORT_SECURITY, HeaderValue::from_static("max-age=31536000"));
     }
@@ -253,6 +255,7 @@ pub fn router(app: Shared) -> Router {
         .route("/api/settings/backups/github/start", post(github_app::start))
         .route("/api/settings/backups/github/created", post(github_app::created))
         .route("/api/settings/backups/github/installed", post(github_app::installed))
+        .route("/api/audit", get(audit::list))
         .route("/api/users", get(users::list).post(users::invite))
         .route("/api/users/{id}", patch(users::update).delete(users::delete))
         .route("/api/users/{id}/link", post(users::renew_link))
@@ -457,7 +460,7 @@ struct NewServer {
     name: String,
 }
 
-async fn create_server(State(app): State<Shared>, Body(body): Body<NewServer>) -> Result<Json<Enrolled>, ApiError> {
+async fn create_server(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<NewServer>) -> Result<Json<Enrolled>, ApiError> {
     app.blocking(move |app| {
         let name = clean_name(&body.name)?;
         let (token, install_command) = enroll_command(app)?;
@@ -467,6 +470,7 @@ async fn create_server(State(app): State<Shared>, Body(body): Body<NewServer>) -
             params![name, auth::sha256(&token), app.now()],
             |r| r.get(0),
         )?;
+        audit::note(&conn, &user, &format!("added the server \"{name}\""), app.now())?;
         let server = monitor::load_summary(&conn, monitor::server(&conn, &id)?, app.now())?;
         app.publish(&server);
         Ok(Json(Enrolled { server, install_command }))
@@ -497,6 +501,7 @@ struct ServerPatch {
 
 async fn update_server(
     State(app): State<Shared>,
+    Extension(user): Extension<User>,
     Path(id): Path<String>,
     Body(body): Body<ServerPatch>,
 ) -> Result<Json<monitor::Summary>, ApiError> {
@@ -533,6 +538,7 @@ async fn update_server(
             "UPDATE servers SET name = ?, cpu_limit = ?, mem_limit = ?, disk_limit = ?, offline_secs = ?, public_address = ? WHERE id = ?",
             params![server.name, t.cpu, t.mem, t.disk, t.offline_secs, server.public_address, id],
         )?;
+        audit::note(&tx, &user, &format!("changed the settings of the server \"{}\"", server.name), app.now())?;
         let summary = monitor::summary(&tx, server, report.as_ref(), app.now())?;
         tx.commit()?;
         app.publish(&summary);
@@ -541,12 +547,13 @@ async fn update_server(
     .await
 }
 
-async fn delete_server(State(app): State<Shared>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
+async fn delete_server(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<StatusCode, ApiError> {
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let conn = app.conn();
-        monitor::server(&conn, &id)?;
+        let server = monitor::server(&conn, &id)?;
         conn.execute("DELETE FROM servers WHERE id = ?", [&id])?;
+        audit::note(&conn, &user, &format!("deleted the server \"{}\"", server.name), app.now())?;
         live::disconnect(app, &id);
         deployer::disconnect(app, &id);
         // An error only means that no browser is listening.
@@ -557,13 +564,14 @@ async fn delete_server(State(app): State<Shared>, Path(id): Path<String>) -> Res
     .await
 }
 
-async fn rotate_token(State(app): State<Shared>, Path(id): Path<String>) -> Result<Json<Enrolled>, ApiError> {
+async fn rotate_token(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>) -> Result<Json<Enrolled>, ApiError> {
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let (token, install_command) = enroll_command(app)?;
         let conn = app.conn();
         let server = monitor::server(&conn, &id)?;
         conn.execute("UPDATE servers SET token_hash = ? WHERE id = ?", params![auth::sha256(&token), id])?;
+        audit::note(&conn, &user, &format!("made a new agent token for the server \"{}\"", server.name), app.now())?;
         live::disconnect(app, &id);
         Ok(Json(Enrolled { server: monitor::load_summary(&conn, server, app.now())?, install_command }))
     })
@@ -731,6 +739,10 @@ struct Mute {
 }
 
 impl Mute {
+    fn verb(&self) -> &'static str {
+        if self.minutes == 0 { "unmuted" } else { "muted" }
+    }
+
     /// 0 when the mute ends.
     fn until(&self, now: i64) -> Result<i64, ApiError> {
         match self.minutes {
@@ -741,7 +753,7 @@ impl Mute {
     }
 }
 
-async fn mute_server(State(app): State<Shared>, Path(id): Path<String>, Body(body): Body<Mute>) -> Result<Json<monitor::Summary>, ApiError> {
+async fn mute_server(State(app): State<Shared>, Extension(user): Extension<User>, Path(id): Path<String>, Body(body): Body<Mute>) -> Result<Json<monitor::Summary>, ApiError> {
     let id = parse_id(&id)?;
     app.blocking(move |app| {
         let now = app.now();
@@ -750,6 +762,7 @@ async fn mute_server(State(app): State<Shared>, Path(id): Path<String>, Body(bod
         let tx = conn.transaction()?;
         tx.execute("UPDATE servers SET muted_until = ? WHERE id = ?", params![until, id])?;
         let summary = monitor::load_summary(&tx, monitor::server(&tx, &id)?, now)?;
+        audit::note(&tx, &user, &format!("{} the alerts of the server \"{}\"", body.verb(), summary.name), now)?;
         alerts::announce(&tx, now)?;
         tx.commit()?;
         app.publish(&summary);
@@ -758,7 +771,7 @@ async fn mute_server(State(app): State<Shared>, Path(id): Path<String>, Body(bod
     .await
 }
 
-async fn mute_all(State(app): State<Shared>, Body(body): Body<Mute>) -> Result<Json<Settings>, ApiError> {
+async fn mute_all(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<Mute>) -> Result<Json<Settings>, ApiError> {
     app.blocking(move |app| {
         let now = app.now();
         let until = body.until(now)?;
@@ -766,6 +779,7 @@ async fn mute_all(State(app): State<Shared>, Body(body): Body<Mute>) -> Result<J
             let mut conn = app.conn();
             let tx = conn.transaction()?;
             tx.execute("UPDATE settings SET muted_until = ?", [&until])?;
+            audit::note(&tx, &user, &format!("{} all alerts", body.verb()), now)?;
             alerts::announce(&tx, now)?;
             tx.commit()?;
         }
@@ -813,7 +827,7 @@ struct NewSettings {
     ping_url: String,
 }
 
-async fn put_settings(State(app): State<Shared>, Body(body): Body<NewSettings>) -> Result<Json<Settings>, ApiError> {
+async fn put_settings(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<NewSettings>) -> Result<Json<Settings>, ApiError> {
     let token = body.telegram_token.map(|t| t.trim().to_owned());
     // The token becomes part of a URL path.
     let token_ok = |t: &str| t.len() <= 128 && t.bytes().all(|b| b.is_ascii_alphanumeric() || b":_-".contains(&b));
@@ -825,25 +839,34 @@ async fn put_settings(State(app): State<Shared>, Body(body): Body<NewSettings>) 
         return Err(ApiError::bad("invalid_chat_id", "Use the numeric chat id or the @name of a channel."));
     }
     let ping_url = body.ping_url.trim().to_owned();
-    let url_ok = |url: &str| {
-        let http = |u: Uri| matches!(u.scheme_str(), Some("http" | "https")) && u.host().is_some_and(|h| !h.is_empty());
-        url.is_empty() || (url.len() <= 2048 && url.parse().is_ok_and(http))
-    };
+    let url_ok = |url: &str| url.is_empty() || notify::url_ok(url);
     if !url_ok(&ping_url) {
-        return Err(ApiError::bad("invalid_ping_url", "Use a ping URL that starts with http:// or https://."));
+        return Err(ApiError::bad("invalid_ping_url", "Use a ping URL that starts with http:// or https:// and does not lead to a link-local or cloud metadata address."));
     }
     let webhook_url = body.webhook_url.map(|u| u.trim().to_owned());
     if webhook_url.as_deref().is_some_and(|u| !url_ok(u)) {
-        return Err(ApiError::bad("invalid_webhook_url", "Use a webhook URL that starts with http:// or https://."));
+        return Err(ApiError::bad("invalid_webhook_url", "Use a webhook URL that starts with http:// or https:// and does not lead to a link-local or cloud metadata address."));
     }
     app.blocking(move |app| {
-        let conn = app.conn();
-        let seal = |column, plain: Option<String>| plain.map(|plain| notify::sealed(app, &conn, column, &plain)).transpose();
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        let (old_chat, old_ping): (String, Sql) = tx.query_row("SELECT telegram_chat_id, ping_url FROM settings", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let changed = [
+            ("the Telegram token", token.is_some()),
+            ("the Telegram chat", old_chat != chat_id),
+            ("the webhook URL", webhook_url.is_some()),
+            ("the ping URL", notify::revealed(app, &tx, "ping_url", old_ping)? != ping_url),
+        ];
+        for (setting, _) in changed.iter().filter(|c| c.1) {
+            audit::note(&tx, &user, &format!("changed {setting}"), app.now())?;
+        }
+        let seal = |column, plain: Option<String>| plain.map(|plain| notify::sealed(app, &tx, column, &plain)).transpose();
         let (token, webhook_url, ping_url) = (seal("telegram_token", token)?, seal("webhook_url", webhook_url)?, seal("ping_url", Some(ping_url))?);
-        conn.execute(
+        tx.execute(
             "UPDATE settings SET telegram_token = coalesce(?, telegram_token), webhook_url = coalesce(?, webhook_url), telegram_chat_id = ?, ping_url = ?",
             params![token, webhook_url, chat_id, ping_url],
         )?;
+        tx.commit()?;
         drop(conn);
         load_settings(app)
     })
@@ -905,7 +928,7 @@ async fn events(
     let mut recheck = tokio::time::interval(Duration::from_secs(60));
     recheck.reset();
     let chosen: Option<String> = query.ok().and_then(|q| q.0.server);
-    let viewer = Viewer::new(&app, chosen.clone());
+    let viewer = Viewer::new(&app, &user, chosen.clone())?;
     let mut queue: VecDeque<(&str, Arc<str>)> = VecDeque::new();
     let mut doubt = false;
     let next = async move || loop {
@@ -932,24 +955,9 @@ async fn events(
                 // Only an admin has no limits.
                 Ok(live::Event::Proposal { json }) if scope.is_none() => queue.push_back(("proposal", json)),
                 Ok(_) => {}
-                // A slow browser missed updates: send the current state of every server and app instead.
-                Err(RecvError::Lagged(_)) => {
-                    rx = rx.resubscribe();
-                    let who = user.clone();
-                    let all = app.blocking(move |app| summaries(app, who.viewer())).await.ok()?;
-                    queue.extend(all.iter().filter_map(|s| serde_json::to_string(s).ok()).map(|json| ("server", json.into())));
-                    let who = user.clone();
-                    let apps = app.blocking(move |app| deploy::events(app, who.viewer())).await.ok()?;
-                    queue.extend(apps.into_iter().map(|json| ("deploy", json.into())));
-                    let who = user.clone();
-                    let projects = app.blocking(move |app| Ok(projects::events(&app.conn(), who.viewer())?)).await.ok()?;
-                    queue.extend(projects.into_iter().map(|json| ("project", json.into())));
-                    if scope.is_none() {
-                        let proposal = app.blocking(move |app| Ok(proposals::latest(&app.conn())?)).await.ok()?;
-                        queue.extend(proposal.map(|json| ("proposal", json.into())));
-                    }
-                }
-                Err(RecvError::Closed) => return None,
+                // Also of a slow browser that missed updates: it connects again and asks for everything, as after any
+                // break. So one that never reads costs the hub nothing.
+                Err(RecvError::Lagged(_) | RecvError::Closed) => return None,
             },
             _ = recheck.tick() => doubt = true,
             _ = access.changed() => doubt = true,

@@ -126,6 +126,19 @@ The hub backs up its own data every 6 hours from 03:00 UTC while a backup reposi
 - **Failures**: retries every hour. Telegram and the webhook get the first failure and the first success after it (event `backup`, `server` null). **Hub settings > Backups** shows the newest result. It opens no alert, because a `backup` alert belongs to a server.
 - **Restore**: follow "Restore the hub on a new server" in the [README](../../README.md#update-and-remove). It needs the private key downloaded beforehand.
 
+### Encryption key
+
+The hub encrypts env values, files, deploy snapshots, proposals, database passwords, the secrets of its settings, and TOTP secrets with ChaCha20-Poly1305 (`aws-lc-rs`) and `temuku.key` (or `TEMUKU_KEY_FILE`). Each value is bound to its table, row, and column. `SEALED` in `crates/hub/src/vault.rs` lists the columns, and a test fails when a column of bytes is neither there nor marked as no secret.
+
+`temuku-hub rotate-key` runs beside the hub and gives every value a new key:
+
+1. It takes the write lock of the database and replaces the key file with a copy of itself, which shows whether the file can be replaced.
+2. It writes the new key to `temuku.key.new` and syncs it to the disk.
+3. One transaction encrypts every value again and changes the fingerprint of the key in the database.
+4. `temuku.key.new` takes the place of `temuku.key`. The old key is overwritten and not kept.
+
+The hub reads both files and uses the one that the fingerprint names, so a crash between any two steps leaves a hub that reads everything. At the start it finishes step 4. A value that the hub seals while step 3 runs is refused by SQLite and not stored with the old key. A hub backup takes the key that opens its own copy of the database.
+
 ## Docker cleanup
 
 Cleanup removes deployer-tracked images beyond the active + 4 rollback versions and failed containers. It never touches volumes (except `DELETE` with `data: true` on managed databases) or named images from other container tools.
@@ -148,18 +161,18 @@ Each app writes `TEMUKU_ROUTES/temuku-NAME.yml` atomically (temp file beside the
 
 ## Connection
 
-The deployer connects to `GET /api/deployer/live` over TLS with `Authorization: Bearer tmr_...` (rejecting browser `Origin` headers). One connection per server; duplicate active clients trigger an hourly alert. Pings every 20 s, 60 s silence timeout, 2 to 60 s backoff.
+The deployer connects to `GET /api/deployer/live` over TLS with `Authorization: Bearer tmr_...` (rejecting browser `Origin` headers). One connection per server. Telegram and the webhook hear, at most once an hour, when two programs use one token, and when a deployer connects from another public address or reports other public addresses than before. That compares with the last 8 addresses since the token was made. A peer address that is never the server's own and keeps changing (a CDN in front of the hub, a line without a fixed address) is told twice and then ignored. Pings every 20 s, 60 s silence timeout, 2 to 60 s backoff.
 
 - `hello`: verifies protocol version and reports server public IPs (`addresses`) and running container IPs (`address`, on the network of the app).
 - `run`: executes or returns cached results for a job ID (CUID2 string since v1.1.0; pre-1.1.0 deployers are rejected).
-- `check_domains` (v1.3.0+), `run_cron`, `docker`, `tenant`, `backup` (`others` in v1.0.3+, `globals` and `copy` in v1.5.0+), `archive` and `restore_volume` (v1.5.0+), `restore` (`sandbox` in v1.5.0+), `remove` (`data: true` in v0.6.1+): RPC messages handled concurrently (up to 4 background ops).
+- `check_domains` (v1.3.0+; viewers may ask too, once in 10 s per app, else `429 too_soon`), `run_cron`, `docker`, `tenant`, `backup` (`others` in v1.0.3+, `globals` and `copy` in v1.5.0+), `archive` and `restore_volume` (v1.5.0+), `restore` (`sandbox` in v1.5.0+), `remove` (`data: true` in v0.6.1+): RPC messages handled concurrently (up to 4 background ops).
 - **Log streams**: max 4 per server, 500-line backlog, 64 KB/s cap (drops and counts overflow). Always follows the app's newest container without blocking deploys.
 
 ## Hub API
 
 Deploy states: `queued`, `running`, `succeeded`, `failed`, `superseded`. Each app runs one job and queues at most one next job. Priority: human > CI > AI agent (human stops/rollbacks block CI with `409 stop_waiting` / `rollback_waiting`). Queued jobs time out after 15 min; running jobs after 30 min.
 
-Env values, files, and deploy snapshots encrypt with ChaCha20-Poly1305 (`aws-lc-rs`) using `temuku.key` (or `TEMUKU_KEY_FILE`). The last 20 deploy specs are retained for rollback.
+Env values, files, and deploy snapshots are [encrypted](#encryption-key). The last 20 deploy specs are retained for rollback.
 
 | Method and path | Body | Result |
 |---|---|---|

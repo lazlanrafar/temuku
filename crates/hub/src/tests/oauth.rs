@@ -15,6 +15,7 @@ fn at_address(url: &str) -> Hub {
         public_url: url.into(),
         agent_dir: None,
         key_file: None,
+        behind_proxy: true,
     };
     Hub { app: App::new(config, now()).unwrap(), cookie: String::new() }
 }

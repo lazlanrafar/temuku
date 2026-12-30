@@ -4,8 +4,9 @@
 //! GitHub account cannot take this copy along. How to make one: docs/guides/backup-bucket.md.
 use crate::{
     api::{ApiError, Body},
+    audit,
     auth::{self, User},
-    backups, deploy, vault, App, Shared,
+    backups, deploy, notify, vault, App, Shared,
 };
 use axum::{extract::State, http::StatusCode, Extension, Json};
 use rusqlite::{params, Connection};
@@ -83,7 +84,8 @@ pub async fn save(State(app): State<Shared>, Extension(user): Extension<User>, B
     let (access, secret) = (key(&mut body.access_key), key(&mut body.secret_key));
     app.blocking(move |app| {
         let endpoint = body.endpoint.trim().trim_end_matches('/').to_ascii_lowercase();
-        if check::endpoint(&endpoint).is_none() {
+        // The resolved address is checked again at every connection, in `temuku_link::https`.
+        if check::endpoint(&endpoint).is_none() || !notify::url_ok(&endpoint) {
             return Err(ApiError::bad("invalid_endpoint", "Write the endpoint as https://HOST, without a port and without the name of the bucket, for example https://ACCOUNT.r2.cloudflarestorage.com."));
         }
         let saved = target(app, &app.conn(), TEST)?;
@@ -105,6 +107,7 @@ pub async fn save(State(app): State<Shared>, Extension(user): Extension<User>, B
             "UPDATE settings SET bucket_endpoint = ?, bucket_region = ?, bucket_name = ?, bucket_access_key = ?, bucket_secret_key = ?, bucket_error = '', bucket_worked_at = NULL",
             params![bucket.endpoint, bucket.region, bucket.name, access, secret],
         )?;
+        audit::note(&tx, &user, "changed the backup bucket", app.now())?;
         backups::tell(&tx, &deploy::actor(&tx, &user)?, &format!("a second copy now goes to the bucket {}", bucket.name), app.now())?;
         tx.commit()?;
         Ok(Json(load(&conn)?))
@@ -119,6 +122,7 @@ pub async fn remove(State(app): State<Shared>, Extension(user): Extension<User>)
         let tx = conn.transaction()?;
         if load(&tx)?.set {
             tx.execute("UPDATE settings SET bucket_endpoint = '', bucket_region = 'auto', bucket_name = '', bucket_access_key = NULL, bucket_secret_key = NULL, bucket_error = '', bucket_worked_at = NULL", [])?;
+            audit::note(&tx, &user, "removed the backup bucket", app.now())?;
             backups::tell(&tx, &deploy::actor(&tx, &user)?, "no second copy goes to a bucket any more", app.now())?;
         }
         tx.commit()?;

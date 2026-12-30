@@ -1176,7 +1176,10 @@ async fn a_bucket_is_saved_once_a_file_could_be_written() {
     assert_eq!(hub.call("DELETE", path, Value::Null).await.status(), 204);
     assert_eq!(hub.json("GET", path, Value::Null).await, unset);
     assert_eq!(hub.messages().last().unwrap(), "Backups: no second copy goes to a bucket any more (by admin)");
-    assert!(!hub.messages().concat().contains("s3cret"));
+    let audit = hub.json("GET", "/api/audit", Value::Null).await;
+    let what: Vec<&str> = audit.as_array().unwrap().iter().filter_map(|a| a["what"].as_str()).filter(|w| w.contains("bucket")).collect();
+    assert_eq!(what, ["removed the backup bucket", "changed the backup bucket", "changed the backup bucket"]);
+    assert!(!hub.messages().concat().contains("s3cret") && !audit.to_string().contains("s3cret"));
 }
 
 /// Answers the next backup of volumes, Redis or databases as `answer` says for each file.
@@ -1420,7 +1423,7 @@ async fn the_hub_backs_itself_up_and_the_copy_opens_again() {
         temuku_age::decrypt(&identity, &bytes[..], &mut plain).unwrap();
         std::fs::write(dir.join(name.strip_suffix(".age").unwrap()), plain).unwrap();
     }
-    let config = Config { listen: hub.app.config.listen, data_dir: dir, public_url: hub.app.config.public_url.clone(), agent_dir: None, key_file: None };
+    let config = Config { listen: hub.app.config.listen, data_dir: dir, public_url: hub.app.config.public_url.clone(), agent_dir: None, key_file: None, behind_proxy: true };
     std::fs::remove_dir_all(&new.app.config.data_dir).unwrap();
     new.app = App::new(config, now).unwrap();
     let res = new.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await;

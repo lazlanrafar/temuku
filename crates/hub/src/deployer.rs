@@ -3,14 +3,16 @@
 use crate::{
     api::{self, ApiError},
     auth::{self, User},
-    cron, deploy, lock, App, Shared,
+    cron, deploy, lock,
+    monitor::to_json,
+    App, Shared,
 };
 use axum::{
     extract::{
         ws::{rejection::WebSocketUpgradeRejection, CloseFrame, Message, WebSocket, WebSocketUpgrade},
         Path, State,
     },
-    http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode},
+    http::{header, Extensions, HeaderMap, HeaderName, HeaderValue, StatusCode},
     response::{
         sse::{Event, KeepAlive, Sse},
         Response,
@@ -18,9 +20,9 @@ use axum::{
     Extension,
 };
 use futures_util::stream::{self, Stream};
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, OptionalExtension, Transaction};
 use serde::Deserialize;
-use std::{collections::HashMap, convert::Infallible, time::Duration};
+use std::{collections::HashMap, convert::Infallible, net::IpAddr, time::Duration};
 use temuku_proto::deploy::{check, Archive, Backup, Docker, Dumped, FromDeployer, Restore, Tenant, ToDeployer, DEPLOY_PROTOCOL, MAX_DEPLOY_MESSAGE};
 use tokio::{
     sync::{
@@ -91,7 +93,7 @@ pub fn wake(app: &App, server: &str) {
     }
 }
 
-fn server_of(app: &App, hash: &[u8; 32]) -> Result<String, ApiError> {
+pub(crate) fn server_of(app: &App, hash: &[u8; 32]) -> Result<String, ApiError> {
     app.conn()
         .prepare_cached("SELECT server_id FROM deployers WHERE token_hash = ?")?
         .query_row(params![hash], |r| r.get(0))
@@ -102,6 +104,7 @@ fn server_of(app: &App, hash: &[u8; 32]) -> Result<String, ApiError> {
 pub async fn connect(
     State(app): State<Shared>,
     headers: HeaderMap,
+    extensions: Extensions,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Response, ApiError> {
     // Browsers always send an Origin with a WebSocket, deployers never do.
@@ -112,7 +115,8 @@ pub async fn connect(
     let server = app.blocking(move |app| server_of(app, &hash)).await?;
     let ws = ws.map_err(|_| ApiError::new(StatusCode::UPGRADE_REQUIRED, "websocket_required", "Open this address as a WebSocket."))?;
     let ws = ws.read_buffer_size(READ_BUFFER).max_message_size(MAX_DEPLOY_MESSAGE).max_frame_size(MAX_DEPLOY_MESSAGE);
-    Ok(ws.on_upgrade(move |ws| serve(app, hash, server, ws)))
+    let from = auth::caller_ip(&app, &headers, &extensions);
+    Ok(ws.on_upgrade(move |ws| serve(app, hash, server, from, ws)))
 }
 
 /// The part of `hello` that every protocol has.
@@ -122,16 +126,16 @@ struct Hello {
     version: String,
 }
 
-async fn serve(app: Shared, hash: [u8; 32], server: String, mut ws: WebSocket) {
+async fn serve(app: Shared, hash: [u8; 32], server: String, from: IpAddr, mut ws: WebSocket) {
     let bye = match timeout(HELLO, ws.recv()).await {
-        Ok(Some(Ok(Message::Text(text)))) => greet(&app, hash, server, &mut ws, text.to_string()).await,
+        Ok(Some(Ok(Message::Text(text)))) => greet(&app, hash, server, from, &mut ws, text.to_string()).await,
         _ => None,
     };
     let _ = timeout(SEND, ws.send(Message::Close(bye))).await;
 }
 
 /// Runs the connection after its first message. Returns what to say at the end.
-async fn greet(app: &Shared, hash: [u8; 32], server: String, ws: &mut WebSocket, text: String) -> Option<CloseFrame> {
+async fn greet(app: &Shared, hash: [u8; 32], server: String, from: IpAddr, ws: &mut WebSocket, text: String) -> Option<CloseFrame> {
     let hello: Hello = serde_json::from_str(&text).ok()?;
     let same = hello.protocol == DEPLOY_PROTOCOL;
     let (keep, mut ended) = oneshot::channel();
@@ -155,7 +159,7 @@ async fn greet(app: &Shared, hash: [u8; 32], server: String, ws: &mut WebSocket,
             return Err(ApiError::unauthorized("invalid_token", "revoked"));
         }
         if same {
-            welcome(app, &server, &text)?;
+            welcome(app, &server, from, &text)?;
         }
         Ok(())
     });
@@ -170,7 +174,7 @@ async fn greet(app: &Shared, hash: [u8; 32], server: String, ws: &mut WebSocket,
 }
 
 /// Takes in what happened while there was no connection.
-fn welcome(app: &App, server: &str, text: &str) -> Result<(), ApiError> {
+pub(crate) fn welcome(app: &App, server: &str, from: IpAddr, text: &str) -> Result<(), ApiError> {
     let Ok(FromDeployer::Hello { mut images, mut apps, mut results, mut cron, addresses, .. }) = serde_json::from_str(text) else {
         return Err(ApiError::bad("invalid_hello", "not a hello"));
     };
@@ -178,9 +182,20 @@ fn welcome(app: &App, server: &str, text: &str) -> Result<(), ApiError> {
     images.truncate(200);
     let images = serde_json::to_string(&images).map_err(|e| ApiError::internal("images", e))?;
     // Only public addresses, as the deployer should have sent: they are shown as the value of DNS records.
-    let addresses: Vec<String> = addresses.iter().filter_map(|a| a.parse::<std::net::IpAddr>().ok()).filter(check::public).take(4).map(|ip| ip.to_string()).collect();
-    let addresses = serde_json::to_string(&addresses).map_err(|e| ApiError::internal("addresses", e))?;
-    app.conn().execute("UPDATE deployers SET images = ?, addresses = ? WHERE server_id = ?", params![images, addresses, server])?;
+    let addresses: Vec<IpAddr> = addresses.iter().filter_map(|a| a.parse().ok()).filter(check::public).take(4).collect();
+    let mut conn = app.conn();
+    let tx = conn.transaction()?;
+    let (mut seen, before): (Vec<IpAddr>, Vec<IpAddr>) =
+        tx.query_row("SELECT seen_from, addresses FROM deployers WHERE server_id = ?", [server], |r| Ok((deploy::parsed(r, 0)?, deploy::parsed(r, 1)?)))?;
+    if elsewhere(&seen, &before, from, &addresses) {
+        warn(&tx, server, ELSEWHERE, &format!(" It came from {from}."), app.now())?;
+    }
+    seen.retain(|ip| *ip != from);
+    seen.push(from);
+    let seen = &seen[seen.len().saturating_sub(MAX_SEEN)..];
+    tx.execute("UPDATE deployers SET images = ?, addresses = ?, seen_from = ? WHERE server_id = ?", params![images, to_json(&addresses)?, to_json(&seen)?, server])?;
+    tx.commit()?;
+    drop(conn);
     results.truncate(2 * deploy::MAX_APPS);
     apps.truncate(2 * deploy::MAX_APPS);
     for result in results {
@@ -191,6 +206,26 @@ fn welcome(app: &App, server: &str, text: &str) -> Result<(), ApiError> {
         cron::record(app, server, run)?;
     }
     deploy::states(app, server, &apps, true)
+}
+
+const MAX_SEEN: usize = 8;
+
+/// Whether a deployer connects from another place than before, or from another machine. Says nothing of the first
+/// connection with a token. `seen`: where the earlier ones came from. `before` and `now`: the public addresses that the
+/// server says it has. An update and a reboot change none of them. The peer address cannot be forged; the others can, but
+/// a program that was only copied to another machine tells its true ones.
+fn elsewhere(seen: &[IpAddr], before: &[IpAddr], from: IpAddr, now: &[IpAddr]) -> bool {
+    let own = |addresses: &[IpAddr], ip: &IpAddr| addresses.iter().any(|a| auth::network(*a) == auth::network(*ip));
+    if seen.is_empty() {
+        return false;
+    }
+    if !before.is_empty() && !now.is_empty() && !now.iter().any(|ip| own(before, ip)) {
+        return true;
+    }
+    // One that is never the server's own and keeps changing is that of a CDN before the hub, or of a line without a fixed
+    // address: it says nothing.
+    let steady = seen.iter().any(|ip| own(before, ip)) || seen.iter().filter(|ip| check::public(ip)).count() < 3;
+    check::public(&from) && !seen.contains(&from) && !own(before, &from) && steady
 }
 
 struct Tail {
@@ -212,17 +247,25 @@ async fn answers(ws: &mut WebSocket) -> bool {
     matches!(timeout(Duration::from_secs(5), asked).await, Ok(Some(())))
 }
 
-/// The token may be in the wrong hands, and whoever has it gets the env values of every deploy.
+const TWO: &str = "Two programs use the token of this deployer at the same time. If you did not start a second one, make a new install command now and change the secrets of its apps.";
+const ELSEWHERE: &str = "This deployer connected from another address or machine than before. If you did not move the server or change its network, somebody may have its token: make a new install command now and change the secrets of its apps.";
+
+/// The token may be in the wrong hands, and whoever has it gets the env values of every deploy. At most once an hour:
+/// two programs with one token push each other out again and again.
+fn warn(tx: &Transaction, server: &str, what: &str, detail: &str, now: i64) -> Result<(), ApiError> {
+    let known = tx.prepare_cached("SELECT 1 FROM deploy_activity WHERE server_id = ?1 AND substr(what, 1, length(?2)) = ?2 AND at > ?3")?.exists(params![server, what, now - 3600])?;
+    if !known {
+        let what = format!("{what}{detail}");
+        deploy::note(tx, server, None, "Temuku", &what, now)?;
+        deploy::tell(tx, server, None, "Temuku", &what, "deployer", now)?;
+    }
+    Ok(())
+}
+
 fn two_deployers(app: &App, server: &str) -> Result<(), ApiError> {
-    const WHAT: &str = "Two programs use the token of this deployer at the same time. If you did not start a second one, make a new install command now and change the secrets of its apps.";
     let mut conn = app.conn();
     let tx = conn.transaction()?;
-    // They push each other out again and again.
-    let known = tx.prepare_cached("SELECT 1 FROM deploy_activity WHERE server_id = ? AND what = ? AND at > ?")?.exists(params![server, WHAT, app.now() - 3600])?;
-    if !known {
-        deploy::note(&tx, server, None, "Temuku", WHAT, app.now())?;
-        deploy::tell(&tx, server, None, "Temuku", WHAT, "deployer", app.now())?;
-    }
+    warn(&tx, server, TWO, "", app.now())?;
     Ok(tx.commit()?)
 }
 
@@ -437,6 +480,20 @@ impl Drop for Window {
 pub fn run_cron(app: &App, server: &str, slug: String, name: String) -> Result<(), ApiError> {
     let tell = lock(&app.deployers).get(server).map(|link| link.tell.clone()).ok_or_else(offline)?;
     tell.try_send(Tell::Cron { app: slug, name }).map_err(|_| offline())
+}
+
+/// Refuses a look at the domains of an app that comes right after another one: also viewers may ask for it, and each has the
+/// server ask DNS and its proxy.
+pub fn may_check_domains(app: &App, id: &str) -> Result<(), ApiError> {
+    const EVERY: i64 = 10;
+    let now = app.now();
+    let mut checks = lock(&app.domain_checks);
+    checks.retain(|_, at| (now - EVERY + 1..=now).contains(at));
+    if checks.contains_key(id) {
+        return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_soon", "The domains of this app were checked a moment ago. Try again in 10 seconds."));
+    }
+    checks.insert(id.into(), now);
+    Ok(())
 }
 
 /// Has the deployer look at the domains of one app now. It reports them with the app states.

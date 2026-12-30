@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 /// Every row of every table that holds an id, with each id written as the rowid of the row it names. The same before and
 /// after means the same rows, the same values and the same links.
 /// Columns that migrations after the new ids add, which a hub of 1.0 never had.
-const LATER: &[&str] = &["domain_states", "addresses", "public_address", "domain_watch", "isolated", "failing", "health_alert", "backup_hours"];
+const LATER: &[&str] = &["domain_states", "addresses", "public_address", "domain_watch", "isolated", "failing", "health_alert", "backup_hours", "seen_from"];
 
 fn rows(conn: &Connection) -> BTreeMap<String, Vec<String>> {
     let mut tables: Vec<&str> = db::INTEGER_IDS.iter().map(|(table, _, _)| *table).collect();
@@ -35,7 +35,13 @@ fn rows(conn: &Connection) -> BTreeMap<String, Vec<String>> {
 async fn a_hub_of_1_0_keeps_every_row_link_name_and_secret_with_its_new_ids() {
     // The values are sealed by a hub with the key, at the places of their old numbers.
     let sealer = Hub::fresh();
-    let seal = |place: &str, plain: &str| vault::seal(&sealer.app, &sealer.app.conn(), place, plain.as_bytes()).unwrap();
+    let seal = |place: &str, plain: &str| {
+        let mut conn = sealer.app.conn();
+        let tx = conn.transaction().unwrap();
+        let sealed = vault::seal(&sealer.app, &tx, place, plain.as_bytes()).unwrap();
+        tx.commit().unwrap();
+        sealed
+    };
     let project = seal("projects/21/secrets", r#"{"env":{"A":"project"},"files":{}}"#);
     let service = seal("services/31/secrets", r#"{"env":{"A":"service"},"files":{}}"#);
     let spec = seal("deploys/42/spec", "spec");
@@ -107,7 +113,7 @@ async fn a_hub_of_1_0_keeps_every_row_link_name_and_secret_with_its_new_ids() {
     assert!(before.values().all(|rows| !rows.is_empty()), "every table is filled: {before:?}");
     drop(old);
 
-    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir.clone(), public_url: "https://temuku.test".into(), agent_dir: None, key_file: None };
+    let config = Config { listen: "127.0.0.1:0".parse().unwrap(), data_dir: dir.clone(), public_url: "https://temuku.test".into(), agent_dir: None, key_file: None, behind_proxy: true };
     let app = App::new(config, now()).unwrap();
     let (web, db_app, v3, proposal) = {
         let conn = app.conn();
