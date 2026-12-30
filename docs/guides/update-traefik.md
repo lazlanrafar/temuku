@@ -66,15 +66,15 @@ docker run -d --name temuku-proxy --restart unless-stopped --network temuku \
 
 ## Check
 
-A new container is not on the networks of isolated projects yet. The deployer connects it when it starts:
+The deployer connects the new container to the networks of isolated projects within 5 seconds. Until then their sites answer `502`.
 
 ```sh
-systemctl restart temuku-deployer
+docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{println $n}}{{end}}' PROXY
 docker logs --since 5m PROXY 2>&1 | grep -E 'ERR|WRN'
 curl -sI https://YOUR-DOMAIN | head -n 1
 ```
 
-`PROXY` is `coolify-proxy` or `temuku-proxy`. Open each site once and look at **Domains** of an app: they stay ready. A warning about encoded characters or header aliases in the log is advice and stops nothing.
+`PROXY` is `coolify-proxy` or `temuku-proxy`. The first command lists the proxy's own network and one `temuku-net-ID` per isolated project. Open each site once and look at **Domains** of an app: they stay ready. A warning about encoded characters or header aliases in the log is advice and stops nothing.
 
 After a day without trouble, remove the copies and `temuku-proxy-3.6`. A copy of `acme.json` holds the private keys of your certificates.
 
@@ -83,7 +83,7 @@ After a day without trouble, remove the copies and `temuku-proxy-3.6`. A copy of
 - Compose: `cp -p before-3.8/docker-compose.yml . && docker compose up -d`. Leave `acme.json` as it is; the copy is for a broken file only.
 - Docker run: `docker rm -f temuku-proxy && docker rename temuku-proxy-3.6 temuku-proxy && docker update --restart unless-stopped temuku-proxy && docker start temuku-proxy`.
 
-Then run the commands under [Check](#check) again.
+Then [check](#check) again.
 
 ## Metrics
 

@@ -109,7 +109,8 @@ ok "the deployer installer works and the deployer is connected"
 docker exec $NAME grep -qx 'TEMUKU_ROUTES=/data/coolify/proxy/dynamic' /etc/temuku/deployer.env || fail "the route folder of Coolify was not found"
 docker exec $NAME grep -qx 'TEMUKU_NETWORK=coolify' /etc/temuku/deployer.env || fail "the network of Coolify was not found"
 docker exec $NAME grep -qx 'TEMUKU_METRICS=http://127.0.0.1:9100/metrics' /etc/temuku/deployer.env || fail "the metrics of Coolify's Traefik were not found"
-ok "it found the route folder, the network and the metrics of Coolify's Traefik"
+docker exec $NAME grep -qx 'TEMUKU_TRAEFIK=coolify-proxy' /etc/temuku/deployer.env || fail "the name of Coolify's Traefik was not saved"
+ok "it found the name, the route folder, the network and the metrics of Coolify's Traefik"
 [ -z "$(docker exec $NAME ss -Hltnp | grep temuku || true)" ] || fail "a Temuku program listens on a port"
 ok "neither program listens on a port"
 [ "$(docker exec $NAME stat -c %a /etc/temuku/agent.env /etc/temuku/deployer.env | sort -u)" = 600 ] || fail "a settings file can be read by others"
@@ -162,6 +163,7 @@ api POST "/api/servers/$id/deployer" | jq -r .install_command >"$work/deployer"
 docker exec -i $NAME sh -c "$(cat "$work/deployer") --images 'localhost:5000/acme/*' --allow-http" >"$work/deployer.log" 2>&1 ||
 	{ cat "$work/deployer.log" >&2; fail "the deployer installer with a Traefik of its own"; }
 docker exec $NAME grep -qx 'TEMUKU_ROUTES=/etc/temuku/traefik/dynamic' /etc/temuku/deployer.env || fail "the installer did not start its own Traefik"
+docker exec $NAME grep -qx 'TEMUKU_TRAEFIK=temuku-proxy' /etc/temuku/deployer.env || fail "the name of the installer's own Traefik was not saved"
 docker exec $NAME grep -qx 'TEMUKU_METRICS=http://127.0.0.1:8082/metrics' /etc/temuku/deployer.env || fail "the installer's own Traefik gives no metrics"
 [ -z "$(docker exec $NAME ss -Hltn | awk '$4 ~ /:8082$/ && $4 !~ /^127\./')" ] || fail "the metrics can be read from outside"
 deploy v1

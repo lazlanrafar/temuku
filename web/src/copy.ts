@@ -31,3 +31,11 @@ export async function copySecret(get: () => Promise<string>): Promise<string> {
     return 'The browser refused to copy.'
   }
 }
+
+/** Gives a text to the browser as a file. */
+export function download(name: string, text: string, type: string) {
+  const url = URL.createObjectURL(new Blob([text], { type }))
+  Object.assign(document.createElement('a'), { href: url, download: name }).click()
+  // Some browsers read the address only after click() returns.
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}

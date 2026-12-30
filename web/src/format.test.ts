@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { ago, bytes, duration, pct, usedLeft } from './format'
+import { ago, bytes, duration, localInput, millis, pct, uncoloured, usedLeft, whole } from './format'
 import type { Group } from './types'
 import { usageSections, withGaps } from './usage'
 
@@ -43,4 +43,12 @@ test('usage goes project, app, container, then the rest', () => {
 
 test('downtime becomes a gap', () => {
   expect(withGaps([{ t: 0 }, { t: 10 }, { t: 20 }, { t: 100 }]).map((p) => p.t)).toEqual([0, 10, 20, 30, 100])
+})
+
+test('counts, response times and log lines', () => {
+  expect([whole(1200), whole(0.5)]).toEqual(['1,200', ''])
+  expect([millis(48.4), millis(1240)]).toEqual(['48 ms', '1.2 s'])
+  expect(uncoloured('\x1b[31merror\x1b[0m 5')).toBe('error 5')
+  const at = new Date(2026, 11, 30, 9, 5).getTime()
+  expect(Date.parse(localInput(at))).toBe(at)
 })

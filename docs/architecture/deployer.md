@@ -6,7 +6,7 @@
 
 1. The hub never sends raw Docker flags or Compose files. It sends typed structs re-validated by `temuku_proto::deploy::check`. Commands (`pre_deploy`, `command`, `cron`) execute as argv arrays without a shell unless explicitly invoking `sh -c`.
 2. The deployer never shells out or invokes the `docker` CLI; it talks directly to the Docker socket API.
-3. Allowed images are enforced locally via `TEMUKU_IMAGES` in `/etc/temuku/deployer.env` (an empty list blocks all deploys). The hub can read this list but cannot edit it. Because env values and files come from the hub and containers share the Traefik network, protect the hub as a privileged control plane.
+3. Allowed images are enforced locally via `TEMUKU_IMAGES` in `/etc/temuku/deployer.env` (an empty list blocks all deploys). The hub can read this list but cannot edit it. Because env values and files come from the hub and containers share networks with Traefik, protect the hub as a privileged control plane.
 4. Running versions are untouched until the new image is pulled locally and resolved to a digest.
 5. Unknown state never triggers deletion: if Docker or Traefik is unreachable, nothing is stopped or removed.
 6. The deployer only modifies containers, volumes, images, and route files it created (matching both container name and `temuku.managed=true` label).
@@ -23,7 +23,8 @@ Configuration lives in `/etc/temuku/deployer.env` (`0600`):
 | `TEMUKU_HUB`, `TEMUKU_TOKEN`, `TEMUKU_ALLOW_HTTP` | Hub connection with a deployer token (`tmr_...`) |
 | `TEMUKU_IMAGES` | Comma-separated image allowlist (`ghcr.io/acme/shop`, `ghcr.io/acme/*`) |
 | `TEMUKU_ROUTES` | Traefik dynamic config directory (auto-detected by installer) |
-| `TEMUKU_NETWORK` | Docker network shared with Traefik |
+| `TEMUKU_NETWORK` | Docker network shared with Traefik, for apps of projects that are not isolated |
+| `TEMUKU_TRAEFIK` | Name of the Traefik container, which joins the network of every isolated project. Empty: the one on `TEMUKU_NETWORK` that publishes the ports of `TEMUKU_PROXY` |
 | `TEMUKU_CERT_RESOLVER`, `TEMUKU_WILDCARD_RESOLVER` | Traefik TLS resolvers (wildcard domains require the second) |
 | `TEMUKU_ENTRYPOINTS` | Default `http,https` |
 | `TEMUKU_PROXY` | Local Traefik endpoints (`http://127.0.0.1:80,https://127.0.0.1:443`) used to confirm route switches |
@@ -37,7 +38,7 @@ State persists in `/var/lib/temuku-deployer` (`0700`): `apps/NAME/state.json` an
 Deploys serialize per app under `flock`, with at most 2 concurrent pulls per server. Every step has a deadline and writes to `state.json` before starting.
 
 1. **Pulling**: resolves the tag to a digest and pulls it unless already cached locally (allowing offline rollbacks). Refuses pulls below 1 GB or 5% free disk and aborts below 512 MB. If both digest and spec match the active deploy, exits immediately as a no-op.
-2. **Starting**: creates `temuku-NAME-JOB` on the shared network (alias `NAME`, labels `temuku.app`, `temuku.job`, `temuku.managed=true`, `traefik.enable=false`). If `pre_deploy` is set, runs it first in `temuku-NAME-JOB-pre` (deadline `health_secs`; non-zero exit aborts without affecting the live version). For apps with volumes or `single: true`, stops the old container first (keeping it for rollback) after dropping its network alias for 0.3 s.
+2. **Starting**: for an isolated project, prepares its [network](#networks) first. Creates `temuku-NAME-JOB` on the network of the app (alias `NAME`, labels `temuku.app`, `temuku.job`, `temuku.managed=true`, `traefik.enable=false`). If `pre_deploy` is set, runs it first in `temuku-NAME-JOB-pre` (deadline `health_secs`; non-zero exit aborts without affecting the live version). For apps with volumes or `single: true`, stops the old container first (keeping it for rollback) after dropping its network alias for 0.3 s.
 3. **Checking**: probes the new container directly. With `health_path`: expects HTTP 200 to 399 (no redirects, `Host` set to first domain), two consecutive successes every 500 ms (5 s timeout) within `health_secs` (default 60). Otherwise waits for the image's `HEALTHCHECK`, or open TCP port + 5 s uptime (10 s for portless workers).
 4. **Switching**: writes the Traefik route file and verifies every entrypoint every 100 ms for up to 15 s (serialized per server to prevent domain conflicts). Rolls back the route file if unconfirmed.
 5. **Draining**: persists and reports the result, then waits `drain_secs` (10), disables restart, sends `SIGTERM`, waits `stop_secs` (30), sends `SIGKILL`, and removes the old container.
@@ -52,7 +53,19 @@ Every container enforces `no-new-privileges`, drops all Linux capabilities excep
 - **Allowed fields**: image, env, port, memory, CPU, volumes (`temuku-APP-NAME`, local driver with no options), read-only mounted files, `command` (`Cmd`), and `restart` (`always` = `unless-stopped`, `on_failure` 1 to 100 retries, or `never`).
 - **Blocked fields**: host ports, `privileged`, devices, host namespaces, `VolumesFrom`, custom security options, runtimes, sysctls, and entrypoints.
 - **Database hooks**: managed databases also use `health_cmd` (Docker `CMD` healthcheck) and `after_start` (runs via `docker exec` once healthy, before route switch). See [projects.md](../features/projects.md).
-- **Compatibility**: optional fields (`pre_deploy`, `command`, `restart`, `cron`, `health_cmd`, `after_start`, `noindex`) are omitted when unused so older deployers stay compatible (`409 deployer_outdated` when required). Commands allow up to 50 args of 4096 bytes each.
+- **Compatibility**: optional fields (`pre_deploy`, `command`, `restart`, `cron`, `health_cmd`, `after_start`, `noindex`, `network`) are omitted when unused so older deployers stay compatible (`409 deployer_outdated` when required). Commands allow up to 50 args of 4096 bytes each.
+
+## Networks
+
+An app without `network` in its spec runs on `TEMUKU_NETWORK`. An app of an [isolated project](../features/projects.md#isolation) runs on `temuku-net-PROJECTID` (a bridge with the label `temuku.managed=true`) and on nothing else (`crates/deployer/src/network.rs`).
+
+- **Who joins**: the Traefik container joins every project network. A service of a shared project (`network.shared`) joins the networks of all projects, and `TEMUKU_NETWORK` while an app of a project that is not isolated is there. `network.guests` names the apps that join while they still run on `TEMUKU_NETWORK`. Consumers never join the network of a shared project, so two projects never meet.
+- **Moving**: before a new version starts, the deployer makes the network and connects Traefik and the guests to it, live and under their usual alias. Containers of a project that moved halfway therefore reach each other in both directions. Turning isolation off moves the apps back in the same way.
+- **What replaces a container**: a change of the name or of `shared`. A change of the guests does not.
+- **Repair**: every 5 seconds, one list of the containers shows who is missing, such as a Traefik container that was made again. Nothing is asked while no project is isolated.
+- **Removal**: the network goes with the last version on it, also after a first deploy that failed. A network with a container of somebody else stays.
+- **Gateway**: joins use gateway priority -1, so the traffic of a container to the internet stays on its first network. Docker before 28 ignores this and takes the network whose name sorts first. With such a Docker, `TEMUKU_NETWORK` must sort before `temuku-net-` (like `coolify` or `temuku`), or every join cuts the open connections of Traefik.
+- **Limit**: Docker has address ranges for about 30 networks. For more projects, set `default-address-pools` in `/etc/docker/daemon.json`.
 
 ## Scheduled jobs
 
@@ -60,7 +73,7 @@ Apps support up to 10 scheduled jobs in `cron: [{name, schedule, command, limit_
 
 - `schedule` uses standard 5-field UTC cron (`*`, lists, ranges, steps; no month/day names or `@daily`). Impossible dates (like Feb 30) are rejected.
 - Runs locally on the deployer (surviving hub disconnects), recording each run minute in `apps/NAME/cron.json` so restarts never double-run. Missed minutes during downtime are not backfilled.
-- Executes in `temuku-NAME-JOB-cron-JOBNAME` using the serving container's image, env, files, volumes, and limits (no network alias, `restart: no`, removed on exit). Overlapping runs of the same job are skipped.
+- Executes in `temuku-NAME-JOB-cron-JOBNAME` using the serving container's image, env, files, volumes, networks, and limits (no network alias, `restart: no`, removed on exit). Overlapping runs of the same job are skipped.
 - Outcomes (`ok`, `failed`, `time_limit`, `skipped`) and 400-byte scrubbed log tails report to the hub (retaining 20 runs per job, 200 per app). Failures open a `cron` alert; the next `ok` run (or removing the job/app) resolves it.
 
 ## Backups
@@ -135,7 +148,7 @@ Each app writes `TEMUKU_ROUTES/temuku-NAME.yml` atomically (temp file beside the
 
 The deployer connects to `GET /api/deployer/live` over TLS with `Authorization: Bearer tmr_...` (rejecting browser `Origin` headers). One connection per server; duplicate active clients trigger an hourly alert. Pings every 20 s, 60 s silence timeout, 2 to 60 s backoff.
 
-- `hello`: verifies protocol version and reports server public IPs (`addresses`) and running container IPs (`address`).
+- `hello`: verifies protocol version and reports server public IPs (`addresses`) and running container IPs (`address`, on the network of the app).
 - `run`: executes or returns cached results for a job ID (CUID2 string since v1.1.0; pre-1.1.0 deployers are rejected).
 - `check_domains` (v1.3.0+), `run_cron`, `docker`, `tenant`, `backup` (`others` in v1.0.3+), `restore`, `remove` (`data: true` in v0.6.1+): RPC messages handled concurrently (up to 4 background ops).
 - `watch` (v1.5.0+): sent once after `hello`; the deployer then sends `traffic` every minute.

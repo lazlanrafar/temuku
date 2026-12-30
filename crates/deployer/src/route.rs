@@ -51,7 +51,7 @@ fn blocked(path: &str) -> String {
     format!(r"PathRegexp(`(?i)^/{all}{END}`) || (PathRegexp(`(?i)(;|\\|%2f|%5c)`) && PathRegexp(`(?i)([/;\\]|%2f|%5c){last}{END}`))")
 }
 
-/// The server is a name on the shared network, never an address: Docker hands addresses out again.
+/// The server is a name on the network of the app, never an address: Docker hands addresses out again.
 pub fn render(cfg: &Config, app: &str, job: &str, single: bool, port: u16, spec: &Spec, reached: &[String]) -> String {
     let (plain, main) = match &cfg.entrypoints[..] {
         [one] => (None, one),

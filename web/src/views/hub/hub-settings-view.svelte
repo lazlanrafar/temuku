@@ -3,6 +3,7 @@
   import Input from '../../components/atoms/input.svelte'
   import Form from '../../components/molecules/form.svelte'
   import AlertMute from '../../components/organisms/alert/alert-mute.svelte'
+  import HubActivity from '../../components/organisms/hub/hub-activity.svelte'
   import HubBackups from '../../components/organisms/hub/hub-backups.svelte'
   import HubDomains from '../../components/organisms/hub/hub-domains.svelte'
   import DomainCloudflare from '../../components/organisms/domain/domain-cloudflare.svelte'
@@ -56,6 +57,7 @@
     alerts: 'One message when an alert opens, one when it ends. Save, then send a test.',
     mute: 'Holds all messages back, for example during maintenance. The alert log goes on.',
     backups: 'Backups go encrypted with age to releases of a private GitHub repository.',
+    activity: 'Who logged in and who changed users, servers, tokens and settings. Kept for 90 days.',
     domains: 'Each domain of every service, whether it leads to its server and has its certificate.',
   }
 </script>
@@ -92,6 +94,7 @@
 {/snippet}
 {#snippet quiet()}<AlertMute until={saved!.muted_until} who="every server" run={mute} />{/snippet}
 {#snippet backups()}<HubBackups />{/snippet}
+{#snippet activity()}<HubActivity />{/snippet}
 {#snippet domains()}
   <DomainCloudflare set={!!saved!.cloudflare_set} onsaved={() => api<Settings>('GET', '/settings').then((s) => (saved = s))} />
   <div class="mt-8"><HubDomains /></div>
@@ -99,7 +102,7 @@
 
 {#if saved}
   <SettingsTabs
-    sections={HUB_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { alerts: messages, mute: quiet, backups, domains }[id]! }))}
+    sections={HUB_SETTINGS.map(([id, title, icon]) => ({ id, title, icon, note: NOTES[id], body: { alerts: messages, mute: quiet, backups, domains, activity }[id]! }))}
   />
 {:else if !error}
   <p class="text-muted-ink" role="status">Loading settings.</p>

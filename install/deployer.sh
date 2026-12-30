@@ -83,7 +83,7 @@ read_traefik() {
     [ -n "$routes" ] || die "the folder $inside of $name is not a folder of this server. Pass it with --routes"
   fi
   if [ -z "$network" ]; then
-    networks=$(docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{println $n}}{{end}}' "$traefik" | grep -vxE 'bridge|host|none|' || true)
+    networks=$(docker inspect -f '{{range $n, $_ := .NetworkSettings.Networks}}{{println $n}}{{end}}' "$traefik" | grep -vxE 'bridge|host|none|temuku-net-.*|' || true)
     case "$networks" in
       '') die "$name is on no network of its own. Connect it to one, then pass --network" ;;
       *"
@@ -229,6 +229,13 @@ main() {
     [ -n "$traefik" ] || start_traefik
     read_traefik
   fi
+  # Joins the network of every isolated project. A name set by hand stays while there is such a container.
+  proxy_name=$(saved TRAEFIK)
+  if [ -z "$proxy_name" ] || ! docker inspect "$proxy_name" >/dev/null 2>&1; then
+    proxy_name=''
+    [ -z "$traefik" ] || proxy_name=$(docker inspect -f '{{.Name}}' "$traefik")
+    proxy_name=${proxy_name#/}
+  fi
   # Looked up at every run, so that metrics that were switched on later are found. An address set by hand stays.
   metrics=''
   [ -z "$traefik" ] || metrics=$(find_metrics)
@@ -249,6 +256,7 @@ main() {
     [ -z "$resolver" ] || echo "TEMUKU_CERT_RESOLVER=$resolver"
     [ -z "$wildcard" ] || echo "TEMUKU_WILDCARD_RESOLVER=$wildcard"
     [ -z "$proxy" ] || echo "TEMUKU_PROXY=$proxy"
+    [ -z "$proxy_name" ] || echo "TEMUKU_TRAEFIK=$proxy_name"
     [ -z "$metrics" ] || echo "TEMUKU_METRICS=$metrics"
     [ -z "$cleanup" ] || echo "TEMUKU_CLEANUP=$cleanup"
   } > "$tmp/env"
