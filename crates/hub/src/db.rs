@@ -1,6 +1,10 @@
 //! SQLite schema, rollups and retention. Times are unix seconds of the hub's clock.
 use rusqlite::{params, Connection, OpenFlags};
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
 
 pub const HOUR: i64 = 3600;
 pub const DAY: i64 = 24 * HOUR;
@@ -568,6 +572,55 @@ CREATE TABLE hub_backups (
   -- The GitHub release.
   tag TEXT NOT NULL
 );
+","
+-- 1.5.0. Apps of an isolated project have a Docker network of their own. Existing projects are switched on one by one.
+ALTER TABLE projects ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0;
+-- Why the serving version fails and since when, a JSON Failing or 'null', and the open alert about it.
+ALTER TABLE deploy_apps ADD COLUMN failing TEXT NOT NULL DEFAULT 'null';
+ALTER TABLE deploy_apps ADD COLUMN health_alert TEXT;
+-- Hours between two backups of a service: 1, 6, 12 or 24.
+ALTER TABLE deploy_apps ADD COLUMN backup_hours INTEGER NOT NULL DEFAULT 6;
+-- Requests of each app per minute, kept a day, and per hour, kept 30 days. Response times in milliseconds.
+CREATE TABLE app_traffic (
+  app_id TEXT NOT NULL REFERENCES deploy_apps(id) ON DELETE CASCADE,
+  t INTEGER NOT NULL,
+  requests INTEGER NOT NULL, client_errors INTEGER NOT NULL, server_errors INTEGER NOT NULL,
+  p50 INTEGER, p95 INTEGER,
+  PRIMARY KEY (app_id, t)
+) WITHOUT ROWID;
+CREATE TABLE app_traffic_hourly (
+  app_id TEXT NOT NULL REFERENCES deploy_apps(id) ON DELETE CASCADE,
+  t INTEGER NOT NULL,
+  requests INTEGER NOT NULL, client_errors INTEGER NOT NULL, server_errors INTEGER NOT NULL,
+  p50 INTEGER, p95 INTEGER,
+  PRIMARY KEY (app_id, t)
+) WITHOUT ROWID;
+-- Who logged in and who changed users, settings, servers and tokens. Never a value. Deploys stay in deploy_activity.
+CREATE TABLE audit (
+  id TEXT PRIMARY KEY NOT NULL DEFAULT (cuid()),
+  at INTEGER NOT NULL,
+  -- The name at that time: the user may be gone later. The name that was typed for a login that failed is never stored.
+  by TEXT NOT NULL,
+  -- Whose entries are counted together: the id of a user, '' for strangers. A new name gives no new count.
+  user_id TEXT NOT NULL DEFAULT '',
+  address TEXT NOT NULL DEFAULT '',
+  what TEXT NOT NULL
+);
+CREATE INDEX audit_at ON audit (at);
+CREATE INDEX audit_user ON audit (user_id, at);
+-- The S3 bucket for the second copy of backups. The keys are sealed. bucket_error: why the last copy failed, '' when it worked.
+ALTER TABLE settings ADD COLUMN bucket_endpoint TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN bucket_region TEXT NOT NULL DEFAULT 'auto';
+ALTER TABLE settings ADD COLUMN bucket_name TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN bucket_access_key BLOB;
+ALTER TABLE settings ADD COLUMN bucket_secret_key BLOB;
+ALTER TABLE settings ADD COLUMN bucket_error TEXT NOT NULL DEFAULT '';
+ALTER TABLE settings ADD COLUMN bucket_worked_at INTEGER;
+-- The addresses that a deployer with this token connected from, the newest last: a stolen token shows up as another one.
+ALTER TABLE deployers ADD COLUMN seen_from TEXT NOT NULL DEFAULT '[]';
+-- TOTP secrets are sealed: a blob is, and text is the hex of an older one that the hub seals at the start.
+UPDATE users SET totp_secret = hex(totp_secret) WHERE totp_secret IS NOT NULL;
+UPDATE users SET totp_pending = hex(totp_pending) WHERE totp_pending IS NOT NULL;
 "];
 
 /// The migration after which `cuid_ids` runs.
@@ -763,14 +816,18 @@ fn add_cuid(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 pub fn open(dir: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
-    if !dir.exists() {
-        fs::create_dir_all(dir)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    if fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
+        // A folder that somebody mounted can belong to another user. The files in it are closed all the same.
+        if let Err(e) = fs::set_permissions(dir, fs::Permissions::from_mode(0o700)) {
+            eprintln!("Other users of this computer can look into {}, and the hub may not change that ({e}). Close it with chmod 700.", dir.display());
+        }
     }
     let path = dir.join("temuku.db");
-    let mut conn = Connection::open(&path)?;
-    // The WAL files inherit this mode. The file holds the Telegram token and the TOTP secret.
+    // Made here, because SQLite would make it readable for everybody first. The WAL files inherit this mode.
+    fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let mut conn = Connection::open(&path)?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -823,7 +880,7 @@ fn ids(conn: &Connection, sql: &str) -> rusqlite::Result<Vec<String>> {
 }
 
 /// Drops what is older or newer. Two statements, because one with OR would read every row.
-fn keep(conn: &Connection, table: &str, owner: &str, id: &str, from: i64, to: i64) -> rusqlite::Result<()> {
+pub fn keep(conn: &Connection, table: &str, owner: &str, id: &str, from: i64, to: i64) -> rusqlite::Result<()> {
     conn.prepare_cached(&format!("DELETE FROM {table} WHERE {owner} = ? AND t < ?"))?.execute(params![id, from])?;
     conn.prepare_cached(&format!("DELETE FROM {table} WHERE {owner} = ? AND t > ?"))?.execute(params![id, to]).map(drop)
 }
@@ -863,6 +920,7 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
             keep(&tx, "group_samples", "group_id", &group, day, ahead)?;
             keep(&tx, "group_samples_hourly", "group_id", &group, month, ahead)?;
         }
+        crate::traffic::rollup(&tx, &id, day, month, ahead)?;
         // Containers get a new name on each deploy: forget the ones with no history left.
         tx.execute(
             "DELETE FROM groups WHERE server_id = ?
@@ -884,5 +942,6 @@ pub fn maintain(lock: &std::sync::Mutex<Connection>, now: i64) -> rusqlite::Resu
     // They stay in the list for a while, so that somebody can see why an agent stopped.
     conn.execute("DELETE FROM connections WHERE coalesce(refresh_ends, expires_at) < ?", [now - 30 * DAY])?;
     conn.execute("DELETE FROM proposals WHERE status <> 'open' AND created_at < ?", [now - 90 * DAY])?;
+    crate::audit::forget_old(&conn, now)?;
     Ok(())
 }

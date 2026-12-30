@@ -16,9 +16,9 @@ use std::{
 pub const CLOSED: &str = "connection refused";
 
 /// Ends the whole request in time, also when the other side sends one byte now and then.
-struct Timed {
-    tcp: TcpStream,
-    end: Instant,
+pub struct Timed {
+    pub tcp: TcpStream,
+    pub end: Instant,
 }
 
 impl Timed {

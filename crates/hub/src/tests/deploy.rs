@@ -94,6 +94,7 @@ fn hung_up(ws: &mut Agent) -> bool {
     let mut silent = 0;
     while silent < 5 {
         match ws.read() {
+            Ok(Message::Text(text)) if is_watch(&text) => {}
             Ok(Message::Text(_)) => return false,
             Ok(Message::Close(_)) => return true,
             Ok(_) => {}
@@ -137,6 +138,7 @@ pub fn restarted(hub: &Hub) -> Visitor {
         public_url: hub.app.config.public_url.clone(),
         agent_dir: None,
         key_file: None,
+        behind_proxy: true,
     };
     let app = App::new(config, now()).unwrap();
     Visitor(std::mem::ManuallyDrop::new(Hub { app, cookie: hub.cookie.clone() }))
@@ -217,6 +219,7 @@ async fn foreign_ids_look_like_missing_ones() {
             p if p.ends_with("/token") => json!({ "days": 1 }),
             p if p.ends_with("/backups") => json!({ "keep": 14 }),
             p if p.ends_with("/restore") => json!({ "run": "1", "database": "postgres" }),
+            p if p.ends_with("/restore-volume") => json!({ "run": "1", "volume": "data", "name": "x" }),
             _ => json!({ "name": "x" }),
         };
         for id in ["999", "x"] {
@@ -1170,7 +1173,7 @@ async fn who_changed_what() {
             "admin: settings changed: stop_secs",
             "admin: domains are now new.example.com",
             "admin: env changed: set A, B",
-            "admin: app added with the image ghcr.io/acme/shop, set: domains, port",
+            "admin: app added with the image ghcr.io/acme/shop, set: domains, memory_mb, port",
             "admin: project added",
             "admin: new deployer token",
         ]

@@ -1,4 +1,4 @@
-//! The routes of docs/deployer.md. Every one that names an app goes through `deploy::find` or `deploy::find_by_token`.
+//! The routes of docs/architecture/deployer.md. Every one that names an app goes through `deploy::find` or `deploy::find_by_token`.
 //! Reading and deploying are plain functions that take who asks, so that they also work without HTTP.
 use crate::{
     api::{self, parse_id, ApiError, Body},
@@ -64,12 +64,13 @@ pub async fn set_deployer(State(app): State<Shared>, Extension(user): Extension<
         let tx = conn.transaction()?;
         monitor::server(&tx, &id)?;
         tx.execute(
-            "INSERT INTO deployers (server_id, token_hash) VALUES (?, ?) ON CONFLICT (server_id) DO UPDATE SET token_hash = excluded.token_hash",
+            "INSERT INTO deployers (server_id, token_hash) VALUES (?, ?) ON CONFLICT (server_id) DO UPDATE SET token_hash = excluded.token_hash, seen_from = '[]'",
             params![id, auth::sha256(&token)],
         )?;
         let (by, what) = (actor(&tx, &user)?, "new deployer token");
         deploy::note(&tx, &id, None, &by, what, app.now())?;
         deploy::tell(&tx, &id, None, &by, what, "deployer", app.now())?;
+        crate::audit::note(&tx, &user, &format!("made a new deployer token for the server \"{}\"", monitor::server(&tx, &id)?.name), app.now())?;
         tx.commit()?;
         deployer::disconnect(app, &id);
         Ok(Json(Install { install_command }))
@@ -90,6 +91,7 @@ pub async fn delete_deployer(State(app): State<Shared>, Extension(user): Extensi
             let (by, what) = (actor(&tx, &user)?, "deployer removed");
             deploy::note(&tx, &id, None, &by, what, app.now())?;
             deploy::tell(&tx, &id, None, &by, what, "deployer", app.now())?;
+            crate::audit::note(&tx, &user, &format!("removed the deployer of the server \"{}\"", monitor::server(&tx, &id)?.name), app.now())?;
         }
         tx.commit()?;
         deployer::disconnect(app, &id);
@@ -160,6 +162,7 @@ pub struct DockerView {
     cert_resolver: String,
     wildcard_resolver: String,
     weekly_cleanup: bool,
+    metrics: bool,
 }
 
 impl DockerView {
@@ -177,6 +180,7 @@ impl DockerView {
             cert_resolver: name(d.cert_resolver),
             wildcard_resolver: name(d.wildcard_resolver),
             weekly_cleanup: d.weekly_cleanup,
+            metrics: d.metrics,
         }
     }
 }
@@ -459,6 +463,7 @@ pub async fn check_domains(State(app): State<Shared>, Extension(user): Extension
             return Err(ApiError::conflict("deployer_outdated", "The deployer on this server is too old to check domains. Update it with its install command."));
         }
         drop(conn);
+        deployer::may_check_domains(app, &row.id)?;
         deployer::check_domains(app, &row.server_id, row.slug)
     })
     .await?;

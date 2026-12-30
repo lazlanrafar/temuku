@@ -2,7 +2,7 @@
 //! saved (Zone Read and DNS Edit). A name that already has another record keeps it.
 use crate::{
     api::{ApiError, Body},
-    deploy, deployer, monitor, notify, auth::User, App, Shared,
+    audit, deploy, deployer, monitor, notify, auth::User, App, Shared,
 };
 use axum::{
     extract::{Path, State},
@@ -57,7 +57,7 @@ pub struct Token {
 }
 
 /// Saves the token after Cloudflare showed it a zone; '' forgets it.
-pub async fn save(State(app): State<Shared>, Body(body): Body<Token>) -> Result<StatusCode, ApiError> {
+pub async fn save(State(app): State<Shared>, Extension(user): Extension<User>, Body(body): Body<Token>) -> Result<StatusCode, ApiError> {
     let token = body.token.trim().to_owned();
     if token.len() > 256 || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)) {
         return Err(ApiError::bad("invalid_cloudflare_token", "Copy the whole API token from Cloudflare."));
@@ -66,9 +66,11 @@ pub async fn save(State(app): State<Shared>, Body(body): Body<Token>) -> Result<
         if !token.is_empty() && ask(app, &token, "/zones?per_page=1", None)?.as_array().is_none_or(Vec::is_empty) {
             return Err(ApiError::bad("cloudflare_no_zone", "This token sees no zone. Give it Zone Read and DNS Edit on the zones of your domains."));
         }
-        let conn = app.conn();
-        conn.execute("UPDATE settings SET cloudflare_token = ?", [notify::sealed(app, &conn, "cloudflare_token", &token)?])?;
-        Ok(())
+        let mut conn = app.conn();
+        let tx = conn.transaction()?;
+        tx.execute("UPDATE settings SET cloudflare_token = ?", [notify::sealed(app, &tx, "cloudflare_token", &token)?])?;
+        audit::note(&tx, &user, "changed the Cloudflare token", app.now())?;
+        Ok(tx.commit()?)
     })
     .await?;
     Ok(StatusCode::NO_CONTENT)

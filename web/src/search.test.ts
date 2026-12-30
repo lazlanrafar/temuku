@@ -17,6 +17,10 @@ test('finds places by every word, the best title first', () => {
   expect(hrefs('telegram')).toEqual(['/settings'])
   expect(hrefs('mute every')).toEqual(['/settings?section=mute'])
   expect(hrefs('shop shared')).toEqual(['/projects/p/settings?section=shared'])
+  expect(hrefs('audit')).toEqual(['/settings?section=activity'])
+  expect(hrefs('bucket')).toEqual(['/settings?section=backups'])
+  expect(hrefs('shop isolated')).toEqual(['/projects/p/settings?section=server'])
+  expect(hrefs('shop import')).toEqual(['/projects/p/settings?section=file'])
   expect(hrefs('nothing here')).toEqual([])
 })
 

@@ -2,6 +2,7 @@
 use crate::{
     alerts::{self, duration},
     api::ApiError,
+    health,
     monitor::{Server, MAX_GROUPS},
 };
 use temuku_proto::{Group, GroupKind, Report};
@@ -140,7 +141,8 @@ fn count_missing(conn: &Connection, server: &Server, app: &Row, step: i64, now: 
             secs
         }
     };
-    if secs >= DOWN_AFTER && app.watched == Some(true) && app.alert_id.is_none() {
+    // One that kept stopping until Docker gave up has an alert already.
+    if secs >= DOWN_AFTER && app.watched == Some(true) && app.alert_id.is_none() && !health::told(conn, &server.id, &app.label)? {
         let text = format!("{}: {} is down, missing from reports for {}.", server.name, app.label, duration(DOWN_AFTER));
         let alert = alerts::open(conn, server, "app", Some(&app.label), text, now)?;
         conn.prepare_cached("UPDATE apps SET alert_id = ? WHERE id = ?")?.execute(params![alert, app.id])?;

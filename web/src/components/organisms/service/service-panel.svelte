@@ -5,6 +5,7 @@
   import { route, setQuery } from '../../../router.svelte'
   import { isAdmin } from '../../../store.svelte'
   import type { Deploy, DeployApp, External, Project } from '../../../types'
+  import Button from '../../atoms/button.svelte'
   import ServiceAddressFields from './service-address-fields.svelte'
   import ServiceConnection from './service-connection.svelte'
   import ServiceDeploys from './service-deploys.svelte'
@@ -21,6 +22,7 @@
   import RangePicker from '../../molecules/range-picker.svelte'
   import Segmented from '../../atoms/segmented.svelte'
   import ServiceMetrics from './service-metrics.svelte'
+  import ServiceState from './service-state.svelte'
   import ServiceVariables from './service-variables.svelte'
 
   type Props = {
@@ -46,7 +48,7 @@
   const config = $derived(app?.config)
   // A managed database has no variables or files of its own: the hub makes them.
   const kept = $derived(
-    external ? ['variables', 'metrics', 'settings'] : app?.managed ? ['deploys', 'connection', ...(app.managed === 'postgres' ? ['backups'] : []), 'metrics', 'logs', 'settings'] : Object.keys(TABS).filter((k) => k !== 'connection' && k !== 'backups'),
+    external ? ['variables', 'metrics', 'settings'] : app?.managed ? ['deploys', 'connection', 'backups', 'metrics', 'logs', 'settings'] : Object.keys(TABS).filter((k) => k !== 'connection' && (k !== 'backups' || app?.volumes.length)),
   )
   const tabs = $derived(Object.fromEntries(Object.entries(TABS).filter(([key]) => kept.includes(key) && (isAdmin() || key === 'deploys' || key === 'metrics'))) as Record<Tab, string>)
   const wanted = $derived(route.current.query.get('tab') as Tab)
@@ -92,6 +94,12 @@
     {/if}
     <button class="hover:bg-muted text-muted-ink grid size-10 shrink-0 place-items-center rounded-md [&>svg]:size-5" aria-label="Close" onclick={close}><Icon name="close" /></button>
   </div>
+  {#if app?.status === 'failing'}
+    <div role="status" class="border-bad/30 bg-bad/5 mb-2 flex flex-wrap items-center gap-x-4 gap-y-2 border px-3 py-2.5">
+      <div class="min-w-0 flex-1 basis-60"><ServiceState {service} /></div>
+      {#if isAdmin() && tab !== 'logs'}<Button size="sm" onclick={() => setQuery('tab', 'logs', false)}>View logs</Button>{/if}
+    </div>
+  {/if}
 </header>
 <div class="px-4 sm:px-8"><Segmented line label="Part of this service" options={tabs} value={tab} onpick={(t) => setQuery('tab', t === Object.keys(tabs)[0] ? null : t, false)} /></div>
 

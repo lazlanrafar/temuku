@@ -5,6 +5,7 @@
   import { store } from '../../../store.svelte'
   import type { ServerDetail } from '../../../types'
   import ServerContainerHistory from '../server/server-container-history.svelte'
+  import ServiceTraffic from './service-traffic.svelte'
 
   let { service, server }: { service: Service; server: string } = $props()
 
@@ -27,6 +28,7 @@
   })
 </script>
 
+{#if service.app?.domains.length}<ServiceTraffic id={service.app.id} />{/if}
 {#if error}<p role="alert" class="alert">{error}</p>{/if}
 {#if names}
   <dl class="grid grid-cols-2 gap-3">

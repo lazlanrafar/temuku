@@ -63,16 +63,24 @@ struct Answer {
     body: BufReader<UnixStream>,
 }
 
-fn open(method: &str, path: &str, headers: &str, body: Option<Vec<u8>>, timeout: Duration) -> Result<Answer> {
+fn dial() -> std::io::Result<UnixStream> {
     #[cfg(not(test))]
-    let mut s = UnixStream::connect(SOCKET)?;
+    return UnixStream::connect(SOCKET);
     #[cfg(test)]
-    let mut s = UnixStream::connect(crate::fake::socket())?;
+    UnixStream::connect(crate::fake::socket())
+}
+
+fn open(method: &str, path: &str, headers: &str, body: Option<Vec<u8>>, timeout: Duration) -> Result<Answer> {
+    let mut s = dial()?;
     s.set_read_timeout(Some(timeout))?;
     s.set_write_timeout(Some(QUICK))?;
     let body = body.unwrap_or_default();
     write!(s, "{method} /v1.44{path} HTTP/1.0\r\nHost: docker\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}\r\n", body.len())?;
     s.write_all(&body)?;
+    answered(s)
+}
+
+fn answered(s: UnixStream) -> Result<Answer> {
     let mut body = BufReader::with_capacity(32 * 1024, s);
     let mut line = String::new();
     body.by_ref().take(1024).read_line(&mut line)?;
@@ -398,7 +406,7 @@ pub struct Endpoint {
     pub aliases: Vec<String>,
 }
 
-pub fn create(name: &str, container: &Create) -> Result<()> {
+pub fn create(name: &str, container: &impl Serialize) -> Result<()> {
     send("POST", &format!("/containers/create?name={name}"), Some(bytes(container)?), QUICK).map(drop)
 }
 
@@ -415,6 +423,8 @@ pub struct Container {
 pub struct State {
     pub running: bool,
     pub restarting: bool,
+    #[serde(default)]
+    pub paused: bool,
     pub exit_code: i64,
     pub started_at: String,
     pub health: Option<Health>,
@@ -430,6 +440,13 @@ pub struct Health {
 #[serde(rename_all = "PascalCase")]
 pub struct NetworkSettings {
     pub networks: Option<HashMap<String, Attached>>,
+}
+
+impl Container {
+    /// On that network, once Docker gave it one.
+    pub fn address(&self, network: &str) -> Option<String> {
+        self.network_settings.networks.as_ref()?.get(network).map(|n| n.ip.clone()).filter(|ip| !ip.is_empty())
+    }
 }
 
 #[derive(Deserialize, Clone)]
@@ -455,6 +472,14 @@ pub struct Setup {
     pub memory: u64,
     pub nano_cpus: u64,
     pub mounts: Vec<Mount>,
+}
+
+impl Setup {
+    /// What must not reach a log: the values of its env and the content of its files.
+    pub fn secrets(&self) -> Vec<String> {
+        let env = self.env.iter().filter_map(|e| Some(e.split_once('=')?.1.to_string()));
+        env.chain(self.mounts.iter().filter(|m| m.r#type == "bind").filter_map(|m| std::fs::read_to_string(&m.source).ok())).collect()
+    }
 }
 
 pub fn setup(id: &str) -> Result<Setup> {
@@ -512,17 +537,34 @@ pub struct Listed {
     /// Unix seconds.
     #[serde(default)]
     pub created: i64,
+    #[serde(default)]
+    pub ports: Option<Vec<Port>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct Port {
+    /// On the server.
+    pub public_port: Option<u16>,
 }
 
 impl Listed {
     pub fn label(&self, key: &str) -> Option<&str> {
         self.labels.as_ref()?.get(key).map(String::as_str)
     }
+    /// Whether the server gives it one of these ports.
+    pub fn publishes(&self, ports: &[u16]) -> bool {
+        self.ports.iter().flatten().any(|p| p.public_port.is_some_and(|p| ports.contains(&p)))
+    }
     pub fn made_by_us(&self) -> bool {
         self.label(MANAGED).is_some() && self.label(APP).is_some_and(|app| self.name().strip_prefix("temuku-").is_some_and(|n| n.strip_prefix(app).is_some_and(|n| n.starts_with('-'))))
     }
     pub fn name(&self) -> &str {
         self.names.iter().flatten().next().map_or("", |n| n.trim_start_matches('/'))
+    }
+    /// Also while it is stopped.
+    pub fn on(&self, network: &str) -> bool {
+        self.network_settings.as_ref().and_then(|s| s.networks.as_ref()).is_some_and(|n| n.contains_key(network))
     }
     /// On that network, while Docker knows one.
     pub fn address(&self, network: &str) -> Option<String> {
@@ -711,6 +753,83 @@ pub fn exec_output(name: &str, cmd: &[String], stdin: bool, silence: Duration) -
     Ok(Output { id, frames: Frames { from: answer.body, left: 0, kind: 1, stderr: Some(Vec::new()) } })
 }
 
+// ---- networks
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Net {
+    name: String,
+    driver: String,
+    labels: Option<BTreeMap<String, String>>,
+}
+
+impl Net {
+    fn ours(&self) -> bool {
+        self.driver == "bridge" && self.labels.as_ref().is_some_and(|l| l.get(MANAGED).is_some_and(|v| v == "true"))
+    }
+}
+
+/// Makes sure the network exists and is one that we made: on another one could be anybody.
+pub fn network(name: &str) -> Result<()> {
+    let wanted = Net { name: name.into(), driver: "bridge".into(), labels: Some(BTreeMap::from([(MANAGED.into(), "true".into())])) };
+    match get::<Net>(&format!("/networks/{name}")) {
+        Err(e) if e.missing() => send("POST", "/networks/create", Some(bytes(&wanted)?), QUICK).map(drop),
+        Ok(found) if !found.ours() => Err(Error::Refused { status: 409, message: format!("the network {name} exists and was not made by Temuku") }),
+        found => found.map(drop),
+    }
+}
+
+/// The names of the networks that we made.
+pub fn networks() -> Result<Vec<String>> {
+    // {"label":["temuku.managed=true"]}
+    let all: Vec<Net> = get("/networks?filters=%7B%22label%22%3A%5B%22temuku.managed%3Dtrue%22%5D%7D")?;
+    Ok(all.into_iter().filter(Net::ours).map(|n| n.name).collect())
+}
+
+/// Also while the container runs, which notices nothing. Fine when it is on the network already, or when one of the two is
+/// gone by now.
+pub fn connect(network: &str, container: &str, aliases: &[String]) -> Result<()> {
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Connect<'a> {
+        container: &'a str,
+        endpoint_config: Config<'a>,
+    }
+    #[derive(Serialize)]
+    #[serde(rename_all = "PascalCase")]
+    struct Config<'a> {
+        aliases: &'a [String],
+        /// Below that of the network it was made on. Without it Docker sends what leaves the server through the network whose
+        /// name comes first, which cuts the open connections of the proxy. A Docker before 28 does not know it.
+        gw_priority: i32,
+    }
+    let body = bytes(&Connect { container, endpoint_config: Config { aliases, gw_priority: -1 } })?;
+    match send("POST", &format!("/networks/{network}/connect"), Some(body), QUICK) {
+        Err(e) if gone(&e) || e.to_string().contains("already exists in network") => Ok(()),
+        other => other.map(drop),
+    }
+}
+
+/// The network or the container, or it is on its way out.
+fn gone(e: &Error) -> bool {
+    e.missing() || e.to_string().contains("marked for removal")
+}
+
+pub fn disconnect(network: &str, container: &str) -> Result<()> {
+    match send("POST", &format!("/networks/{network}/disconnect"), Some(bytes(&BTreeMap::from([("Container", container)]))?), QUICK) {
+        Err(e) if gone(&e) => Ok(()),
+        other => other.map(drop),
+    }
+}
+
+/// Docker refuses while a running container is on it.
+pub fn remove_network(name: &str) -> Result<()> {
+    match send("DELETE", &format!("/networks/{name}"), None, QUICK) {
+        Err(e) if e.missing() => Ok(()),
+        other => other.map(drop),
+    }
+}
+
 // ---- volumes
 
 /// Makes sure the volume exists and is one that we made: another one could hide a folder of the server.
@@ -757,7 +876,7 @@ pub fn remove_volumes(app: &str) -> Result<usize> {
     let wanted = BTreeMap::from([(APP.to_string(), app.to_string()), (MANAGED.to_string(), "true".to_string())]);
     // As `volume` checks it: one with other labels or options could hide a folder of the server.
     let ours = found.volumes.unwrap_or_default().into_iter().filter(|v| {
-        v.name.strip_prefix(&format!("temuku-{app}-")).is_some_and(check::name) && v.labels.as_ref() == Some(&wanted) && v.driver == "local" && v.options.as_ref().is_none_or(|o| o.is_empty())
+        v.name.strip_prefix(&format!("temuku-{app}-")).is_some_and(|n| check::name(n.split_once(BEFORE).map_or(n, |(name, _)| name))) && v.labels.as_ref() == Some(&wanted) && v.driver == "local" && v.options.as_ref().is_none_or(|o| o.is_empty())
     });
     let mut removed = 0;
     for v in ours {
@@ -768,6 +887,71 @@ pub fn remove_volumes(app: &str) -> Result<usize> {
         removed += 1;
     }
     Ok(removed)
+}
+
+/// In the name of a volume that keeps what a restore replaced: `temuku-APP-data-before-20261230031500`.
+pub const BEFORE: &str = "-before-";
+
+pub fn remove_volume(name: &str) -> Result<()> {
+    match send("DELETE", &format!("/volumes/{name}"), None, Duration::from_secs(60)) {
+        Err(e) if e.missing() => Ok(()),
+        other => other.map(drop),
+    }
+}
+
+/// Freezes every process of a container where it is, and lets them go on.
+pub fn pause(id: &str) -> Result<()> {
+    send("POST", &format!("/containers/{id}/pause"), None, QUICK).map(drop)
+}
+
+pub fn unpause(id: &str) -> Result<()> {
+    send("POST", &format!("/containers/{id}/unpause"), None, QUICK).map(drop)
+}
+
+/// A folder of a container as a tar with owners and modes, also of one that was never started. Docker ends it like a whole
+/// one when it breaks off, so the reader has to look for the end of the tar. Docker locks the container meanwhile.
+pub fn pack(id: &str, path: &str, silence: Duration) -> Result<impl Read> {
+    Ok(open("GET", &format!("/containers/{id}/archive?path={path}"), "", None, silence)?.body)
+}
+
+/// Unpacks the tar that `write` gives into a folder of a container, with its owners and modes. Docker does that shut into
+/// the files of the container. When `write` fails the tar never ends, so Docker refuses it, and the error is that of `write`.
+pub fn unpack(id: &str, path: &str, limit: Duration, write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>) -> Result<()> {
+    let mut s = dial()?;
+    s.set_read_timeout(Some(limit))?;
+    s.set_write_timeout(Some(limit))?;
+    write!(s, "PUT /v1.44/containers/{id}/archive?path={path} HTTP/1.1\r\nHost: docker\r\nContent-Type: application/x-tar\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+    let mut to = std::io::BufWriter::with_capacity(64 << 10, Chunks { to: &s, broke: false });
+    let written = write(&mut to).and_then(|()| to.flush());
+    // Docker may refuse it before it took all of it, and then its answer says why.
+    let refused = to.get_ref().broke;
+    // Without what is left in the buffer: that would be another chunk.
+    drop(to.into_parts());
+    match written {
+        Err(e) if !refused => return Err(Error::Stopped(e.to_string())),
+        Err(_) => {}
+        Ok(()) => s.write_all(b"0\r\n\r\n")?,
+    }
+    answered(s).map(drop)
+}
+
+/// A body whose length nobody knows yet, in pieces.
+struct Chunks<'a> {
+    to: &'a UnixStream,
+    broke: bool,
+}
+
+impl Write for Chunks<'_> {
+    /// Never empty from a BufWriter: that would be the end of the body.
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let sent = write!(self.to, "{:x}\r\n", buf.len()).and_then(|()| self.to.write_all(buf)).and_then(|()| self.to.write_all(b"\r\n"));
+        self.broke |= sent.is_err();
+        sent.map(|()| buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 // ---- logs
@@ -781,6 +965,17 @@ pub fn logs(name: &str, tail: u32, follow: bool) -> Result<(impl Read, UnixStrea
         handle.set_read_timeout(None)?;
     }
     Ok((Frames { from: answer.body, left: 0, kind: 1, stderr: None }, handle))
+}
+
+/// What a container wrote from a moment on, in Unix nanoseconds, and what it writes from now on, as Docker sends it: with
+/// its headers, and its time before each piece. Returns what came with the answer already, and the rest without waiting.
+pub fn follow(id: &str, from: i64) -> Result<(Vec<u8>, UnixStream)> {
+    let path = format!("/containers/{id}/logs?stdout=1&stderr=1&follow=1&timestamps=1&since={}.{:09}", from / 1_000_000_000, from % 1_000_000_000);
+    let body = open("GET", &path, "", None, QUICK)?.body;
+    let early = body.buffer().to_vec();
+    let stream = body.into_inner();
+    stream.set_nonblocking(true)?;
+    Ok((early, stream))
 }
 
 /// Takes out the 8 byte headers that Docker puts between the pieces of stdout and stderr.

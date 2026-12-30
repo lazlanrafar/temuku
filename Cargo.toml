@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/link", "crates/age", "crates/agent", "crates/deployer", "crates/hub"]
+members = ["crates/proto", "crates/link", "crates/age", "crates/s3", "crates/agent", "crates/deployer", "crates/hub"]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/lazlanrafar/temuku"
@@ -12,6 +12,7 @@ repository = "https://github.com/lazlanrafar/temuku"
 temuku-proto = { path = "crates/proto" }
 temuku-link = { path = "crates/link" }
 temuku-age = { path = "crates/age" }
+temuku-s3 = { path = "crates/s3" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 flate2 = "1"

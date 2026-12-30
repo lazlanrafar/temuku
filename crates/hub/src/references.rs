@@ -102,6 +102,11 @@ pub fn alone(text: &str) -> Option<&str> {
     matches!(tokens(text)[..], [(_, Token::Ref { .. })]).then_some(text)
 }
 
+/// Whether the text is references and nothing between them, so that it holds no secret.
+pub fn only(text: &str) -> bool {
+    !text.is_empty() && tokens(text).iter().all(|(_, token)| matches!(token, Token::Ref { .. }))
+}
+
 /// The same text with other names of services, where `new` gives one for a service as it is written.
 pub fn rename(text: &str, new: impl Fn(&str) -> Option<String>) -> String {
     let renamed = |(raw, token): (&str, Token)| match token {
@@ -323,6 +328,8 @@ mod tests {
         let found: Vec<_> = used(&env).iter().map(|u| (u.key.clone(), format!("{}.{}", u.service, u.target), u.alone)).collect();
         assert_eq!(found, [("A".into(), "db.URL".into(), true), ("B".into(), "db.URL".into(), false), ("B".into(), "shared.K".into(), false)]);
         assert_eq!((alone("${db.URL}"), alone(" ${db.URL}"), alone("$${db.URL}"), alone("secret")), (Some("${db.URL}"), None, None, None));
+        let known = ["${db.URL}", "${db.URL}${infra.pg.KEY}", "", "${db.URL} ", "a${db.URL}", "$${db.URL}", "${HOME}", "secret"];
+        assert_eq!(known.map(only), [true, true, false, false, false, false, false, false]);
         let pg = |service: &str| (service == "db").then(|| "pg".to_string());
         assert_eq!(rename("$${db.A} ${db.A}${dbx.A} ${HOME} ${db.B} ${x.db.C}", pg), "$${db.A} ${pg.A}${dbx.A} ${HOME} ${pg.B} ${x.db.C}");
         let env = BTreeMap::from([("A".to_string(), "${infra.pg.URL}${shared.K}".to_string())]);

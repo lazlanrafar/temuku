@@ -14,7 +14,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use temuku_proto::{deploy::check, Report};
+use temuku_proto::{deploy::{check, Network}, Report};
 
 const MAX_PROJECTS: i64 = 50;
 const MAX_SERVICES: i64 = 50;
@@ -30,6 +30,8 @@ pub struct Project {
     pub name: String,
     /// Its services can be used by the other projects of its server.
     pub shared: bool,
+    /// Its apps have a Docker network of their own.
+    pub isolated: bool,
     env_keys: Vec<String>,
     refs: Vec<Used>,
 }
@@ -42,11 +44,11 @@ pub fn find(conn: &Connection, user: &User, id: &str) -> Result<Project, ApiErro
 
 fn list(conn: &Connection, viewer: Option<&str>, id: Option<&str>) -> rusqlite::Result<Vec<Project>> {
     conn.prepare_cached(
-        "SELECT id, server_id, name, shared, env_keys, refs FROM projects
+        "SELECT id, server_id, name, shared, env_keys, refs, isolated FROM projects
          WHERE (?1 IS NULL OR server_id IN (SELECT server_id FROM visible WHERE user_id = ?1)) AND (?2 IS NULL OR id = ?2) ORDER BY name, rowid",
     )?
     .query_map([viewer, id], |r| {
-        Ok(Project { id: r.get(0)?, server_id: r.get(1)?, name: r.get(2)?, shared: r.get(3)?, env_keys: deploy::parsed(r, 4)?, refs: deploy::parsed(r, 5)? })
+        Ok(Project { id: r.get(0)?, server_id: r.get(1)?, name: r.get(2)?, shared: r.get(3)?, env_keys: deploy::parsed(r, 4)?, refs: deploy::parsed(r, 5)?, isolated: r.get(6)? })
     })?
     .collect()
 }
@@ -73,7 +75,7 @@ pub fn create(conn: &Connection, server: &str, name: &str) -> Result<String, Api
     if count >= MAX_PROJECTS {
         return Err(ApiError::conflict("too_many_projects", "A server can have at most 50 projects."));
     }
-    conn.prepare_cached("INSERT INTO projects (server_id, name) VALUES (?, ?) RETURNING id")?.query_row(params![server, name], |r| r.get(0)).map_err(title_taken)
+    conn.prepare_cached("INSERT INTO projects (server_id, name, isolated) VALUES (?, ?, 1) RETURNING id")?.query_row(params![server, name], |r| r.get(0)).map_err(title_taken)
 }
 
 /// A shared project takes its name along into the references of the other projects.
@@ -94,6 +96,28 @@ pub fn set_shared(conn: &Connection, project: &Project, shared: bool) -> Result<
     }
     conn.execute("UPDATE projects SET shared = ? WHERE id = ?", params![shared, project.id])?;
     Ok(())
+}
+
+/// The network that a deploy of an app gets now. None while its project is not isolated. Its guests are also those that were
+/// never deployed: the deployer lets them join once they are.
+pub fn network(conn: &Connection, row: &Row) -> rusqlite::Result<Option<Network>> {
+    let (shared, isolated): (bool, bool) = conn.prepare_cached("SELECT shared, isolated FROM projects WHERE id = ?")?.query_row([&row.project_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if !isolated {
+        return Ok(None);
+    }
+    let guests = conn
+        .prepare_cached(
+            "SELECT a.slug FROM deploy_apps a JOIN services s ON s.id = a.id JOIN projects p ON p.id = s.project_id
+             WHERE a.server_id = ?1 AND a.id <> ?2 AND (p.id = ?3 OR p.shared) ORDER BY a.slug",
+        )?
+        .query_map([&row.server_id, &row.id, &row.project_id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(Some(Network { name: row.project_id.clone(), shared, guests }))
+}
+
+/// Takes effect with the next deploy of each app, so a running project moves over one app at a time.
+pub fn set_isolated(conn: &Connection, project: &str, isolated: bool) -> rusqlite::Result<()> {
+    conn.execute("UPDATE projects SET isolated = ? WHERE id = ?", params![isolated, project]).map(drop)
 }
 
 pub fn delete(conn: &Connection, project: &Project) -> Result<(), ApiError> {
@@ -140,11 +164,6 @@ pub fn changed_all(app: &App, conn: &Connection, server: &str, project: &str) ->
 
 fn event(server: &str, project: &str) -> String {
     json!({ "server_id": server, "project_id": project }).to_string()
-}
-
-/// One for every project the viewer may see, for a browser that missed events.
-pub fn events(conn: &Connection, viewer: Option<&str>) -> rusqlite::Result<Vec<String>> {
-    Ok(list(conn, viewer, None)?.iter().map(|p| event(&p.server_id, &p.id)).collect())
 }
 
 // ---- services
@@ -600,6 +619,17 @@ fn changes(app: &App, conn: &Connection, row: &Row, loaded: &Loaded) -> Result<V
     let Some(old) = deploy::stored(app, conn, current)? else { return Ok(Vec::new()) };
     let mut all = settings((Some(&old.source.image), Some(&old.source.tag), &old.source.config), (Some(&row.image), row.tag.as_deref(), &row.config));
 
+    // Who joins it is left out: that changes with every new app.
+    let on = |network: &Option<Network>| match network {
+        None => "shared by all projects",
+        Some(n) if n.shared => "its own, joins every project",
+        Some(_) => "its own",
+    };
+    let (before, after) = (on(&old.spec.network), on(&network(conn, row)?));
+    if before != after {
+        all.push(Change::new("network".into(), Some(before.into()), Some(after.into()), true, true));
+    }
+
     let empty = BTreeMap::new();
     let env = loaded.scope.get(&row.name).map_or(&empty, |vars| &vars.env);
     let resolved = references::resolve(&loaded.scope, &row.name);
@@ -852,7 +882,7 @@ fn external_row(r: &rusqlite::Row) -> rusqlite::Result<ExternalRow> {
     })
 }
 
-fn externals(conn: &Connection, now: i64, project: &str) -> rusqlite::Result<Vec<ExternalRow>> {
+pub fn externals(conn: &Connection, now: i64, project: &str) -> rusqlite::Result<Vec<ExternalRow>> {
     conn.prepare_cached(&format!("{EXTERNALS} WHERE s.project_id = ?2 ORDER BY s.name"))?.query_map(params![now, project], external_row)?.collect()
 }
 
@@ -917,6 +947,7 @@ pub struct Summary {
     server_id: String,
     name: String,
     is_shared: bool,
+    isolated: bool,
     services: Vec<Tile>,
     pending: usize,
     last_deploy: Option<i64>,
@@ -945,7 +976,7 @@ pub fn summaries(app: &App, user: &User) -> Result<Vec<Summary>, ApiError> {
             .prepare_cached("SELECT max(d.created_at) FROM deploys d JOIN services s ON s.id = d.app_id WHERE s.project_id = ?")?
             .query_row([&project.id], |r| r.get(0))?;
         let (id, server_id) = (project.id, project.server_id);
-        all.push(Summary { id, server_id, name: project.name, is_shared: project.shared, services, pending, last_deploy });
+        all.push(Summary { id, server_id, name: project.name, is_shared: project.shared, isolated: project.isolated, services, pending, last_deploy });
     }
     Ok(all)
 }
@@ -957,6 +988,7 @@ pub struct View {
     name: String,
     /// Whether the other projects of the server may use its services. `shared` holds its shared variables.
     is_shared: bool,
+    isolated: bool,
     shared: Option<Shared>,
     apps: Vec<DeployApp>,
     externals: Vec<External>,
@@ -984,6 +1016,7 @@ fn view(conn: &Connection, now: i64, project: Project, admin: bool) -> Result<Vi
         server_id: project.server_id,
         name: project.name,
         is_shared: project.shared,
+        isolated: project.isolated,
         shared: admin.then(|| Shared { refs: names.refs(&project.refs), keys: project.env_keys }),
         linked: names.linked(apps.iter().flat_map(|a| &a.uses).chain(externals.iter().flat_map(|e| &e.uses))),
         apps,

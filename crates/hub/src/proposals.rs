@@ -1,4 +1,4 @@
-//! Changes that an agent asks for and an admin decides about. The contract is docs/mcp.md.
+//! Changes that an agent asks for and an admin decides about. The contract is docs/features/mcp.md.
 //! A proposal is checked by making the change and taking it back, so no check exists twice.
 use crate::{
     api::{ApiError, Body},
@@ -303,12 +303,6 @@ fn publish(app: &App, conn: &Connection, id: &str) -> Result<(), ApiError> {
 fn event(conn: &Connection, id: &str) -> rusqlite::Result<String> {
     let open: i64 = conn.prepare_cached("SELECT count(*) FROM proposals WHERE status = 'open'")?.query_row([], |r| r.get(0))?;
     Ok(json!({ "id": id, "open": open }).to_string())
-}
-
-/// For a browser that missed events.
-pub fn latest(conn: &Connection) -> rusqlite::Result<Option<String>> {
-    let last: Option<String> = conn.query_row("SELECT id FROM proposals ORDER BY created_at DESC, rowid DESC LIMIT 1", [], |r| r.get(0)).optional()?;
-    last.map(|id| event(conn, &id)).transpose()
 }
 
 // ---- routes, all for admins

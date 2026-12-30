@@ -93,16 +93,20 @@ pub fn follow(ws: &mut Socket, tcp: &TcpStream, d: &Arc<Deployer>) -> End {
 fn talk(ws: &mut Socket, tcp: &TcpStream, d: &Arc<Deployer>) -> Result<(), End> {
     let (out, mut streams) = (&d.hub.0, Streams::default());
     let say = |ws: &mut Socket, text: String| ws.send(Message::text(text)).map_err(lost);
+    // Until this hub asks for it: an older one would end the connection.
+    d.traffic.store(false, SeqCst);
     lock(&out.queue).clear();
     let hello = serde_json::to_string(&d.hello()).map_err(lost)?;
     say(ws, hello)?;
     eprintln!("connected to the hub");
     let (mut heard, mut looked, mut known) = (Instant::now(), Instant::now(), None);
     loop {
-        if out.look.swap(false, SeqCst) || looked.elapsed() >= LOOK {
+        let woken = out.look.swap(false, SeqCst);
+        if woken || looked.elapsed() >= LOOK {
             looked = Instant::now();
             let apps = d.apps();
-            if known.as_ref() != Some(&apps) {
+            // After a job also when nothing is new: the hub takes an app for well once its job worked.
+            if woken || known.as_ref() != Some(&apps) {
                 say(ws, serde_json::to_string(&FromDeployer::Apps { apps: apps.clone() }).map_err(lost)?)?;
                 known = Some(apps);
             }
@@ -141,6 +145,10 @@ fn take(d: &Arc<Deployer>, streams: &mut Streams, text: &str) {
         Ok(ToDeployer::Backup { ask, app, backup }) => d.backup(ask, app, backup),
         Ok(ToDeployer::Restore { ask, app, restore }) => d.restore(ask, app, restore),
         Ok(ToDeployer::CheckDomains { app }) => d.check_domains(&app),
+        Ok(ToDeployer::Watch { traffic }) => d.traffic.store(traffic, SeqCst),
+        Ok(ToDeployer::FindLogs { ask, app, find }) => d.find_logs(ask, app, find),
+        Ok(ToDeployer::Archive { ask, app, archive }) => d.archive(ask, app, archive),
+        Ok(ToDeployer::RestoreVolume { ask, app, volume, restore }) => d.restore_volume(ask, app, volume, restore),
         // Without the reason of the parser, which can hold a value.
         Err(_) => {
             eprintln!("the hub sent a message that this version does not know");

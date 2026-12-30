@@ -19,7 +19,7 @@ The name comes from Bali, where a *temuku* divides irrigation water across rice 
 - Visual project canvas for container apps, managed Postgres and Redis, and variable references between services.
 - Automatic HTTPS through Traefik (reusing an existing Traefik instance if present), health-checked cutovers, and instant rollbacks from local images.
 - GitHub Actions deploys with per-image tokens, scheduled cron jobs, and encrypted environment variables and config files.
-- Daily backups of managed Postgres and the hub's own data, encrypted with age to a private GitHub repository. Postgres backups get a weekly restore test.
+- Backups of managed Postgres and Redis, app volumes and the hub's own data every 6 hours (or 1, 12 or 24), encrypted with age to a private GitHub repository, with an optional second copy in a [locked S3 bucket](docs/guides/backup-bucket.md). Databases and volumes get a weekly restore test.
 - On-demand Docker cleanup that previews what will be removed and how much space it frees.
 
 ### Access and AI agents
@@ -68,7 +68,7 @@ curl -fsSL https://github.com/lazlanrafar/temuku/releases/latest/download/instal
 
 ### Reverse proxy and first login
 
-Both Docker Compose and native installs listen on `127.0.0.1:8090`. Put an HTTPS proxy in front and do not expose port `8090` directly, since the hub relies on the proxy to enforce request timeouts. A minimal Caddy config:
+Both Docker Compose and native installs listen on `127.0.0.1:8090`. Put an HTTPS proxy in front and do not expose port `8090` directly: the hub speaks no TLS itself. A minimal Caddy config:
 
 ```
 temuku.example.com {
@@ -76,6 +76,8 @@ temuku.example.com {
 	reverse_proxy 127.0.0.1:8090
 }
 ```
+
+With an `https://` address the hub expects the proxy and takes the address of a visitor from its `X-Forwarded-For`. Set `TEMUKU_BEHIND_PROXY=1` if you use a proxy with an `http://` address, or `0` if the hub has no proxy. Without a proxy anybody could write that header.
 
 Open your URL and create the first admin account using the setup code. Until a user exists, the hub prints the code on startup and stores it in `setup-code` inside its data directory:
 
@@ -97,7 +99,7 @@ Supports Ubuntu and Debian on `amd64` and `arm64`. Docker is optional.
 3. Configure domains, ports, health checks, and database variable references. Edits stay pending until you apply them, and every deploy snapshots its config for rollback.
 4. For CI, generate a deploy token scoped to one image and call the hub from GitHub Actions after pushing a tag.
 
-The deployer talks directly to the Docker socket API without shelling out, and only modifies resources it created. See [docs/deployer.md](docs/deployer.md) and [docs/projects.md](docs/projects.md) for details.
+The deployer talks directly to the Docker socket API without shelling out, and only modifies resources it created. See [docs/architecture/deployer.md](docs/architecture/deployer.md) and [docs/features/projects.md](docs/features/projects.md) for details.
 
 ## Users
 
@@ -122,7 +124,7 @@ Connections start as read-only on your chosen servers. Admins can also grant:
 
 Agents never see raw environment values or file contents, and you can revoke any connection immediately.
 
-Log redaction catches most secrets, though [some formats cannot be matched](docs/mcp.md#values-in-logs). Because application logs can contain prompt injection text, Temuku wraps untrusted output in random delimiters, and you should only grant `deploy` to agents whose actions you review.
+Log redaction catches most secrets, though [some formats cannot be matched](docs/features/mcp.md#values-in-logs). Because application logs can contain prompt injection text, Temuku wraps untrusted output in random delimiters, and you should only grant `deploy` to agents whose actions you review.
 
 ## Alerts
 
@@ -132,13 +134,15 @@ Temuku sends one notification when an alert opens and another when it resolves. 
 
 Labeled project apps are watched automatically after running for 30 minutes. An alert fires if a watched app disappears for 5 minutes, avoiding noise during normal deploys. Toggle watching per app, container, or service under **Apps and processes**.
 
+Apps that Temuku deploys are also checked every 30 seconds while they run. An alert opens when one fails its health check or keeps restarting for 2 minutes. Temuku only tells you; it does not restart or roll back.
+
 ### Maintenance
 
 Mute a single server or all servers during maintenance. Alerts are still logged; any alert still open when the mute expires is sent then.
 
 ### Webhooks (Discord, Slack, and custom)
 
-Paste a webhook URL under **Hub settings**. Discord and Slack URLs are formatted automatically; other URLs receive JSON ([format](docs/contract.md#rules)).
+Paste a webhook URL under **Hub settings**. Discord and Slack URLs are formatted automatically; other URLs receive JSON ([format](docs/architecture/contract.md#rules)).
 
 ### Telegram
 
@@ -149,7 +153,7 @@ Paste a webhook URL under **Hub settings**. Discord and Slack URLs are formatted
 
 ### Dead-man's switch
 
-If the hub's own host goes down, it cannot send alerts. Add a check at a service like Healthchecks.io and enter its ping URL under **Hub settings**.
+If the hub's own host goes down, it cannot send alerts. Add a check at a service like Healthchecks.io and enter its ping URL under **Hub settings**. Enter the final address: the hub does not follow redirects.
 
 ## Update and remove
 
@@ -161,6 +165,11 @@ If the hub's own host goes down, it cannot send alerts. Add a check at a service
 
 ### Upgrade notes
 
+- `1.5` encrypts the secrets of two-step login with `temuku.key`. Without that file, two-step login no longer works (a passkey or `reset-password` still does).
+- `1.5` backs up apps with volumes and Redis by itself, every 6 hours from 03:00 UTC, once a backup repository is connected and the deployer is updated. An app with volumes stands still while they are read, usually for less than a second and never longer than 2 minutes. Turn its backups off first if it cannot stand that.
+- `1.5` cannot be undone by starting an older image. To go back, restore the copy of `temuku.db` and `temuku.key` that you made before the update.
+- `1.5` no longer follows redirects of the ping URL. If yours answers with one (for example from `http` to `https`), save the address it leads to.
+- `1.5` takes the address of a visitor from `X-Forwarded-For` only behind a proxy. If your proxy serves the hub at an `http://` address, set `TEMUKU_BEHIND_PROXY=1`.
 - Upgrading from `0.7` or older to `1.0` over HTTPS renames the session cookie, so everyone signs in again once.
 - Upgrading from `0.3` or older renames the initial account to `admin` (same password). You can rename it under **Account**.
 - Always update the hub before updating agents. The hub flags outdated agents, and you can update them with:
@@ -171,19 +180,35 @@ curl -fsSL https://temuku.example.com/install.sh | sudo sh
 
 ### Backing up hub data
 
-Once you connect a repository under **Hub settings > Backups**, the hub backs up its own data every day after 03:00 UTC. It uploads `temuku.db` and `temuku.key`, both encrypted, and keeps the newest 14 days that worked. Details are in [docs/deployer.md](docs/deployer.md#hub-data).
+Once you connect a repository under **Hub settings > Backups**, the hub backs up its own data every 6 hours from 03:00 UTC, and to the [bucket of the second copy](docs/guides/backup-bucket.md) when you set one. It uploads `temuku.db` and `temuku.key`, both encrypted, and keeps the newest 14 days that worked. Details are in [docs/architecture/deployer.md](docs/architecture/deployer.md#hub-data).
 
 **Download the private key on the same page now and keep it offline.** Only that key opens the backups. The hub's own copy is lost together with the hub, and Temuku cannot recover it.
 
-The daily copy can be a day old. Also stop the hub and back up your data volume or `/var/lib/temuku` before upgrading, since older hub versions cannot read newer database schemas.
+The newest copy can be 6 hours old. Also stop the hub and back up your data volume or `/var/lib/temuku` before upgrading, since older hub versions cannot read newer database schemas.
 
-If you deploy apps, include `temuku.key` alongside the database. Environment variables and files are encrypted with this key; without it they cannot be recovered, and the hub will never regenerate it. Anyone with both files can decrypt all secrets, so store backups securely. To store the key separately (for example, on a mounted secret), set `TEMUKU_KEY_FILE`.
+Include `temuku.key` alongside the database. Environment variables, files, tokens of the hub settings, and two-step login secrets are encrypted with this key; without it they cannot be recovered, and the hub will never regenerate it. Anyone with both files can decrypt all secrets, so store backups securely. To store the key separately (for example, on another volume), set `TEMUKU_KEY_FILE`.
+
+### Change the key of the stored values
+
+Do this when somebody may have seen `temuku.key`. It works while the hub runs and takes a few seconds. Something you save at that very moment can fail once; save it again:
+
+```sh
+docker exec CONTAINER /temuku-hub rotate-key
+sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub rotate-key
+```
+
+If you set `TEMUKU_KEY_FILE` on a native install, add it to that command too.
+
+- Every stored value is encrypted again with a new key, in one step. If it is cut off at any point, the hub starts and reads everything; run it again.
+- The old key is overwritten and not kept. Backups of the hub from before still need the old key, and each of them holds its own: always restore `temuku.db` and `temuku.key` of the same backup. The next daily backup has the new key. If you copy the data folder yourself, make a new copy now.
+- The new key protects what the hub stores from now on. Whoever had the old key and a copy of the database knows the values in it, so change those too: tokens, passwords, and environment variables.
+- The hub must be able to replace the file. A key on a read-only or single-file mount is refused and nothing changes.
 
 ### Restore the hub on a new server
 
 You need [age](https://github.com/FiloSottile/age), access to the backup repository, and the private key you downloaded (`temuku-backup-key.txt`).
 
-1. In the backup repository, open the newest `backup/KEY8/hub/YYYY-MM-DD` release that has both files. Download `temuku.db.age` and `temuku.key.age`. If names contain a time (`temuku.HHMMSS.db.age`), take two files with the same time.
+1. In the backup repository, or in the [bucket](docs/guides/backup-bucket.md#restore-from-the-bucket-by-hand), open the newest `backup/KEY8/hub/YYYY-MM-DD` release that has both files. Download `temuku.db.age` and `temuku.key.age`. If names contain a time (`temuku.HHMMSS.db.age`), take two files with the same time.
 2. Decrypt both:
 
    ```sh
@@ -213,7 +238,7 @@ You need [age](https://github.com/FiloSottile/age), access to the backup reposit
 5. Point DNS and your HTTPS proxy to the new server, then start the hub (`docker compose up -d`, `docker start CONTAINER`, or `sudo systemctl start temuku-hub`). Agents and deployers reconnect with the tokens they have.
 6. Sign in, check your servers and projects, then delete the decrypted `temuku.db` and `temuku.key` from the folder you worked in.
 
-This restores the hub only. For app databases, see [Restore and weekly tests](docs/deployer.md#restore-and-weekly-tests).
+This restores the hub only. For app databases, see [Restore and weekly tests](docs/architecture/deployer.md#restore-and-weekly-tests).
 
 ## Forgot the password
 
@@ -234,13 +259,16 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 - **Backups**: The hub uploads its database and key file only encrypted. Whoever has the downloaded private key and access to the repository can open every stored secret, so keep that key offline.
 - **Cookies and transport**: Over HTTPS, login cookies use the `__Host-` prefix (blocking sibling subdomain injection) and the hub sends HSTS.
 - **Release provenance**: Installers verify SHA-256 checksums for download integrity. Since v1.3.4 releases are built on the maintainer's computer, without signed provenance. Releases up to v1.3.3 were built by GitHub Actions; verify those with `gh attestation verify FILE --repo lazlanrafar/temuku`.
-- **Login rate limiting**: Failed logins are capped, with a separate bucket for browsers that signed in before so brute-force attacks cannot lock you out. From a new browser, restart the hub to reset counters.
+- **Login rate limiting**: Failed logins are capped, with a separate count for browsers that signed in before, so brute-force attacks cannot lock you out. Those browsers, open sessions and passkeys also never wait behind strangers. From a new browser, restart the hub to reset counters.
+- **Audit log**: Admins can read who logged in (and from which address), and who changed users, groups, settings, servers, tokens, passkeys, two-step login, and AI connections. It never holds a value or the name typed for a failed login, and is kept for 90 days.
+- **Stolen deployer token**: You get a message when a deployer connects from another public address or machine than before, or when two programs use its token. If it was not you, make a new install command and change the secrets of its apps.
+- **Outgoing calls**: The hub never calls link-local or cloud metadata addresses, whatever URL an admin saves. Private and loopback addresses are allowed, for receivers you host yourself.
 
 ## Develop
 
-Run `scripts/check.sh` before pushing to lint, test, and build everything (requires Rust, bun, and Docker).
+Run `scripts/check.sh` before pushing to lint, test, and build everything (requires Rust, bun, and Docker). It also fails on a known vulnerability in a Rust or web dependency (`scripts/audit.sh`, needs the network). Set `SKIP_AUDIT=1` to work offline. An accepted advisory goes into `scripts/audit-ignore.txt` with a reason and a last day.
 
-- **Web app (`web/`)**: Run `bun install`, start mock data with `PORT=8099 bun mock.ts`, and run `bun run dev` in a second terminal. API reference: [docs/contract.md](docs/contract.md).
+- **Web app (`web/`)**: Run `bun install`, start mock data with `PORT=8099 bun mock.ts`, and run `bun run dev` in a second terminal. API reference: [docs/architecture/contract.md](docs/architecture/contract.md).
 - **Docs site (`site/`)**: Run `bun install` then `bun run dev`. Guide pages sync from this `README.md`, Reference pages sync from `docs/`, and landing copy lives in `site/src/content/i18n/en.json`.
 
 MIT licensed.

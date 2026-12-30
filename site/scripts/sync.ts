@@ -1,6 +1,8 @@
 // README.md and docs/ stay the only source of the docs: this turns them into pages before every dev and build.
-// The README is split at its `##` headings into the Guide, each file of docs/ is one Reference page.
+// The README is split at its `##` headings into the Guide, each file in a folder of docs/ is one Reference page.
+// The folder is left out of its address, so file names are unique in docs/.
 import { cpSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { basename } from 'node:path'
 
 const repo = new URL('../../', import.meta.url)
 const out = new URL('../src/content/docs/', import.meta.url)
@@ -159,7 +161,8 @@ export function link(target: string, from: string, pages: Map<string, string>): 
   if (!path) return from === 'README.md' && anchor && pages.has(anchor) ? `/guide/${pages.get(anchor)}/` : hash
   const full = new URL(path, new URL(from, 'file:///')).pathname.slice(1)
   if (full.startsWith('docs/images/')) return `/images/${full.slice('docs/images/'.length)}`
-  if (/^docs\/[^/]+\.md$/.test(full)) return `/reference/${full.slice(5, -3)}/${hash}`
+  const reference = full.match(/^docs\/[^/]+\/([^/]+)\.md$/)
+  if (reference) return `/reference/${reference[1]}/${hash}`
   if (full === 'README.md') return anchor && pages.has(anchor) ? `/guide/${pages.get(anchor)}/` : '/'
   return GITHUB + full + hash
 }
@@ -190,14 +193,16 @@ if (import.meta.main) {
     writeFileSync(new URL(`guide/${key}.md`, out), page(meta?.title ?? rawTitle, meta?.description, i + 1, links(body, 'README.md')))
   })
 
-  const docs = readdirSync(new URL('docs/', repo)).filter((f) => f.endsWith('.md')).sort()
+  const docs = readdirSync(new URL('docs/', repo), { recursive: true, encoding: 'utf8' })
+    .filter((f) => /^[^/]+\/[^/]+\.md$/.test(f))
+    .sort()
   docs.forEach((file, i) => {
     const text = readFileSync(new URL(`docs/${file}`, repo), 'utf8')
     const [first, ...rest] = text.split('\n')
     const rawTitle = first!.replace(/^#\s+/, '').replace(/ contract$/, '')
-    const key = file.slice(0, -3)
+    const key = basename(file, '.md')
     const meta = pageMeta[key]
-    writeFileSync(new URL(`reference/${file}`, out), page(meta?.title ?? rawTitle, meta?.description, i + 1, links(rest.join('\n'), `docs/${file}`)))
+    writeFileSync(new URL(`reference/${key}.md`, out), page(meta?.title ?? rawTitle, meta?.description, i + 1, links(rest.join('\n'), `docs/${file}`)))
   })
   cpSync(new URL('docs/images/', repo), new URL('../public/images/', import.meta.url), { recursive: true })
   console.log(`sync: ${readmeSections.length + 1} guide pages, ${docs.length} reference pages`)

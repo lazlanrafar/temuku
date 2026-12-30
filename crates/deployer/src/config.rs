@@ -2,6 +2,8 @@
 use std::{env, path::PathBuf};
 use temuku_proto::deploy::check;
 
+pub const STATE: &str = "/var/lib/temuku-deployer";
+
 #[derive(Clone)]
 pub struct Config {
     pub hub: String,
@@ -10,12 +12,16 @@ pub struct Config {
     /// The folder Traefik watches, and the Docker network it shares with the apps.
     pub routes: PathBuf,
     pub network: String,
+    /// The container of Traefik. Empty: the one on that network which publishes the ports of `proxy`.
+    pub traefik: String,
     pub cert_resolver: String,
     pub wildcard_resolver: String,
     /// The first one is for http when there are two.
     pub entrypoints: Vec<String>,
     /// Where those entrypoints answer on this server, in any order.
     pub proxy: Vec<Proxy>,
+    /// Address and path of the Prometheus metrics of the proxy, when it has them.
+    pub metrics: Option<(String, String)>,
     pub state: PathBuf,
     /// `TEMUKU_CLEANUP=weekly`.
     pub weekly_cleanup: bool,
@@ -60,17 +66,24 @@ impl Config {
                 valid.then(|| Proxy { tls: scheme == "https", address: address.into() }).ok_or(format!("TEMUKU_PROXY: {url} must look like http://127.0.0.1:80"))
             })
             .collect::<Result<_, _>>()?;
+        let metrics = Some(var("TEMUKU_METRICS")).filter(|v| !v.is_empty()).map(|url| {
+            let (address, path) = url.strip_prefix("http://").and_then(|u| u.split_once('/')).unwrap_or_default();
+            let valid = address.rsplit_once(':').is_some_and(|(h, p)| word(h) && !h.is_empty() && p.parse::<u16>().is_ok()) && path.split('/').all(word);
+            valid.then(|| (address.to_string(), format!("/{path}"))).ok_or("TEMUKU_METRICS must look like http://127.0.0.1:8082/metrics, or be empty.")
+        });
         let config = Self {
+            metrics: metrics.transpose()?,
             hub: temuku_link::check_hub(&var("TEMUKU_HUB"), var("TEMUKU_ALLOW_HTTP") == "1")?,
             token,
             images,
             routes: var("TEMUKU_ROUTES").into(),
             network: var("TEMUKU_NETWORK"),
+            traefik: var("TEMUKU_TRAEFIK"),
             cert_resolver: var("TEMUKU_CERT_RESOLVER"),
             wildcard_resolver: var("TEMUKU_WILDCARD_RESOLVER"),
             entrypoints: list(&or("TEMUKU_ENTRYPOINTS", "http,https")),
             proxy,
-            state: or("TEMUKU_STATE", "/var/lib/temuku-deployer").into(),
+            state: or("TEMUKU_STATE", STATE).into(),
             weekly_cleanup: match var("TEMUKU_CLEANUP").as_str() {
                 "weekly" => true,
                 "" | "off" => false,
@@ -83,9 +96,9 @@ impl Config {
         if config.network.is_empty() || ["host", "none", "bridge", "default"].contains(&config.network.as_str()) {
             return Err("TEMUKU_NETWORK must be the Docker network that Traefik shares with the apps.".into());
         }
-        let words = [&config.network, &config.cert_resolver, &config.wildcard_resolver].into_iter().chain(&config.entrypoints);
+        let words = [&config.network, &config.traefik, &config.cert_resolver, &config.wildcard_resolver].into_iter().chain(&config.entrypoints);
         if let Some(bad) = words.into_iter().find(|w| !word(w)) {
-            return Err(format!("{bad} is not a valid name of a network, resolver or entrypoint."));
+            return Err(format!("{bad} is not a valid name of a network, container, resolver or entrypoint."));
         }
         if !(1..=2).contains(&config.entrypoints.len()) {
             return Err("TEMUKU_ENTRYPOINTS must name one entrypoint, or the one for http and the one for https.".into());
@@ -110,6 +123,8 @@ pub mod tests {
         assert_eq!(config(&[]).map(|c| c.images).unwrap(), ["ghcr.io/acme/*", "r.test/a"]);
         assert!(config(&[("TEMUKU_IMAGES", "")]).unwrap().images.is_empty());
         assert!(config(&[("TEMUKU_CLEANUP", "weekly")]).unwrap().weekly_cleanup && !config(&[]).unwrap().weekly_cleanup);
+        assert_eq!(config(&[("TEMUKU_METRICS", "http://127.0.0.1:8082/metrics")]).unwrap().metrics, Some(("127.0.0.1:8082".into(), "/metrics".into())));
+        assert_eq!(config(&[]).unwrap().metrics, None);
         for (key, bad) in [
             ("TEMUKU_TOKEN", ""),
             ("TEMUKU_HUB", "http://hub.example.com"),
@@ -123,11 +138,15 @@ pub mod tests {
             ("TEMUKU_NETWORK", "host"),
             ("TEMUKU_NETWORK", ""),
             ("TEMUKU_NETWORK", "container:x"),
+            ("TEMUKU_TRAEFIK", "../x"),
             ("TEMUKU_CERT_RESOLVER", "a`b"),
             ("TEMUKU_ENTRYPOINTS", "a,b,c"),
             ("TEMUKU_PROXY", "ftp://127.0.0.1:80"),
             ("TEMUKU_PROXY", "http://127.0.0.1"),
             ("TEMUKU_CLEANUP", "daily"),
+            ("TEMUKU_METRICS", "127.0.0.1:8082/metrics"),
+            ("TEMUKU_METRICS", "http://127.0.0.1/metrics"),
+            ("TEMUKU_METRICS", "http://127.0.0.1:8082/a b"),
         ] {
             assert!(config(&[(key, bad)]).is_err(), "{key}={bad}");
         }

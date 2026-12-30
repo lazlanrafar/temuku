@@ -176,7 +176,7 @@
       </label>
       {#if kind === 'app'}
         <ServiceAppFields bind:draft part="basic" />
-        <p class="text-muted-ink text-xs">Nothing runs yet. Add its variables next, then deploy.</p>
+        <p class="text-muted-ink text-xs">It gets 512 MB of memory, which its settings can change. Nothing runs yet: add its variables next, then deploy.</p>
       {:else if kind === 'database'}
         <p class="text-muted-ink text-xs">Temuku makes its password and settings. Nothing runs yet: apply the changes to start it.</p>
       {:else}

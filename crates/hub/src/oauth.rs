@@ -1,4 +1,4 @@
-//! Connections made through the browser, for clients that cannot hold a token. The contract is docs/oauth.md.
+//! Connections made through the browser, for clients that cannot hold a token. The contract is docs/architecture/oauth.md.
 //! Strangers may call most of this: it writes nothing for them and keeps nothing of them except a bounded count.
 use crate::{
     api::{with_body, ApiError, Body},
@@ -380,7 +380,7 @@ pub async fn token(State(app): State<Shared>, req: Request) -> Response {
     if let Err(e) = hub(&app) {
         return e.into_response();
     }
-    let from = auth::caller_ip(req.headers(), req.extensions());
+    let from = auth::caller_ip(&app, req.headers(), req.extensions());
     let form = form(req).await;
     let done = app.blocking(move |app| Ok(answer(app, from, form))).await.unwrap_or_else(|e| Err(failed(e)));
     match done {
@@ -439,7 +439,7 @@ fn exchange(app: &App, code: Code) -> Result<Value, ApiError> {
     let mut new = code.new;
     // Rights that the person lost in between.
     new.rights.retain(|right| admin || *right == Right::Read);
-    let user = User { id: code.user, admin, session: [0; 32], connection: None };
+    let user = User { id: code.user, admin, session: [0; 32], connection: None, address: None };
     let id = connections::add(&tx, &user, &new, "", Some(&code.client), now)?;
     let tokens = issue(&tx, &id, &code.client_id, &auth::random_hex(16), now)?;
     tx.commit()?;
@@ -492,7 +492,7 @@ fn refresh(app: &App, token: &str, client_id: &str) -> Result<Value, Refused> {
     let done = if !newest {
         // One of two holders stole it, and nobody can tell which one asks.
         let why = "an old token of it came back, so somebody may have stolen it. Connect again only if you know why";
-        connections::end(&tx, &id, "Temuku", why, true, now).map_err(ApiError::from).map(Err)
+        connections::end(&tx, &id, "Temuku", None, why, true, now).map_err(ApiError::from).map(Err)
     } else if !same_client {
         return Err(grant("This refresh token belongs to another client_id."));
     } else {

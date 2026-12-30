@@ -1026,7 +1026,7 @@ checksum = "38e2e59f9899319b8392d162b49e5c1aa92bea310f46378de43eba6e47f5aebb"
 
 [[package]]
 name = "temuku-age"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "aws-lc-rs",
  "data-encoding",
@@ -1035,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "temuku-agent"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "flate2",
  "libc",
@@ -1049,9 +1049,10 @@ dependencies = [
 
 [[package]]
 name = "temuku-deployer"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "data-encoding",
+ "flate2",
  "libc",
  "rustls",
  "serde",
@@ -1059,12 +1060,13 @@ dependencies = [
  "temuku-age",
  "temuku-link",
  "temuku-proto",
+ "temuku-s3",
  "tungstenite",
 ]
 
 [[package]]
 name = "temuku-hub"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "argon2",
  "aws-lc-rs",
@@ -1074,6 +1076,9 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "hmac",
+ "hyper",
+ "hyper-util",
+ "libc",
  "rusqlite",
  "rust-embed",
  "serde",
@@ -1081,7 +1086,9 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "temuku-age",
+ "temuku-link",
  "temuku-proto",
+ "temuku-s3",
  "tokio",
  "tower",
  "tungstenite",
@@ -1090,7 +1097,7 @@ dependencies = [
 
 [[package]]
 name = "temuku-link"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "rustls",
  "tungstenite",
@@ -1099,10 +1106,21 @@ dependencies = [
 
 [[package]]
 name = "temuku-proto"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "serde",
  "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "temuku-s3"
+version = "1.5.0"
+dependencies = [
+ "aws-lc-rs",
+ "data-encoding",
+ "temuku-link",
+ "temuku-proto",
  "zeroize",
 ]
 

@@ -1,7 +1,7 @@
 //! The live channel: every agent keeps one WebSocket open. While somebody looks at Temuku the hub asks for
 //! "fast" and the agent sends a sample every second. Nothing here is stored: history and alerts come from
 //! the normal reports over https, so they do not depend on this channel.
-use crate::{api, api::ApiError, lock, monitor, App, Shared};
+use crate::{api, api::ApiError, auth::User, lock, monitor, App, Shared};
 use axum::{
     extract::{
         ws::{rejection::WebSocketUpgradeRejection, Message, WebSocket, WebSocketUpgrade},
@@ -62,22 +62,38 @@ struct Live<'a> {
     report: Option<&'a Report>,
 }
 
+/// Of one login. Only the tabs that somebody looks at have one, and those that broke stay for some minutes.
+const MAX_STREAMS: usize = 20;
+/// Of one user, on all their computers.
+const MAX_USER_STREAMS: usize = 60;
+
 /// One open event stream, with the server whose page it shows. Agents are fast while at least one exists.
-pub struct Viewer(Shared, Option<String>);
+pub struct Viewer(Shared, Option<String>, (String, [u8; 32]));
 
 impl Viewer {
-    pub fn new(app: &Shared, chosen: Option<String>) -> Self {
+    pub fn new(app: &Shared, user: &User, chosen: Option<String>) -> Result<Self, ApiError> {
+        let who = (user.id.clone(), user.session);
+        let mut streams = lock(&app.streams);
+        if streams.iter().filter(|s| s.1 == who.1).count() >= MAX_STREAMS || streams.iter().filter(|s| s.0 == who.0).count() >= MAX_USER_STREAMS {
+            return Err(ApiError::new(StatusCode::TOO_MANY_REQUESTS, "too_many_streams", "Temuku is open in too many tabs. Close some and reload the page."));
+        }
+        streams.push(who.clone());
+        drop(streams);
         app.viewers.send_modify(|n| *n += 1);
         if let Some(id) = &chosen {
             *lock(&app.chosen).entry(id.clone()).or_default() += 1;
         }
-        Self(app.clone(), chosen)
+        Ok(Self(app.clone(), chosen, who))
     }
 }
 
 impl Drop for Viewer {
     fn drop(&mut self) {
         self.0.viewers.send_modify(|n| *n -= 1);
+        let mut streams = lock(&self.0.streams);
+        let own = streams.iter().position(|s| *s == self.2);
+        own.map(|n| streams.swap_remove(n));
+        drop(streams);
         if let Some(id) = &self.1 {
             let mut chosen = lock(&self.0.chosen);
             match chosen.get_mut(id) {

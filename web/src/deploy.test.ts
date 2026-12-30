@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { allowed, changes, DEFAULTS, dnsRecords, fromDraft, loginCommand, merge, setting, steps, toDraft, tooBig, widened, withEvent, workflow, rebase } from './deploy'
+import { allowed, backupKind, burstOf, changes, DEFAULTS, dnsRecords, fromDraft, loginCommand, merge, setting, steps, toDraft, tooBig, widened, withEvent, workflow, rebase } from './deploy'
 import { formatEnv, parseEnv, parseJson } from './dotenv'
 import type { Deploy, DeployApp } from './types'
 
@@ -80,6 +80,25 @@ test('commands are one argument per line, and retries only go with on failure', 
     pre_deploy: ['rake', ' db:migrate '], command: [], restart: { policy: 'never' },
   })
   expect(fromDraft({ ...toDraft(DEFAULTS), restart: 'on_failure' }).restart).toEqual({ policy: 'on_failure', retries: 3 })
+})
+
+test('a rate limit needs only its average', () => {
+  const before = { ...DEFAULTS, rate_limit: { average: 50, burst: 80 } }
+  const draft = toDraft(before)
+  expect([draft.rate, draft.burst]).toEqual([50, 80])
+  expect(changes(before, fromDraft(draft))).toEqual({})
+  expect(changes(before, fromDraft({ ...draft, rate: null }))).toEqual({ rate_limit: null })
+  expect(fromDraft({ ...toDraft(DEFAULTS), rate: 30 }).rate_limit).toEqual({ average: 30, burst: 60 })
+  expect(burstOf(10_000)).toBe(20_000)
+})
+
+test('a backup names what each file is', () => {
+  const of = (managed: 'postgres' | 'redis' | null, asset?: string, database = 'x') => backupKind({ database, bytes: 1, asset }, { managed })
+  expect(of('postgres', 'shop.dump.age')).toBe('database')
+  expect(of('postgres', 'globals.dump.age', 'globals')).toBe('database')
+  expect([of('postgres', 'globals.sql.age'), of('postgres', 'globals.031500.sql.age')]).toEqual(['roles', 'roles'])
+  expect([of('redis', 'dump.rdb.age'), of('redis')]).toEqual(['redis', 'redis'])
+  expect([of(null, 'data.031500.tar.gz.age'), of(null)]).toEqual(['volume', 'volume'])
 })
 
 test('scheduled jobs keep their arguments, and empty rows go', () => {

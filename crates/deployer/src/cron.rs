@@ -30,7 +30,7 @@ const MAX_REPEATED: usize = 300;
 #[derive(Default)]
 pub struct Cron {
     /// App and job of every run that goes on.
-    running: Mutex<HashSet<(String, String)>>,
+    pub(crate) running: Mutex<HashSet<(String, String)>>,
     /// cron.json is changed by the scheduler and by the runs.
     book: Mutex<()>,
     wake: (Mutex<bool>, Condvar),
@@ -41,6 +41,11 @@ impl Cron {
     pub fn wake(&self) {
         *lock(&self.wake.0) = true;
         self.wake.1.notify_one();
+    }
+
+    /// Whether a job of the app runs, or is about to.
+    pub fn runs(&self, app: &str) -> bool {
+        lock(&self.running).iter().any(|(a, _)| a == app)
     }
 
     fn sleep(&self, time: Duration) {
@@ -138,7 +143,7 @@ impl Deployer {
     fn cron_start(self: &Arc<Self>, app: &str, version: &Version, job: &CronJob, minute: Option<i64>) {
         let (folder, started, key) = (self.folder(app), now(), (app.to_string(), job.name.clone()));
         let run = |outcome, log: &str| CronRun { app: app.into(), name: job.name.clone(), started, secs: 0, outcome, exit_code: None, log: log.into() };
-        let free = {
+        let (free, restoring) = {
             let _book = lock(&self.cron.book);
             let mut book = read(&folder);
             if let Some(m) = minute {
@@ -150,7 +155,13 @@ impl Deployer {
             let known = |name: &String| version.cron.iter().any(|j| j.name == *name);
             book.ran.retain(|name, _| known(name));
             book.last.retain(|name, _| known(name));
-            let free = lock(&self.cron.running).insert(key.clone());
+            let mut free = lock(&self.cron.running).insert(key.clone());
+            // Looked at after it was noted as running, as a restore does it the other way round: one of the two sees the other.
+            let restoring = crate::archive::restoring(&self.cfg.state, app);
+            if free && restoring {
+                lock(&self.cron.running).remove(&key);
+                free = false;
+            }
             if free {
                 book.going.insert(job.name.clone(), started);
             }
@@ -162,10 +173,11 @@ impl Deployer {
                 }
                 return;
             }
-            free
+            (free, restoring)
         };
         if !free {
-            return self.hub.send(&FromDeployer::Cron(run(CronOutcome::Skipped, "The run before was still going.")));
+            let why = if restoring { "A volume of the app was being restored." } else { "The run before was still going." };
+            return self.hub.send(&FromDeployer::Cron(run(CronOutcome::Skipped, why)));
         }
         self.hub.send(&FromDeployer::Cron(run(CronOutcome::Running, "")));
         let failed = run(CronOutcome::Failed, "");
@@ -194,12 +206,12 @@ impl Deployer {
             let gone = || docker::Error::Refused { status: 404, message: "the container of the app is gone, deploy it again".into() };
             let serving = docker::find(app, &version.job)?.ok_or_else(gone)?;
             let setup = docker::setup(&serving.id)?;
-            secrets = setup.env.iter().filter_map(|e| Some(e.split_once('=')?.1.to_string())).collect();
-            secrets.extend(setup.mounts.iter().filter(|m| m.r#type == "bind").filter_map(|m| fs::read_to_string(&m.source).ok()));
+            secrets = setup.secrets();
             remove_labelled(app, &label)?;
-            docker::create(&name, &self.cron_container(app, version, job, &label, setup))?;
+            self.make(&name, app, version, &self.cron_container(app, version, job, &label, setup))?;
             made = true;
             docker::start(&name)?;
+            self.logs.follow(app, &label);
             docker::wait(&name, limit)
         })();
         let (outcome, exit_code, why) = match ran {
@@ -321,9 +333,24 @@ mod tests {
         ]);
         app["Body"] = json!({ "Env": ["A=s3cret-value", "PATH=/bin"], "HostConfig": { "Memory": 64 << 20, "NanoCpus": 500_000_000, "Mounts": mounts } });
         fake.containers.lock().unwrap().push(app);
-        let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 5, single: false, domains: vec![], restart: Restart::Always, cron: jobs };
+        let version = Version { job: "1".into(), image: "ghcr.io/acme/shop".into(), tag: "v1".into(), digest: "sha256:1".into(), spec: 0, stop_secs: 5, single: false, domains: vec![], restart: Restart::Always, cron: jobs, network: None, health: None };
         Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version), ..Default::default() }).unwrap();
         fake
+    }
+
+    #[test]
+    fn no_run_starts_while_a_volume_is_restored() {
+        let fake = serving(vec![job("tick", &["true"], 60)]);
+        let note = fake.deployer.cfg.state.join("backup/restoring-shop");
+        fs::create_dir_all(note.parent().unwrap()).unwrap();
+        fs::write(&note, "{}").unwrap();
+        fake.deployer.cron_tick(100);
+        let runs = settled(&fake.deployer);
+        assert_eq!((runs.len(), runs[0].outcome, runs[0].log.as_str()), (1, CronOutcome::Skipped, "A volume of the app was being restored."));
+        assert_eq!(fake.containers.lock().unwrap().len(), 1);
+        fs::remove_file(note).unwrap();
+        fake.deployer.cron_tick(101);
+        assert_eq!(settled(&fake.deployer).last().map(|r| r.outcome), Some(CronOutcome::Ok));
     }
 
     fn settled(d: &Deployer) -> Vec<CronRun> {

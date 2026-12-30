@@ -9,8 +9,10 @@ repository.workspace = true
 temuku-link.workspace = true
 temuku-proto.workspace = true
 temuku-age.workspace = true
+temuku-s3.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+flate2.workspace = true
 libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 data-encoding = "2"

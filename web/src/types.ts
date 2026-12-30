@@ -1,4 +1,4 @@
-// Mirrors docs/contract.md and crates/proto. Times are unix seconds, sizes are bytes.
+// Mirrors docs/architecture/contract.md and crates/proto. Times are unix seconds, sizes are bytes.
 export type Disk = { mount: string; fs: string; total: number; used: number }
 export type Group = {
   kind: 'coolify' | 'container' | 'service'
@@ -26,7 +26,7 @@ export type Report = {
 }
 export type Thresholds = { cpu: number; mem: number; disk: number; offline_secs: number }
 export type Status = 'pending' | 'online' | 'offline'
-export type AlertKind = 'cpu' | 'mem' | 'disk' | 'disk_soon' | 'offline' | 'app' | 'cron' | 'backup' | 'domain'
+export type AlertKind = 'cpu' | 'mem' | 'disk' | 'disk_soon' | 'offline' | 'app' | 'cron' | 'backup' | 'domain' | 'health'
 export type ServerSummary = {
   id: string; name: string; status: Status; last_seen: number | null; created_at: number
   agent_version: string | null; outdated: boolean
@@ -77,6 +77,10 @@ export type BackupSettings = {
   // The newest finished backup of the hub itself; null when none finished yet. message says why it failed, worked_at when one last worked.
   hub: { at: number; ok: boolean; message: string; bytes: number; tag: string; worked_at: number | null } | null
 }
+/** The S3 bucket for the second copy. Its keys are never sent. error: why the last copy failed, '' when it worked. */
+export type BucketSettings = { set: boolean; endpoint: string; region: string; name: string; error: string; worked_at: number | null }
+/** GET /audit, newest first, 100 a page: pass the last id as before=. by: '' for a login that failed. */
+export type AuditEntry = { id: string; at: number; by: string; address: string; what: string }
 export type GithubRepository = { full_name: string; private: boolean }
 export type AlertEvent = {
   id: string; server_id: string; server_name: string; kind: AlertKind
@@ -96,7 +100,7 @@ export type Growth = {
 }
 export type ApiError = { error: { code: string; message: string } }
 
-// The deployer and its projects. Mirrors docs/deployer.md and docs/projects.md.
+// The deployer and its projects. Mirrors docs/architecture/deployer.md and docs/features/projects.md.
 export type DeployOverview = {
   deployer: { connected: boolean; version: string | null; outdated: boolean; last_seen: number | null; images: string[] } | null // images: only for admins
   apps: DeployApp[]
@@ -114,6 +118,7 @@ export type DeployApp = {
   id: string; server_id: string; name: string; image: string; domains: string[]
   status: 'new' | 'running' | 'failing' | 'stopped' | 'unknown'
   exit_code: number | null // how its container ended, while it is stopped
+  failing?: { why: string; since: number } | null // while the status is failing; older hubs and deployers do not say
   domain_states?: DomainState[] // what the deployer last saw of each domain; older hubs do not say
   runtime?: string | null // what the serving image runs (bun, node, python...), as the deployer read it; older deployers do not say
   current: Deploy | null // the good deploy that serves now
@@ -132,6 +137,8 @@ export type AppConfig = {
   refs: Ref[]; changes: Change[]
   port: number | null; domains: string[]; blocked_paths: string[]; health_path: string | null; health_secs: number
   noindex: boolean // every answer says X-Robots-Tag: noindex, nofollow, noarchive
+  maintenance: boolean // visitors get 503 while the app keeps running
+  rate_limit: { average: number; burst: number } | null // requests per second of one visitor address, and how many at once
   single: boolean; drain_secs: number; stop_secs: number; memory_mb: number | null; milli_cpus: number | null
   volumes: { name: string; path: string }[]; env_keys: string[]; file_paths: string[]
   pre_deploy: string[]; command: string[]; restart: Restart // commands are arguments, no shell
@@ -146,9 +153,10 @@ export type CronJob = { name: string; schedule: string; command: string[]; limit
 /** GET /deploy/apps/:id/cron, for each saved job. next: unix seconds. runs: newest first. */
 export type CronRuns = { name: string; next: number[]; runs: CronRun[] }
 export type CronRun = { started: number; secs: number; outcome: 'running' | 'ok' | 'failed' | 'time_limit' | 'skipped'; exit_code: number | null; log: string }
-/** GET /deploy/apps/:id/backups, for a Postgres that Temuku runs. Daily at 03:00 UTC; next: unix seconds while on. runs: newest first. */
+/** GET /deploy/apps/:id/backups, for a database that Temuku runs and for apps with volumes. Every `hours` hours; next: unix seconds while on. runs: newest first. */
 export type Backups = {
   available: boolean; repository: string | null; on: boolean; keep: number; next: number | null; runs: BackupRun[]
+  hours?: 1 | 6 | 12 | 24 // older hubs do not say: once a day
   test: BackupRun | null // the newest weekly test
   restored: RestoredDatabase[]
   targets: Record<string, string> // the database a restore of each one gets now
@@ -156,11 +164,18 @@ export type Backups = {
 /** kind test: the weekly restore of the newest backup into a temporary database. bytes: encrypted, of a backup. tables: of a test or restore that worked. */
 export type BackupRun = {
   id: string; kind: 'backup' | 'test' | 'restore'; started: number; ended: number | null; outcome: 'running' | 'ok' | 'failed'; message: string; tag: string; by: string | null
+  // A volume, the data of a Redis and the roles of a Postgres (globals) are entries too: see backupKind.
+  // copy_error: why the second copy, in the bucket, failed. The backup itself is good.
   // note: why a database was left out without failing (one Temuku did not make, or a test whose role is gone)
-  databases: { database: string; asset?: string; bytes: number; error?: string; owner?: string; tables?: number; restored?: string; asset_id?: number; sha256?: string; mark?: string; note?: string }[]
+  databases: { database: string; asset?: string; bytes: number; error?: string; copy_error?: string; owner?: string; tables?: number; restored?: string; asset_id?: number; sha256?: string; mark?: string; note?: string }[]
 }
 /** A database restored from a backup that no project uses. project: the one whose user owns it, which can use it. */
 export type RestoredDatabase = { id: string; database: string; project: string | null }
+/** GET /deploy/apps/:id/traffic. metrics: whether the proxy of its server reports requests. t: the start of the minute or hour. p50, p95: milliseconds. */
+export type Traffic = { metrics: boolean; points: TrafficPoint[] }
+export type TrafficPoint = { t: number; requests: number; client_errors: number; server_errors: number; p50: number | null; p95: number | null }
+/** GET /deploy/apps/:id/logs/history, newest first. at: unix milliseconds. */
+export type LogPage = { lines: { at: number; text: string }[]; more: boolean }
 /** What the settings form changes. Env, files and the token have their own routes. */
 export type AppSettings = Omit<AppConfig, 'env_keys' | 'file_paths' | 'pending' | 'token' | 'tag' | 'refs' | 'changes' | 'address'>
 export type NewApp = { name: string; image: string; tag?: string; x?: number; y?: number } & Partial<AppSettings>
@@ -178,16 +193,25 @@ export type ProjectSummary = {
   id: string; server_id: string; name: string; is_shared: boolean
   services: { id: string; name: string; icon: string; image?: string | null; runtime?: string | null; status: string }[]
   pending: number; last_deploy: number | null
+  isolated?: boolean
 }
 export type Project = {
   id: string; server_id: string; name: string
   /** The other projects of its server may use its services. `shared` holds its shared variables. */
   is_shared: boolean
+  /** Its apps have a network of their own. Older hubs do not say. */
+  isolated?: boolean
   shared: { keys: string[]; refs: Ref[] } | null // null for a viewer
   apps: DeployApp[]; externals: External[]
   /** The services of shared projects that it uses. */
   linked: Linked[]
 }
+/** A project without any secret. `value` only stands where it holds nothing but references. */
+export type ProjectFile = { temuku: 1; name: string; isolated?: boolean; shared: FileVar[]; services: FileService[] }
+export type FileVar = { key: string; value?: string }
+export type FileService = { name: string; kind: 'app' | 'postgres' | 'pgvector' | 'redis' | 'external' } & Record<string, unknown>
+/** The answer to an import. missing: what still needs a value, as SERVICE.KEY or SERVICE./path. */
+export type Imported = Project & { missing: string[] }
 export type Linked = { id: string; name: string; icon: ExternalIcon | 'app'; project_id: string; project: string }
 /** A database (Postgres) or a number (Redis) that a database of a shared project keeps for another project. project null: left over. */
 export type Tenant = { id: string; name: string | null; redis: number | null; project_id: string | null; project: string | null; ready: boolean }
@@ -200,14 +224,14 @@ export type External = {
   env_keys: string[]; refs: Ref[] // both empty for a viewer
 }
 
-/** What an AI agent may do through MCP. See docs/mcp.md. */
+/** What an AI agent may do through MCP. See docs/features/mcp.md. */
 export type Right = 'read' | 'logs' | 'deploy' | 'propose'
 export type Connection = {
   id: string; user: string; name: string; rights: Right[]; servers: string[] | null // null: all that the user sees
   created_at: number; expires_at: number; last_used: number | null; mine: boolean
   kind: 'token' | 'oauth'; client?: string | null // client: who connected through the browser, with its address. Foreign text
 }
-/** What the hub read from the request of an OAuth client. client is foreign text. See docs/oauth.md. */
+/** What the hub read from the request of an OAuth client. client is foreign text. See docs/architecture/oauth.md. */
 export type Consent = { client: string; address: string; asks: Right[]; loopback: boolean }
 /** open: the admin fills it in. before is null for env and files. */
 export type ProposalChange = Change & { open: boolean }

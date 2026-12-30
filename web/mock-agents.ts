@@ -1,4 +1,4 @@
-// Connections and proposals of mock.ts, see docs/mcp.md. There is no MCP server behind them.
+// Connections and proposals of mock.ts, see docs/features/mcp.md. There is no MCP server behind them.
 // Proposals: every status, values left open, references, a new domain, image, file and an opened path, and text that tries to fool people.
 // Saving any setting of "web" makes prp_web outdated. POST /api/mock/proposal makes a new one, as an agent would.
 // Consent: open /oauth/authorize?client=claude&state=a%20b (or client=evil, client=local). Anything else is refused. It redirects to /mock-client.
