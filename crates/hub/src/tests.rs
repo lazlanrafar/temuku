@@ -296,21 +296,24 @@ async fn strangers_cannot_lock_out_a_known_browser() {
 #[tokio::test]
 async fn totp() {
     let hub = Hub::ready().await;
+    // The clock stands, so that a slow computer does not run into the next step.
+    let t = now();
+    hub.clock(t);
     let secret = hub.json("POST", "/api/totp/start", Value::Null).await["secret"].as_str().unwrap().to_owned();
     let wrong = hub.call("POST", "/api/totp/enable", json!({ "code": "nope", "password": PASSWORD })).await;
     assert_eq!(wrong.status(), 400, "a 401 would log the browser out");
     // One step early, so the current and the next step stay free for the logins below.
-    let first = auth::current_code(&secret, -1);
+    let first = auth::current_code(&secret, -1, t);
     let stolen = hub.call("POST", "/api/totp/enable", json!({ "code": first, "password": "not the password" })).await;
     assert_eq!(code(stolen).await, "invalid_password", "an open session alone cannot turn it on");
     assert_eq!(hub.call("POST", "/api/totp/enable", json!({ "code": first, "password": PASSWORD })).await.status(), 204);
     assert_eq!(hub.json("GET", "/api/me", Value::Null).await["totp_enabled"], true);
     assert_eq!(code(hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await).await, "totp_required");
     assert_eq!(code(hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD, "code": first })).await).await, "invalid_code");
-    let current = json!({ "login": "admin", "password": PASSWORD, "code": auth::current_code(&secret, 0) });
+    let current = json!({ "login": "admin", "password": PASSWORD, "code": auth::current_code(&secret, 0, t) });
     assert_eq!(hub.call("POST", "/api/login", current.clone()).await.status(), 204);
     assert_eq!(code(hub.call("POST", "/api/login", current).await).await, "invalid_code", "a code works once");
-    let next = json!({ "password": PASSWORD, "code": auth::current_code(&secret, 1) });
+    let next = json!({ "password": PASSWORD, "code": auth::current_code(&secret, 1, t) });
     assert_eq!(hub.call("POST", "/api/totp/disable", next).await.status(), 204);
     assert_eq!(hub.call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD })).await.status(), 204);
 }
