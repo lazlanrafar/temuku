@@ -2,6 +2,7 @@
 //! The minute is in cron.json of the app before the run starts, so a restart never runs a minute twice. Minutes that
 //! passed while the deployer was down are not caught up.
 use crate::{
+    address::Addresses,
     docker::{self, Create, Mount, RestartPolicy},
     job::{certain, last_lines, lock, remove_labelled, Deployer},
     state::{self, Version},
@@ -208,9 +209,11 @@ impl Deployer {
             let setup = docker::setup(&serving.id)?;
             secrets = setup.secrets();
             remove_labelled(app, &label)?;
-            self.make(&name, app, version, &self.cron_container(app, version, job, &label, setup))?;
+            let seat = self.turn();
+            self.make(&seat, &name, app, version, self.cron_container(app, version, job, &label, setup), &Addresses::new())?;
             made = true;
             docker::start(&name)?;
+            drop(seat);
             self.logs.follow(app, &label);
             docker::wait(&name, limit)
         })();

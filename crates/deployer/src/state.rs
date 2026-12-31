@@ -1,4 +1,5 @@
 //! What the deployer knows about its apps, on disk before it is acted on. One folder per app.
+use crate::address::Addresses;
 use serde::{Deserialize, Serialize};
 use std::{
     fs::{self, File, OpenOptions},
@@ -26,6 +27,8 @@ pub struct State {
     pub images: Vec<(String, String)>,
     /// Domains that were seen to reach this server, so that they may ask for a certificate.
     pub reached: Vec<String>,
+    /// Where its container was last on each network, to get the same again after a stop.
+    pub addresses: Addresses,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

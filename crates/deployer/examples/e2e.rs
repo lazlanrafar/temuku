@@ -411,6 +411,16 @@ fn main() {
         }
         // Whether an app answers at HOST:PORT, asked from inside a container.
         Some("reach") => exit(i32::from(web::get(&env::args().nth(2).unwrap(), false, "x", "/health", ms(1000)).is_err())),
+        // A client that looks HOST:PORT up once and never again. Says when it got the answer CODE and when it got none.
+        Some("cached") => {
+            use std::net::ToSocketAddrs;
+            let arg = |n: usize| env::args().nth(n).unwrap();
+            let address = arg(2).to_socket_addrs().unwrap().next().unwrap().to_string();
+            loop {
+                println!("{}", web::get(&address, false, "x", "/", ms(1000)).map_or("none".into(), |code| if code.to_string() == arg(3) { "good".into() } else { format!("somebody else: {code}") }));
+                sleep(ms(100));
+            }
+        }
         Some("sleep") => {
             sleep(Duration::from_secs(3600));
             exit(0)
@@ -1038,6 +1048,112 @@ fn main() {
         t.good("infra-db", json!({ "do": "remove" }));
         until("no network is left", 20, || sh("docker network ls -q --filter name=^temuku-net-").is_empty());
         assert_eq!(nets("coolify-proxy"), ["coolify"]);
+
+        title("two shared services deployed at once keep their addresses");
+        let own = |app: &str, code: u16, stop: u32| {
+            let s = json_with(json_with(t.spec("v1", "x.test", code), "domains", json!([])), "stop_secs", json!(stop));
+            (app.to_string(), json_with(json_with(s, "single", json!(true)), "network", json!({ "name": "infra", "shared": true })))
+        };
+        let at = |app: &str| sh(&format!("docker inspect -f '{{{{range $n, $e := .NetworkSettings.Networks}}}}{{{{println $n $e.IPAddress}}}}{{{{end}}}}' {}", id(app)));
+        let services = [("infra-pg", 201), ("infra-redis", 202)];
+        // First as 1.5.0 made the networks, without a range, then as they are made now.
+        for old in [true, false] {
+            let all = ["infra", "c1", "c2"].map(|n| format!("temuku-net-{n}"));
+            if old {
+                for net in &all {
+                    sh(&format!("docker network create --label temuku.managed=true {net}"));
+                    // Somebody who was there first and left a hole below the services.
+                    sh(&format!("docker run -d --name hole-{net} --network {net} {REPO}:v1; docker run -d --name stays-{net} --network {net} {REPO}:v1"));
+                }
+            }
+            for (app, code) in services {
+                let (app, spec) = own(app, code, 1);
+                t.good(&app, spec);
+            }
+            for app in ["c1-api", "c2-api"] {
+                t.good(app, on(quiet(), &app[..2], json!(["infra-pg", "infra-redis"])));
+            }
+            // From now on every client keeps the address.
+            t.good("infra-pg", own("infra-pg", 201, 2).1);
+            t.good("infra-redis", own("infra-redis", 202, 2).1);
+            if old {
+                all.iter().for_each(|net| drop(sh(&format!("docker rm -f hole-{net}"))));
+            }
+            let clients: Vec<_> = ["c1-api", "c2-api"].into_iter().flat_map(|c| services.map(|(app, code)| (c, app, code))).map(|(c, app, code)| {
+                let log = format!("/tmp/cached-{c}-{app}");
+                (Command::new("docker").args(["exec", &id(c), "/e2e", "cached", &format!("{app}:8080"), &code.to_string()]).stdout(fs::File::create(&log).unwrap()).spawn().unwrap(), log)
+            }).collect();
+            let reached = |what: &str| {
+                sleep(ms(2500));
+                for (_, log) in &clients {
+                    let said = fs::read_to_string(log).unwrap();
+                    // A version that fails says 500 from the same address.
+                    assert!(!said.contains("somebody else: 2") && said.lines().rev().take(5).all(|l| l == "good") && said.lines().count() > 5, "{what}, {log}: {}", &said[said.len().saturating_sub(200)..]);
+                }
+            };
+            reached("before");
+            let before = services.map(|(app, _)| at(app));
+            println!("     {}: {before:?}", if old { "networks of 1.5.0" } else { "new networks" });
+            // On coolify too, for `shop`, which is of no isolated project.
+            assert!(before.iter().all(|b| b.lines().count() == 4));
+            for round in 3..6 {
+                let jobs = services.map(|(app, code)| (app, t.send(app, own(app, code, round).1)));
+                for (app, (job, from)) in jobs {
+                    let r = t.hub.result(from, &job, 120);
+                    assert!(r.ok && r.warnings.is_empty(), "{app}: {r:?}");
+                }
+                assert_eq!(services.map(|(app, _)| at(app)), before, "round {round}");
+                reached("deployed at once");
+            }
+            let never = |app: &str| json_with(json_with(own(app, 222, 9).1, "tag", json!("never")), "health_secs", json!(5));
+            let jobs = services.map(|(app, _)| t.send(app, never(app)));
+            jobs.iter().for_each(|(job, from)| assert!(!t.hub.result(*from, job, 120).ok));
+            assert_eq!(services.map(|(app, _)| at(app)), before, "the way back");
+            reached("the way back");
+            let jobs = services.map(|(app, _)| t.send(app, json!({ "do": "restart" })));
+            jobs.iter().for_each(|(job, from)| assert!(t.hub.result(*from, job, 120).ok));
+            assert_eq!(services.map(|(app, _)| at(app)), before, "restarted");
+            t.good("infra-pg", json!({ "do": "stop" }));
+            t.good("infra-pg", json!({ "do": "start" }));
+            assert_eq!(services.map(|(app, _)| at(app)), before, "stopped and started");
+            assert_eq!(sh("docker ps -aq --filter label=temuku.hold"), "", "nothing holds an address any more");
+            // The deployer dies in the middle, after the old version stopped.
+            let (job, from) = t.send("infra-pg", never("infra-pg"));
+            t.hub.wait("checking", from, 60, |m| (step_name(m)? == (job.clone(), "checking".into())).then_some(()));
+            t.kill();
+            t.revive();
+            assert!(!t.hub.result(from, &job, 120).ok);
+            assert_eq!(services.map(|(app, _)| at(app)), before, "the way back after a crash");
+            reached("after a crash");
+            if !old {
+                // By hand, and both at once in the other order.
+                sh("docker stop temuku-infra-pg-live temuku-infra-redis-live; docker start temuku-infra-redis-live temuku-infra-pg-live");
+                // On coolify Docker takes no fixed address.
+                let ours = |all: &[String; 2]| all.join("\n").lines().filter(|l| l.starts_with("temuku-net-")).map(String::from).collect::<Vec<_>>();
+                assert_eq!(ours(&services.map(|(app, _)| at(app))), ours(&before), "by hand");
+                reached("by hand");
+                // Somebody takes the address of an app that is stopped: it starts anyway, says so, and keeps the others.
+                let ip = before[0].lines().find_map(|l| l.strip_prefix("temuku-net-infra ")).unwrap();
+                t.good("infra-pg", json!({ "do": "stop" }));
+                sh(&format!("docker run -d --name thief --network temuku-net-infra --ip {ip} {REPO}:v1"));
+                let r = t.good("infra-pg", json!({ "do": "start" }));
+                println!("     says: {:?}", r.warnings);
+                assert!(r.warnings.len() == 1 && r.warnings[0].contains(ip) && r.warnings[0].contains("temuku-net-infra"));
+                let moved = at("infra-pg");
+                assert_eq!(moved.lines().filter(|l| l.starts_with("temuku-net-c") && before[0].contains(l)).count(), 2, "{moved}");
+                reached("beside a thief on another network");
+                sh("docker rm -f thief");
+                assert!(ask("c1-api", "infra-pg") && ask("infra-redis", "infra-pg"), "by name on every network");
+            }
+            clients.into_iter().for_each(|(mut c, _)| { let _ = c.kill(); let _ = c.wait(); });
+            if old {
+                all.iter().for_each(|net| drop(sh(&format!("docker rm -f stays-{net}"))));
+            }
+            for app in ["c1-api", "c2-api", "infra-pg", "infra-redis"] {
+                t.good(app, json!({ "do": "remove" }));
+            }
+            until("no network is left", 20, || sh("docker network ls -q --filter name=^temuku-net-").is_empty());
+        }
 
         title("kill -9 at every step of a move");
         for (name, single) in [("network", false), ("network-single", true)] {
@@ -1676,6 +1792,7 @@ fn archives(t: &Test, identity: &temuku_age::Identity, uploads: &Arc<Mutex<Vec<(
     let spec = json_with(json_with(t.spec("v1", "files.test", 201), "volumes", json!([{ "name": "data", "path": "/data" }])), "network", json!({ "name": "files1" }));
     t.good("files", spec);
     let nets = || sh("docker inspect -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' temuku-files-live");
+    let address = || sh("docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' temuku-files-live");
     assert_eq!((nets().as_str(), t.one("files", "files.test", &[201])), ("temuku-net-files1", 201));
     in_volume("temuku-files-data", "mkdir -p sub/deep; echo hello >a; echo \"two words\" >\"sub/b c\"; ln a hard; ln -s /etc/passwd link; ln -s ../../../x sub/up; mkfifo pipe; mkdir -p sub/$(printf %0120d 7)/$(printf %0120d 8); echo long >sub/$(printf %0120d 7)/$(printf %0120d 8)/f; chown 1234:55 a sub/deep; chmod 4640 a; chmod 700 sub/deep; chown 77:88 .; chmod 751 .");
     let first = content("temuku-files-data");
@@ -1719,7 +1836,7 @@ fn archives(t: &Test, identity: &temuku_age::Identity, uploads: &Arc<Mutex<Vec<(
     let started = || sh("docker inspect -f '{{.State.StartedAt}}' temuku-files-live");
     // Other content, which the restore replaces and keeps.
     in_volume("temuku-files-data", "rm -r a hard sub; echo new >only-now; chown 5:5 .");
-    let (second, since) = (content("temuku-files-data"), started());
+    let (second, since, was_at) = (content("temuku-files-data"), started(), address());
     assert_eq!(restored(6, true), (3, None), "the weekly test reads it and changes nothing");
     let cut = file.len() - 40;
     let mut broken = vec![];
@@ -1734,6 +1851,7 @@ fn archives(t: &Test, identity: &temuku_age::Identity, uploads: &Arc<Mutex<Vec<(
     assert_eq!(content("temuku-files-data"), first);
     let before = kept();
     assert_eq!(content(&before), second, "what was there is kept");
+    assert_eq!(address(), was_at, "clients that kept its address still reach it");
     assert_eq!(sh(&format!("docker volume inspect -f '{{{{json .Labels}}}}' {before}")), r#"{"temuku.app":"files","temuku.managed":"true"}"#);
     assert_eq!(t.one("files", "files.test", &[201]), 201);
     println!("     every owner, mode and link came back, and {before} keeps what was there");

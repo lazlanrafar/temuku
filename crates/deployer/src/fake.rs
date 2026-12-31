@@ -3,7 +3,7 @@ use crate::{config::tests::config, docker, job::Deployer, live::Outbox};
 use serde_json::{json, Value};
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufRead, BufReader, Read, Write},
     os::unix::net::UnixListener,
@@ -66,6 +66,8 @@ impl Fake {
         let (tar, unpacked) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
         let (volume, taken) = (tar.clone(), unpacked.clone());
         thread::spawn(move || {
+            // The networks that were made with a range.
+            let mut fixed = BTreeSet::new();
             for mut s in listener.incoming().flatten() {
                 let mut from = BufReader::new(s.try_clone().unwrap());
                 let (mut first, mut length, mut upgrade, mut chunked) = (String::new(), 0, false, false);
@@ -148,8 +150,8 @@ impl Fake {
                 }
                 let (code, answer) = match refused {
                     Some(why) => (500, json!({ "message": why })),
-                    None if asked.contains(" /networks") => network(&mut all.lock().unwrap(), &mut nets.lock().unwrap(), &asked, &body),
-                    None => answer(&mut all.lock().unwrap(), &mut stored.lock().unwrap(), &asked, &body),
+                    None if asked.contains(" /networks") => network(&mut all.lock().unwrap(), &mut nets.lock().unwrap(), &mut fixed, &asked, &body),
+                    None => answer(&mut all.lock().unwrap(), &mut stored.lock().unwrap(), &fixed, &asked, &body),
                 };
                 // A command that does not end: the answer starts, and its end never comes.
                 if code == 0 {
@@ -178,6 +180,13 @@ impl Fake {
         nets.into_iter().map(|(net, e)| (net, serde_json::from_value(e["Aliases"].clone()).unwrap_or_default())).collect()
     }
 
+    /// Its addresses on the networks that we made.
+    pub fn addresses(&self, name: &str) -> Vec<String> {
+        let all = self.containers.lock().unwrap();
+        let c = all.iter().find(|c| c["Names"][0] == format!("/{name}")).unwrap_or_else(|| panic!("no {name} in {all:?}"));
+        c["NetworkSettings"]["Networks"].as_object().unwrap().iter().filter(|(net, _)| net.starts_with("temuku-net-")).map(|(net, e)| format!("{net} {}", e["IPAddress"].as_str().unwrap().rsplit('.').next().unwrap())).collect()
+    }
+
     /// Name and state of the container of a job.
     pub fn find(&self, job: &str) -> Option<(String, String)> {
         let text = |v: &Value| v.as_str().unwrap().to_string();
@@ -192,7 +201,29 @@ impl Drop for Fake {
     }
 }
 
-fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, asked: &str, body: &[u8]) -> (u16, Value) {
+/// Of the network 10.0.N.0/24. Like Docker the lowest that is free, from 128 on where `fixed` says that its range was asked for.
+fn seated(all: &mut [Value], i: usize, fixed: &BTreeSet<String>) -> bool {
+    let nets: Vec<String> = all[i]["NetworkSettings"]["Networks"].as_object().into_iter().flatten().filter(|(n, e)| n.starts_with("temuku-net-") && (e["IPAddress"] == "" || all[i]["State"] != "running")).map(|(n, _)| n.clone()).collect();
+    for net in nets {
+        let used: Vec<Value> = all.iter().filter(|c| ["running", "paused"].contains(&c["State"].as_str().unwrap())).map(|c| c["NetworkSettings"]["Networks"][&net]["IPAddress"].clone()).collect();
+        let wish = &all[i]["NetworkSettings"]["Networks"][&net]["IPAMConfig"]["IPv4Address"];
+        let base = subnet(&net);
+        let address = match wish.is_string() {
+            true => Some(wish.clone()).filter(|w| !used.contains(w)),
+            false => (if fixed.contains(&net) { 128 } else { 2 }..255).map(|n| json!(format!("{base}.{n}"))).find(|a| !used.contains(a)),
+        };
+        // The addresses before it are free again, but Docker still shows them.
+        let Some(address) = address else { return false };
+        all[i]["NetworkSettings"]["Networks"][&net]["IPAddress"] = address;
+    }
+    true
+}
+
+pub fn subnet(net: &str) -> String {
+    format!("10.0.{}", net.bytes().fold(0u8, |n, b| n.wrapping_mul(31).wrapping_add(b)))
+}
+
+fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, fixed: &BTreeSet<String>, asked: &str, body: &[u8]) -> (u16, Value) {
     let (method, path) = asked.split_once(' ').unwrap();
     let (path, query) = path.split_once('?').unwrap_or((path, ""));
     let name = query.strip_prefix("name=").map(|n| format!("/{n}"));
@@ -219,7 +250,12 @@ fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, asked: &str, body: &[u8
             let labels = &body["Labels"];
             // Cmd and RestartPolicy only for the tests to look at: Docker does not list them.
             let (cmd, restart) = (&body["Cmd"], &body["HostConfig"]["RestartPolicy"]);
-            let nets: serde_json::Map<String, Value> = body["NetworkingConfig"]["EndpointsConfig"].as_object().into_iter().flatten().map(|(n, e)| (n.clone(), json!({ "IPAddress": "127.0.0.1", "Aliases": e["Aliases"] }))).collect();
+            let nets: serde_json::Map<String, Value> = body["NetworkingConfig"]["EndpointsConfig"].as_object().into_iter().flatten().map(|(n, e)| (n.clone(), endpoint(n, "127.0.0.1", e))).collect();
+            // A holder says its network only there.
+            let nets = match body["HostConfig"]["NetworkMode"].as_str().filter(|n| nets.is_empty() && *n != "none") {
+                Some(own) => [(own.to_string(), endpoint(own, "127.0.0.1", &json!({})))].into_iter().collect(),
+                None => nets,
+            };
             all.push(json!({ "Id": format!("id-{}", labels[docker::JOB].as_str().or(name.as_deref()).unwrap().trim_start_matches('/')), "Names": [name], "State": "created", "Status": "Created", "Labels": labels, "NetworkSettings": { "Networks": nets }, "Cmd": cmd, "RestartPolicy": restart, "Body": body }));
             return (201, Value::Null);
         }
@@ -237,8 +273,19 @@ fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, asked: &str, body: &[u8
     };
     match (method, &parts[2..]) {
         ("DELETE", []) => drop(all.remove(i)),
-        ("POST", ["start"]) => all[i]["State"] = json!("running"),
-        ("POST", ["stop"]) => all[i]["State"] = json!("exited"),
+        ("POST", ["start"]) => {
+            if !seated(all, i, fixed) {
+                return (403, json!({ "message": "failed to set up container networking: Address already in use" }));
+            }
+            all[i]["State"] = json!("running")
+        }
+        ("POST", ["stop" | "restart"]) => {
+            all[i]["State"] = json!("exited");
+            all[i]["NetworkSettings"]["Networks"].as_object_mut().into_iter().flatten().filter(|(net, _)| net.starts_with("temuku-net-")).for_each(|(_, e)| e["IPAddress"] = json!(""));
+            if parts[2] == "restart" && seated(all, i, fixed) {
+                all[i]["State"] = json!("running");
+            }
+        }
         ("POST", ["pause"]) => all[i]["State"] = json!("paused"),
         ("POST", ["unpause"]) if all[i]["State"] == "paused" => all[i]["State"] = json!("running"),
         ("PUT", ["archive"]) => return (200, Value::Null),
@@ -268,14 +315,24 @@ fn answer(all: &mut Vec<Value>, images: &mut Vec<Value>, asked: &str, body: &[u8
     (204, Value::Null)
 }
 
-/// Refuses like Docker: a second time on the same network, and a network with a running container that goes.
-fn network(all: &mut [Value], made: &mut Vec<String>, asked: &str, body: &[u8]) -> (u16, Value) {
+fn endpoint(net: &str, address: &str, asked: &Value) -> Value {
+    let address = if net.starts_with("temuku-net-") { "" } else { address };
+    json!({ "IPAddress": address, "Aliases": asked["Aliases"], "IPAMConfig": asked["IPAMConfig"], "GwPriority": asked["GwPriority"].as_i64().unwrap_or(0) })
+}
+
+/// Refuses like Docker: a second time on the same network, a fixed address on a network without a range, and a network with a
+/// running container that goes.
+fn network(all: &mut [Value], made: &mut Vec<String>, fixed: &mut BTreeSet<String>, asked: &str, body: &[u8]) -> (u16, Value) {
     let path = asked.split_once(' ').unwrap().1.split('?').next().unwrap();
     let parts: Vec<&str> = path.split('/').skip(2).collect();
     let body = serde_json::from_slice::<Value>(body).unwrap_or_default();
-    let shown = |name: &str| json!({ "Name": name, "Driver": "bridge", "Labels": if name == "temuku-net-foreign" { json!({}) } else { json!({ docker::MANAGED: "true" }) } });
+    let shown = |name: &str| json!({ "Name": name, "Driver": "bridge", "IPAM": { "Config": [{ "Subnet": format!("{}.0/24", subnet(name)), "Gateway": format!("{}.1", subnet(name)), "IPRange": if fixed.contains(name) { format!("{}.128/25", subnet(name)) } else { String::new() } }] }, "Labels": if name == "temuku-net-foreign" { json!({}) } else { json!({ docker::MANAGED: "true" }) } });
     if parts == ["create"] {
-        made.push(body["Name"].as_str().unwrap().into());
+        let name = body["Name"].as_str().unwrap();
+        if body["IPAM"]["Config"][0]["IPRange"].is_string() {
+            fixed.insert(name.into());
+        }
+        made.push(name.into());
         return (201, json!({}));
     }
     let Some(name) = parts.first() else { return (200, json!(made.iter().map(|n| shown(n)).collect::<Vec<_>>())) };
@@ -288,6 +345,7 @@ fn network(all: &mut [Value], made: &mut Vec<String>, asked: &str, body: &[u8]) 
         ([], true) if all.iter().any(|c| on(c) && c["State"] == "running") => (403, json!({ "message": format!("network {name} has active endpoints") })),
         ([], true) => {
             made.retain(|n| n != name);
+            fixed.remove(*name);
             (204, Value::Null)
         }
         ([], false) => (200, shown(name)),
@@ -295,7 +353,14 @@ fn network(all: &mut [Value], made: &mut Vec<String>, asked: &str, body: &[u8]) 
             None => (404, json!({ "message": "No such container" })),
             Some(i) if on(&all[i]) => (403, json!({ "message": format!("endpoint with name x already exists in network {name}") })),
             Some(i) => {
-                all[i]["NetworkSettings"]["Networks"][*name] = json!({ "IPAddress": "127.0.0.2", "Aliases": body["EndpointConfig"]["Aliases"] });
+                if body["EndpointConfig"]["IPAMConfig"].is_object() && !fixed.contains(*name) {
+                    return (400, json!({ "message": "user specified IP address is supported only when connecting to networks with user configured subnets" }));
+                }
+                all[i]["NetworkSettings"]["Networks"][*name] = endpoint(name, "127.0.0.2", &body["EndpointConfig"]);
+                if ["running", "paused"].contains(&all[i]["State"].as_str().unwrap()) && !seated(all, i, fixed) {
+                    all[i]["NetworkSettings"]["Networks"].as_object_mut().unwrap().remove(*name);
+                    return (403, json!({ "message": "Address already in use" }));
+                }
                 (200, Value::Null)
             }
         },

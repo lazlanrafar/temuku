@@ -1,14 +1,16 @@
 //! The Docker networks of isolated projects, `temuku-net-PROJECT`. The proxy is on each of them, and so are the services of
 //! shared projects; the apps of other projects never are. Docker is asked who is where, so nothing of that is stored.
 use crate::{
+    address::{self, Addresses, Seat},
     clean::every_state,
     config::Config,
-    docker::{self, Create, Listed},
+    docker::{self, Create, Endpoint, Listed},
     job::{lock, Deployer},
     state::{self, State, Version},
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::Ipv4Addr,
     sync::Arc,
     thread,
     time::Duration,
@@ -54,6 +56,11 @@ impl Deployer {
     pub fn watch_networks(self: &Arc<Self>) {
         let d = self.clone();
         let spawned = thread::Builder::new().name("networks".into()).spawn(move || {
+            let seat = d.turn();
+            if let Err(e) = address::drop_holders() {
+                eprintln!("what held the address of an app stays until the next deploy. {e}");
+            }
+            drop(seat);
             d.leave();
             let mut said = String::new();
             loop {
@@ -104,42 +111,51 @@ impl Deployer {
         let all = docker::list().map_err(|e| format!("The networks of the projects cannot be looked at. {e}."))?;
         let looked_at = |net: &&String| now.is_none_or(|now| now == *net);
         let mut failed = None;
-        let mut join = |net: &str, c: &Listed, aliases: &[String]| {
+        let mut join = |net: &str, c: &Listed, aliases: &[String], address: Option<Ipv4Addr>| {
             // One that is between two states is tried again in the next round.
             if c.on(net) || ["restarting", "removing", "dead"].contains(&c.state.as_str()) {
                 return;
             }
-            if let Err(e) = docker::connect(net, &c.id, aliases) {
+            let joined = docker::connect(net, &c.id, &Endpoint::joined(aliases, address));
+            if let Err(e) = joined.or_else(|e| if docker::in_use(&e) { docker::connect(net, &c.id, &Endpoint::joined(aliases, None)) } else { Err(e) }) {
                 failed.get_or_insert(format!("{} cannot join the network {net}. {e}.", c.name()));
             }
         };
         let proxy = self.proxy(&all);
         for net in nets.keys().filter(looked_at).filter(|net| **net != self.cfg.network) {
-            proxy.iter().for_each(|c| join(net, c, &[]));
+            proxy.iter().for_each(|c| join(net, c, &[], None));
         }
-        for (app, v) in states.iter().flat_map(|(app, s)| versions(s).map(move |v| (app, v))) {
+        for (app, s, v) in states.iter().flat_map(|(app, s)| versions(s).map(move |v| (app, s, v))) {
             let Some(c) = all.iter().find(|c| c.made_by_us() && c.label(docker::APP) == Some(app) && c.label(docker::JOB) == Some(&*v.job)) else { continue };
             for net in joins(&self.cfg, &nets, app, v, now).into_iter().filter(looked_at) {
-                join(net, c, std::slice::from_ref(app));
+                // Asked again for each, because the one before may have got the address.
+                let address = (v.single && !c.on(net)).then(|| address::fixed(docker::networks().ok()?.iter().find(|n| n.name == *net), &docker::list().ok()?, s.addresses.get(net))).flatten();
+                join(net, c, std::slice::from_ref(app), address);
             }
         }
         failed.map_or(Ok(!proxy.is_empty()), Err)
     }
 
-    /// Creates a container of a version on its own network and on those that it joins, all before it starts.
-    pub fn make(&self, name: &str, app: &str, version: &Version, container: &Create) -> docker::Result<()> {
-        let _one = lock(&self.networks);
+    /// Creates a container of a version on its own network and on those that it joins, all before it starts. One that never
+    /// runs beside another version gets fixed addresses where it can, those from before when there are any.
+    pub fn make(&self, _seat: &Seat, name: &str, app: &str, version: &Version, mut container: Create, addresses: &Addresses) -> docker::Result<()> {
         let states = self.states();
-        docker::create(name, container)?;
-        let aliases = container.networking_config.endpoints_config.values().next().map_or(&[][..], |e| &e.aliases);
-        joins(&self.cfg, &nets(&self.cfg, &states), &app.into(), version, None).into_iter().try_for_each(|net| docker::connect(net, name, aliases))
+        let nets = nets(&self.cfg, &states);
+        let aliases = container.networking_config.endpoints_config.values().next().map_or(vec![], |e| e.aliases.clone());
+        // A command that runs beside the app has no name and takes any address.
+        let known = if version.single && !aliases.is_empty() { Some((docker::networks()?, docker::list()?)) } else { None };
+        let address = |net: &str| known.as_ref().and_then(|(nets, all)| address::fixed(nets.iter().find(|n| n.name == net), all, addresses.get(net)));
+        let own = std::mem::take(&mut container.networking_config.endpoints_config);
+        container.networking_config.endpoints_config = own.into_iter().map(|(net, e)| { let at = address(&net); (net, e.at(at)) }).collect();
+        docker::create(name, &container)?;
+        joins(&self.cfg, &nets, &app.into(), version, None).into_iter().try_for_each(|net| docker::connect(net, name, &Endpoint::joined(&aliases, address(net))))
     }
 
     /// Removes the networks that no version is on any more. One with a container of somebody else stays as it is.
     pub fn leave(&self) {
         let _one = lock(&self.networks);
         let left = || {
-            let made = docker::networks()?;
+            let made: Vec<String> = docker::networks()?.into_iter().filter(|n| n.ours()).map(|n| n.name).collect();
             // Without the state of every app nobody knows whether one is still needed.
             let Some(states) = every_state(&self.cfg.state).filter(|_| !made.is_empty()) else { return Ok(()) };
             let nets = nets(&self.cfg, &states);
