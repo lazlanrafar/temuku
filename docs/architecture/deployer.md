@@ -78,7 +78,7 @@ An app without `network` in its spec runs on `TEMUKU_NETWORK`. An app of an [iso
 - **Addresses**: an app with a volume or `single` gets the same address on every network when it is deployed, rolled back, restarted, stopped and started, or has a volume restored (`crates/deployer/src/address.rs`). Clients that look a name up once, such as postgres.js and ioredis on Bun, keep working. If somebody else took the address, the app starts with another one and the job has a warning.
   - *Networks made since 1.5.1*: Docker gives out only the upper half of the range by itself, and such apps have a fixed address in the lower half. It also survives `docker restart`, a crash and a reboot of the server.
   - *Older networks and `TEMUKU_NETWORK`*: Docker refuses fixed addresses there and hands out the lowest free one. So the deployer holds the free ones below the old address with small containers (`temuku-hold-N`) until the app is back, and starts nothing else meanwhile. This does not cover a crash, `docker restart` or a reboot. During a restore, another app may take the address.
-  - *To renew an older network without an outage*: turn isolation of the project off, apply, turn it on and apply again. The network is made anew once the last app left it.
+  - *To renew an older network without an outage*: turn isolation of the project off, apply, wait until `docker network ls` no longer shows its network, then turn it on and apply again. An app that stops for its deploy pauses twice. Leave a shared project as it is: no other project uses its own network, and its databases would stop twice.
 - **Limit**: Docker has address ranges for about 30 networks. For more projects, set `default-address-pools` in `/etc/docker/daemon.json`.
 
 ## Scheduled jobs
