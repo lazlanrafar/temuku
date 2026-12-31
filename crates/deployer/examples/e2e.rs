@@ -1162,6 +1162,31 @@ fn main() {
             }
             clients.into_iter().for_each(|(mut c, _)| { let _ = c.kill(); let _ = c.wait(); });
             if old {
+                // Made anew as the docs say, app by app, while visitors come and the shared services keep running.
+                let web = |n: u16| t.spec(&format!("v{n}"), "c1.test", 200 + n);
+                let guests = || json!(["infra-pg", "infra-redis"]);
+                sh("docker rm -f stays-temuku-net-c1");
+                t.good("c1-api", on(web(2), "c1", guests()));
+                t.one("c1-api", "c1.test", &[202]);
+                let (ids, stop) = (services.map(|(app, _)| id(app)), visit("c1.test"));
+                let served = || services.iter().all(|(app, _)| ask("c1-api", app) && ask("c2-api", app));
+                t.good("c1-api", web(3));
+                t.one("c1-api", "c1.test", &[203]);
+                until("one c1-api", 30, || id("c1-api").lines().count() == 1);
+                assert!(served(), "on the shared network");
+                until("the old network is gone", 30, || sh("docker network ls -q --filter name=^temuku-net-c1$").is_empty());
+                t.good("c1-api", on(web(4), "c1", guests()));
+                t.one("c1-api", "c1.test", &[204]);
+                until("one c1-api", 30, || id("c1-api").lines().count() == 1);
+                assert!(served(), "on the new network");
+                let v = stop();
+                println!("     the network of c1 made anew: {:?}, slowest {:.2} s", v.answers, v.slowest.as_secs_f64());
+                assert_eq!((v.failed(), services.map(|(app, _)| id(app))), (0, ids), "nobody waits, and no shared service starts again: {:?}", v.bad);
+                assert!(sh("docker network inspect temuku-net-c1").contains("\"IPRange\": \"1"), "it has a half that Docker does not hand out");
+                let c1 = || services.map(|(app, _)| at(app).lines().find(|l| l.starts_with("temuku-net-c1 ")).map(String::from));
+                let before = c1();
+                sh("docker stop temuku-infra-pg-live temuku-infra-redis-live; docker start temuku-infra-redis-live temuku-infra-pg-live");
+                assert!(before.iter().all(Option::is_some) && c1() == before, "by hand on the new network: {before:?} {:?}", c1());
                 all.iter().for_each(|net| drop(sh(&format!("docker rm -f stays-{net}"))));
             }
             for app in ["c1-api", "c2-api", "infra-pg", "infra-redis"] {
