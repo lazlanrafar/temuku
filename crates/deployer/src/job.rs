@@ -1,6 +1,7 @@
 //! One job: the steps of a deploy, the way back, and what is left to do after a crash.
 //! Every step is in `state.json` before it starts. What Docker or Traefik cannot tell is asked again, never guessed.
 use crate::{
+    address::{self, Addresses, Seat},
     archive,
     config::Config,
     cron::Cron,
@@ -179,7 +180,7 @@ impl Deployer {
                 return self.leave();
             }
             Action::Remove { data } => self.remove(&folder, &mut state, job, app, data),
-            other => self.control(&state, job, app, other),
+            other => self.control(&mut state, job, app, other),
         };
         self.finish(&folder, &mut state, result.unwrap_or_else(|why| failed(job, &why)));
         self.leave();
@@ -296,6 +297,11 @@ impl Deployer {
         }
 
         let single = version.single || state.current.as_ref().is_some_and(|c| c.single);
+        match &current {
+            Some(c) if single && runs => address::note(&c.id, &mut state.addresses),
+            _ if !single => state.addresses.clear(),
+            _ => {}
+        }
         state.next = Some(Next { version: version.clone(), step: Step::Starting, stopped_current: single && runs, drain_secs: spec.drain_secs });
         self.step(folder, state, job, Step::Starting)?;
         // Before the new version starts, so that it and the others find each other from the first moment.
@@ -314,16 +320,20 @@ impl Deployer {
         if !spec.pre_deploy.is_empty() {
             self.pre_deploy(folder, app, &version, spec, mounts.clone())?;
         }
-        if let Some(c) = current.filter(|_| single) {
+        let mut seat = None;
+        if let Some((c, serving)) = current.filter(|_| single).zip(state.current.as_ref()) {
+            seat = Some(self.seat(app, &archive::image(serving), &state.addresses));
             // Without its name it gets no new request: Traefik holds those, and the open ones can end.
-            docker::rename(&c.id, &route::container(app, state.current.as_ref().map_or("0", |c| &c.job), false)).or_else(same_name).map_err(text)?;
+            docker::rename(&c.id, &route::container(app, &serving.job, false)).or_else(same_name).map_err(text)?;
             sleep(LAST_REQUESTS);
             docker::set_restart(&c.id, RestartPolicy::NO).map_err(text)?;
-            docker::stop(&c.id, state.current.as_ref().map_or(30, |c| c.stop_secs)).map_err(text)?;
+            docker::stop(&c.id, serving.stop_secs).map_err(text)?;
         }
+        let seat = seat.unwrap_or_else(|| self.turn());
         let name = route::container(app, job, false);
-        self.make(&name, app, &version, &self.container(app, &version, spec, mounts)).map_err(text)?;
-        docker::start(&name).map_err(|e| format!("The new version does not start. {e}."))?;
+        self.make(&seat, &name, app, &version, self.container(app, &version, spec, mounts), &state.addresses).map_err(text)?;
+        let moved = self.start(&seat, app, &name, &mut state.addresses).map_err(|e| format!("The new version does not start. {e}."))?;
+        drop(seat);
         self.logs.follow(app, job);
 
         self.step(folder, state, job, Step::Checking)?;
@@ -360,6 +370,7 @@ impl Deployer {
         // The domains are ours now, and asking them can take long.
         drop(one);
         let mut warnings = self.certificates(state, app, &version, spec);
+        warnings.extend(moved);
         let kept = |path: &String| spec.volumes.iter().any(|v| *path == v.path || path.starts_with(&format!("{}/", v.path)));
         let lost: Vec<_> = image.config.and_then(|c| c.volumes).unwrap_or_default().into_keys().filter(|p| !kept(p)).collect();
         if !lost.is_empty() {
@@ -439,23 +450,28 @@ impl Deployer {
                 }
             }
         }
+        // Before the new one goes, which may have the address of the old one.
+        let seat = state.current.as_ref().filter(|old| next.stopped_current || old.single).map(|old| self.seat(app, &archive::image(old), &state.addresses));
         if let Err(e) = certain(app, || docker::find(app, job)?.map_or(Ok(()), |c| docker::remove(&c.id)).and_then(|()| remove_pre(app, job))) {
             warnings.push(format!("The new container could not be removed. {e}."));
         }
         let image = (next.version.image, next.version.digest);
-        if let Some(old) = state.current.as_ref().filter(|old| next.stopped_current || old.single) {
-            let until = Instant::now() + START_AGAIN;
-            let mut back = certain(app, || bring_back(app, old, next.stopped_current));
+        if let Some((old, seat)) = state.current.clone().zip(seat) {
+            let (until, mut addresses) = (Instant::now() + START_AGAIN, state.addresses.clone());
+            let mut bring_back = || certain(app, || self.bring_back(&seat, app, &old, next.stopped_current, &mut addresses));
+            let mut back = bring_back();
             if back.is_err() {
                 // On a full disk this makes the room that the start needs.
                 self.drop_image(app, state, &image);
             }
             while back.as_ref().is_err_and(|e| !e.missing()) && Instant::now() < until {
                 sleep(AGAIN);
-                back = certain(app, || bring_back(app, old, next.stopped_current));
+                back = bring_back();
             }
-            if let Err(e) = back {
-                serves = format!("{} does not run, because it could not be started again. {e}. Solve that, then start the app or deploy again.", old.tag);
+            state.addresses = addresses;
+            match back {
+                Ok(moved) => warnings.extend(moved),
+                Err(e) => serves = format!("{} does not run, because it could not be started again. {e}. Solve that, then start the app or deploy again.", old.tag),
             }
         }
         let _ = fs::remove_dir_all(folder.path.join("files").join(&**job));
@@ -464,6 +480,19 @@ impl Deployer {
             state.images.push(image);
         }
         (serves, warnings)
+    }
+
+    /// The version that had to make room gets its name, its restart policy, its addresses and its traffic back.
+    fn bring_back(&self, seat: &Seat, app: &str, old: &Version, start: bool, addresses: &mut Addresses) -> docker::Result<Vec<String>> {
+        let Some(c) = docker::find(app, &old.job)? else {
+            return Err(docker::Error::Refused { status: 404, message: "its container is gone".into() });
+        };
+        let name = route::container(app, &old.job, old.single);
+        if c.name() != name {
+            docker::rename(&c.id, &name)?;
+        }
+        docker::set_restart(&c.id, old.restart.into())?;
+        if start { self.start(seat, app, &c.id, addresses) } else { Ok(vec![]) }
     }
 
     /// What a crash left. Also runs before every job, and does nothing when all is in order.
@@ -640,7 +669,7 @@ impl Deployer {
         host_config.network_mode = network::of(&self.cfg, version.network.as_ref());
         let labels = [(docker::APP, app), (docker::JOB, job), (docker::MANAGED, "true"), ("traefik.enable", "false")];
         let aliases = if alias { vec![app.into()] } else { vec![] };
-        let networking_config = Networking { endpoints_config: BTreeMap::from([(host_config.network_mode.clone(), Endpoint { aliases })]) };
+        let networking_config = Networking { endpoints_config: BTreeMap::from([(host_config.network_mode.clone(), Endpoint::own(aliases))]) };
         Create {
             image: format!("{}@{}", version.image, version.digest),
             cmd: vec![],
@@ -680,7 +709,10 @@ impl Deployer {
         create.networking_config.endpoints_config.values_mut().for_each(|e| e.aliases.clear());
         remove_pre(app, &version.job).map_err(text)?;
         let (limit, started) = (Duration::from_secs(spec.health_secs.into()), Instant::now());
-        let ran = self.make(&name, app, version, &create).and_then(|()| docker::start(&name)).and_then(|()| {
+        let seat = self.turn();
+        let made = self.make(&seat, &name, app, version, create, &Addresses::new()).and_then(|()| docker::start(&name));
+        drop(seat);
+        let ran = made.and_then(|()| {
             self.logs.follow(app, &format!("{}-pre", version.job));
             docker::wait(&name, limit)
         });
@@ -760,16 +792,25 @@ impl Deployer {
         Err(format!("The new version was not healthy within {} seconds: {last}.", spec.health_secs))
     }
 
-    fn control(&self, state: &State, job: &Job, app: &str, action: Action) -> Result<JobResult, String> {
+    fn control(&self, state: &mut State, job: &Job, app: &str, action: Action) -> Result<JobResult, String> {
         let current = state.current.as_ref().ok_or("The app was not deployed yet.")?;
         let c = docker::find(app, &current.job).map_err(text)?.ok_or("Its container is gone. Deploy again.")?;
+        address::note(&c.id, &mut state.addresses);
         let done = match action {
-            Action::Stop => docker::stop(&c.id, current.stop_secs).map(|()| "stopped"),
-            Action::Start => docker::start(&c.id).map(|()| "started"),
-            _ => docker::restart(&c.id, current.stop_secs).map(|()| "restarted"),
+            Action::Stop => docker::stop(&c.id, current.stop_secs).map(|()| ("stopped", vec![])),
+            Action::Start => {
+                let seat = self.seat(app, &archive::image(current), &state.addresses);
+                self.start(&seat, app, &c.id, &mut state.addresses).map(|moved| ("started", moved))
+            }
+            _ => {
+                let seat = self.seat(app, &archive::image(current), &state.addresses);
+                // Docker does both, also when this program ends in between. `start` then only looks, or starts one without its address.
+                let again = docker::restart(&c.id, current.stop_secs).or_else(|e| if docker::in_use(&e) { Ok(()) } else { Err(e) });
+                again.and_then(|()| self.start(&seat, app, &c.id, &mut state.addresses)).map(|moved| ("restarted", moved))
+            }
         };
-        let done = done.map_err(text)?;
-        Ok(JobResult { runtime: None, job: job.clone(), ok: true, message: format!("{app} {done}."), digest: None, warnings: vec![] })
+        let (done, warnings) = done.map_err(text)?;
+        Ok(JobResult { runtime: None, job: job.clone(), ok: true, message: format!("{app} {done}."), digest: None, warnings })
     }
 
     /// Without its domains first, so that nobody is sent to a container that stops. Volumes stay.
@@ -781,11 +822,15 @@ impl Deployer {
                 sleep(Duration::from_millis(100));
             }
         }
-        for c in docker::ours().map_err(text)?.iter().filter(|c| c.label(docker::APP) == Some(app)) {
-            // A run of a scheduled job can end and remove itself meanwhile.
-            docker::stop(&c.id, state.current.as_ref().map_or(30, |c| c.stop_secs)).or_else(|e| if e.missing() { Ok(()) } else { Err(e) }).map_err(text)?;
-            docker::remove(&c.id).map_err(text)?;
-        }
+        let stop_secs = state.current.as_ref().map_or(30, |c| c.stop_secs);
+        let clear = || {
+            docker::ours()?.iter().filter(|c| c.label(docker::APP) == Some(app)).try_for_each(|c| {
+                // A run of a scheduled job can end and remove itself meanwhile.
+                docker::stop(&c.id, stop_secs).or_else(|e| if e.missing() { Ok(()) } else { Err(e) })?;
+                docker::remove(&c.id)
+            })
+        };
+        clear().map_err(text)?;
         if data {
             self.logs.forget(app);
         }
@@ -801,6 +846,11 @@ impl Deployer {
         }
         // What Docker did not remove yet is tried again by the next cleanup.
         *state = State { images: left, ..State::default() };
+        folder.save(state).map_err(|e| format!("The removal cannot be written to the disk ({e}). Remove it again."))?;
+        // From here on no scheduled job starts. One that did since the containers were listed goes now, before its volumes do.
+        let seat = self.turn();
+        clear().map_err(text)?;
+        drop(seat);
         let message = match data {
             // Its containers are gone, so a volume that Docker keeps is used by somebody else: asking again finishes it.
             true => docker::remove_volumes(app).map(|n| format!("{app} was removed with its data ({n} volumes).")).map_err(|e| format!("{app} was removed, but its data was not deleted. {e}. Delete it again."))?,
@@ -885,19 +935,6 @@ fn failed(job: &Job, message: &str) -> JobResult {
 
 fn same_name(e: docker::Error) -> docker::Result<()> {
     if e.to_string().contains("same name") { Ok(()) } else { Err(e) }
-}
-
-/// The version that had to make room gets its name, its restart policy and its traffic back.
-fn bring_back(app: &str, old: &Version, start: bool) -> docker::Result<()> {
-    let Some(c) = docker::find(app, &old.job)? else {
-        return Err(docker::Error::Refused { status: 404, message: "its container is gone".into() });
-    };
-    let name = route::container(app, &old.job, old.single);
-    if c.name() != name {
-        docker::rename(&c.id, &name)?;
-    }
-    docker::set_restart(&c.id, old.restart.into())?;
-    if start { docker::start(&c.id) } else { Ok(()) }
 }
 
 fn remember_route(folder: &Folder, content: Option<&str>) -> std::io::Result<()> {
@@ -1328,6 +1365,35 @@ mod tests {
                 false => assert!(deleted.is_empty() && r.message.contains("volumes are still on the server"), "{deleted:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_scheduled_job_that_starts_during_a_removal_leaves_no_container() {
+        // The run found the app before its container went, and makes its own after.
+        let all = Arc::new(Mutex::new(None::<Arc<Mutex<Vec<Value>>>>));
+        let late = all.clone();
+        let fake = Fake::start(vec![], move |asked| {
+            if asked.starts_with("DELETE /containers/id-1?") {
+                late.lock().unwrap().as_ref().unwrap().lock().unwrap().push(container("1-cron-nightly", "temuku-shop-1-cron-nightly", "running", "Up"));
+            }
+            None
+        });
+        *all.lock().unwrap() = Some(fake.containers.clone());
+        fake.containers.lock().unwrap().push(container("1", "temuku-shop-live", "running", "Up"));
+        let version = json!({ "job": "1", "image": "ghcr.io/acme/shop", "tag": "v1", "digest": "sha256:1", "spec": 0, "stop_secs": 1, "single": true, "domains": [],
+            "cron": [{ "name": "nightly", "schedule": "0 3 * * *", "command": ["true"], "limit_secs": 600 }] });
+        let version: Version = serde_json::from_value(version).unwrap();
+        Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version.clone()), ..Default::default() }).unwrap();
+        fake.deployer.work(&NEW.into(), "shop", Action::Remove { data: false });
+        assert!(state::load(&fake.deployer.cfg.state.join("apps/shop")).unwrap().last.unwrap().ok);
+        let left = fake.containers.lock().unwrap().clone();
+        assert!(left.is_empty(), "{left:?}");
+
+        // One that comes to it even later, while Docker still shows the container of the app.
+        fake.containers.lock().unwrap().push(container("1", "temuku-shop-live", "running", "Up"));
+        let run = fake.deployer.cron_run("shop", &version, &version.cron[0], 1);
+        assert!(run.log.contains("the container of the app is gone"), "{run:?}");
+        assert_eq!(fake.containers.lock().unwrap().len(), 1);
     }
 
     #[test]

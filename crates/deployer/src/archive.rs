@@ -11,6 +11,7 @@
 //! the backup is unpacked by Docker, shut into that container. When something fails the copy goes back. The app starts again
 //! on every path, after a crash too.
 use crate::{
+    address,
     backup::{dir, fetch, Capped, Files, Target, Watched},
     docker,
     job::{certain, Deployer},
@@ -88,7 +89,7 @@ fn helper(name: &str, image: &str, volumes: &[(String, String)], read_only: bool
 }
 
 /// This program on the server. It is static, so it runs in a container of any image.
-fn program() -> docker::Result<PathBuf> {
+pub fn program() -> docker::Result<PathBuf> {
     std::env::current_exe().ok().filter(|p| p.is_file()).ok_or_else(|| docker::Error::Stopped("The program of the deployer was replaced while it runs. Restart it: systemctl restart temuku-deployer".into()))
 }
 
@@ -313,7 +314,7 @@ impl Deployer {
             return Err(format!("Nothing was changed: {why}"));
         }
 
-        let (_folder, current) = self.deployed(app)?;
+        let (folder, current) = self.deployed(app)?;
         let text = |e: docker::Error| format!("Nothing was changed. {e}.");
         let all = docker::ours().map_err(text)?;
         let runs = || {
@@ -333,6 +334,10 @@ impl Deployer {
         if let Some(why) = runs() {
             let _ = fs::remove_file(self.cfg.state.join("backup").join(format!("{RESTORING_NOTE}{app}")));
             return Err(why);
+        }
+        if let (Some(id), Ok(mut state)) = (&note.container, folder.load()) {
+            address::note(id, &mut state.addresses);
+            let _ = folder.save(&state);
         }
         let done = docker::stop(&container.id, current.stop_secs).map_err(|e| format!("{app} could not be stopped. {e}.")).and_then(|()| self.replaced(app, volume, &mut note, read.bytes, |to| unpacked(&key, &file, volume, to).map(drop)));
         match done {
@@ -398,10 +403,12 @@ impl Deployer {
         }
         let _ = certain(app, remove_helpers);
         let started = note.container.as_ref().map_or(Ok(()), |id| {
+            let mut addresses = state::load(&self.cfg.state.join("apps").join(app)).unwrap_or_default().addresses;
+            let seat = self.seat(app, &note.image, &addresses);
             // Docker may need a moment, as after a start of the server.
             let mut tries = 0;
             loop {
-                match certain(app, || docker::start(id)) {
+                match certain(app, || self.start(&seat, app, id, &mut addresses).map(|moved| moved.iter().for_each(|m| eprintln!("{m}")))) {
                     Err(e) if tries < 5 && !e.missing() => sleep(AGAIN),
                     other => break other,
                 }

@@ -38,7 +38,7 @@ Browser endpoints authenticate with the `temuku_session` cookie (`HttpOnly`, `Sa
 |---|---|---|
 | `GET /api/me` (public) | | `Me` |
 | `POST /api/setup` (public, first user only) | `{code, username, email?, password}` (case-insensitive setup code) | `204`, creates first admin session, deletes `setup-code`; `401 invalid_setup_code`, `409 already_set_up` |
-| `POST /api/login` (public) | `{login, password, code?}` (`login` is username or email) | `204`; `401 invalid_login` or `totp_required` |
+| `POST /api/login` (public) | `{login, password, code?}` (`login` is username or email) | `204`; `401 invalid_login`, `totp_required` or `invalid_code`; `429 too_many_attempts`, `too_many_codes` or `busy` |
 | `POST /api/passkey/challenge` (public) | | `{challenge, rp_id}` for `navigator.credentials.get` |
 | `POST /api/passkey/login` (public) | `{id, client_data, authenticator_data, signature}` (base64url) | `204` + session (no TOTP needed); `401 invalid_passkey`. Single-use challenge; RP is `TEMUKU_PUBLIC_URL` host (domain or localhost). Password reset removes all passkeys |
 | `POST /api/link/check` (public) | `{token}` | `LinkInfo`; `400 invalid_link` |
@@ -124,6 +124,7 @@ type BackupSettings = { set: boolean; repository: string | null
 - Deleting an admin, demoting them, or resetting their password invalidates all open invite/reset links across the hub.
 - Changing a viewer's role or server access immediately closes their SSE streams; browsers reload `/api/me` and `/api/servers` on reconnect.
 - Failed logins are limited to 10 within the last 15 minutes per IP (IPv6: per /64) and 100 globally. Returning browsers (`temuku_device` cookie, valid 1 year, cleared on password reset) get a count of their own for that user. Passkeys, TOTP accounts, invites, and resets bypass the global cap. Unknown usernames and wrong passwords return the same response in constant time. Restarting the hub resets counters.
+- Wrong TOTP codes after the right password also count for the account: 5 within 15 minutes from browsers without its `temuku_device` cookie, whatever their address. Then their codes get `429 too_many_codes` without being checked, at login and when TOTP is turned off. Returning browsers and passkeys are not affected, and a new password starts a new count. From the third wrong code on, at most once in 15 minutes, the owner gets a message (event `login`, sent like an alert) and the audit log an entry.
 - Passwords are checked one at a time for returning browsers, open sessions, and links, and separately one at a time for strangers. Whoever waits longer than 10 s gets `429 busy`, which is not a failed attempt. Passkeys never wait.
 - The IP comes from the last entry of `X-Forwarded-For` when the peer has a private or loopback address and a proxy is declared (`TEMUKU_BEHIND_PROXY`). Otherwise it is that of the peer.
 - Event streams are limited to 20 per login and 60 per user (`429 too_many_streams`). A browser that falls 256 events behind loses its stream, connects again, and reloads everything, as after any break.
@@ -144,7 +145,7 @@ type BackupSettings = { set: boolean; repository: string | null
 - SSD forecast uses 3 to 14 days of hourly averages since the last drop. `disk_soon` opens at 7 days or fewer, resolves at 10 days or more, and stays suppressed while `disk` is open.
 - Alert history is kept for 90 days. Muting suppresses notifications without stopping logging; alerts still open when mute ends are sent then.
 - Disk growth compares the newest scan against the first scan of each day (up to 30 days), omitting unchanged items and folders present in only one scan.
-- Notifications deliver independently to Telegram and the webhook (10 s timeout, no redirects, private/loopback allowed for self-hosted receivers; link-local and cloud metadata addresses refused, also when a name leads there). Discord receives `{"content", "allowed_mentions": {"parse": []}}`, Slack receives `{"text"}`, and custom webhooks receive `{"event": "opened" | "resolved" | "test", "kind", "server", "subject", "message", "at"}`. Non-alert events (`deploy`, `connection`, `backup`) pace at 1 per 5 s per channel (max 50 queued per actor/app).
+- Notifications deliver independently to Telegram and the webhook (10 s timeout, no redirects, private/loopback allowed for self-hosted receivers; link-local and cloud metadata addresses refused, also when a name leads there). Discord receives `{"content", "allowed_mentions": {"parse": []}}`, Slack receives `{"text"}`, and custom webhooks receive `{"event": "opened" | "resolved" | "test", "kind", "server", "subject", "message", "at"}`. Other events are `deploy`, `connection`, `backup`, and `login`. Non-alert events (`deploy`, `connection`, `backup`) pace at 1 per 5 s per channel (max 50 queued per actor/app).
 - Telegram tokens, webhook URLs, ping URLs, and TOTP secrets are encrypted at rest in the database ([key and rotation](deployer.md#encryption-key)).
 
 ### Backups, IDs, and environment

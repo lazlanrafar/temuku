@@ -2,6 +2,7 @@
 //! The minute is in cron.json of the app before the run starts, so a restart never runs a minute twice. Minutes that
 //! passed while the deployer was down are not caught up.
 use crate::{
+    address::Addresses,
     docker::{self, Create, Mount, RestartPolicy},
     job::{certain, last_lines, lock, remove_labelled, Deployer},
     state::{self, Version},
@@ -197,7 +198,7 @@ impl Deployer {
 
     /// In a container of the version that serves with its env, files, volumes, network and limits, but no name on the
     /// network and restart `no`. It is removed on every path; after a crash `cron_recover` removes it.
-    fn cron_run(&self, app: &str, version: &Version, job: &CronJob, started: i64) -> CronRun {
+    pub(crate) fn cron_run(&self, app: &str, version: &Version, job: &CronJob, started: i64) -> CronRun {
         let label = format!("{}{LABEL}{}", version.job, job.name);
         let name = format!("temuku-{app}-{label}");
         let (limit, clock) = (Duration::from_secs(job.limit_secs.into()), Instant::now());
@@ -208,9 +209,16 @@ impl Deployer {
             let setup = docker::setup(&serving.id)?;
             secrets = setup.secrets();
             remove_labelled(app, &label)?;
-            self.make(&name, app, version, &self.cron_container(app, version, job, &label, setup))?;
+            let seat = self.turn();
+            // Asked while nobody else starts anything: a removal of the app that began meanwhile looks for this container after
+            // it wrote down that the app is gone.
+            if state::load(&self.folder(app))?.current.is_none() {
+                return Err(gone());
+            }
+            self.make(&seat, &name, app, version, self.cron_container(app, version, job, &label, setup), &Addresses::new())?;
             made = true;
             docker::start(&name)?;
+            drop(seat);
             self.logs.follow(app, &label);
             docker::wait(&name, limit)
         })();

@@ -1,7 +1,7 @@
 //! Passwords, sessions, TOTP, links and the attempt limiter.
 use crate::{
     api::{with_body, ApiError, Body},
-    audit, connections, now, users, vault, App, Shared,
+    audit, connections, notify, now, users, vault, App, Shared,
 };
 use argon2::{password_hash::SaltString, Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVerifier, Version};
 use axum::{
@@ -73,6 +73,11 @@ const WINDOW: i64 = 15 * 60;
 /// Per address, or per browser that logged in before.
 const PER_IP: usize = 10;
 const GLOBAL: usize = 100;
+/// Wrong codes of the second step from browsers that are not known, whatever their address: more only helps somebody who
+/// found out the password.
+const MAX_CODES: usize = 5;
+/// So many of them are no slip any more: the owner hears of it.
+const TELL_AT: usize = 3;
 /// Addresses and browsers with failures that the hub remembers, below 1 MB.
 const MAX_WHO: usize = 4096;
 /// A check that cannot begin by then is refused: whoever waits longer has left.
@@ -96,8 +101,18 @@ pub struct Limiter {
     total: Vec<i64>,
     /// When those of one address or browser did.
     failed: HashMap<Who, Vec<i64>>,
+    /// By password hash, so that a new password starts with none and a stranger cannot use up the count of the owner any
+    /// more. Apart from those above, which many addresses can push out. Only a right password makes an entry.
+    codes: HashMap<String, Codes>,
     /// Checks in the queue per user. Right ones are not counted above, and each login makes a new browser.
     waiting: HashMap<Queue, u32>,
+}
+
+/// When wrong codes came, and when the owner was told.
+#[derive(Default)]
+struct Codes {
+    wrong: Vec<i64>,
+    told: Vec<i64>,
 }
 
 const MAX_WAITING: u32 = 5;
@@ -165,6 +180,30 @@ impl Limiter {
             }
         }
     }
+
+    /// Refuses a code for this password before it is looked at, so the answer does not tell whether it is right.
+    fn may_try_code(&mut self, hash: &str, now: i64) -> Result<(), ApiError> {
+        self.codes.retain(|_, c| recent(&mut c.wrong, now) + recent(&mut c.told, now) > 0);
+        if self.codes.get(hash).is_some_and(|c| c.wrong.len() >= MAX_CODES) {
+            return Err(ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too_many_codes",
+                "Too many wrong codes for this account. Use a passkey or a browser that you logged in with before, or wait 15 minutes.",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Counts a wrong code. True when the owner should hear of it, once in 15 minutes.
+    fn wrong_code(&mut self, hash: &str, now: i64) -> bool {
+        let codes = self.codes.entry(hash.into()).or_default();
+        codes.wrong.push(now);
+        let tell = codes.wrong.len() >= TELL_AT && codes.told.is_empty();
+        if tell {
+            codes.told.push(now);
+        }
+        tell
+    }
 }
 
 /// A place in one queue. Dropping it frees the place, also when the browser hangs up.
@@ -209,6 +248,11 @@ fn known_device(app: &App, account: &Account, headers: &HeaderMap) -> Option<Str
     let value = cookie(app, headers, "temuku_device")?;
     let id = value.split('.').next()?;
     (sha256(&sign_device(account.password_hash.as_deref()?, id)) == sha256(value)).then(|| id.to_owned())
+}
+
+/// The address of a browser that the user of this account did not log in with before. None for one that is known.
+fn stranger(app: &App, parts: &Parts, account: &Account) -> Option<IpAddr> {
+    known_device(app, account, &parts.headers).is_none().then(|| caller_ip(app, &parts.headers, &parts.extensions))
 }
 
 /// The address attempts are counted under. X-Forwarded-For is read only when a reverse proxy is declared and the direct
@@ -589,31 +633,55 @@ pub async fn login(State(app): State<Shared>, parts: Parts, Body(body): Body<Log
         .await?;
     let found = account.clone();
     let from = caller_ip(&app, &parts.headers, &parts.extensions);
+    let stranger = account.as_ref().and_then(|account| stranger(&app, &parts, account));
     let (token, hash) = attempt(&app, &parts, account.as_ref(), false, move |app| {
         let wrong = || ApiError::unauthorized("invalid_login", "The username or the password is wrong. Try again.");
         let fits = password_fits(found.as_ref().and_then(|a| a.password_hash.as_deref()), &body.password)?;
-        let (Some(Account { id, username, password_hash: Some(hash), totp_secret, .. }), true) = (found, fits) else { return Err(wrong()) };
+        let (Some(account @ Account { password_hash: Some(hash), .. }), true) = (&found, fits) else { return Err(wrong()) };
         let conn = app.conn();
-        if let Some(stored) = &totp_secret {
+        if account.totp_secret.is_some() {
             let Some(code) = body.code.filter(|c| !c.trim().is_empty()) else {
                 return Err(ApiError::unauthorized("totp_required", "Enter the code from your authenticator app."));
             };
-            use_code(&conn, &id, &totp_open(app, &conn, &id, SECRET, stored)?, &code)?;
+            use_code(app, &conn, account, &code, stranger)?;
         }
-        let token = new_session(&conn, &id, &hash)?.ok_or_else(wrong)?;
-        audit::record(&conn, &id, &username, Some(from), "logged in with a password", app.now())?;
-        Ok((token, hash))
+        let token = new_session(&conn, &account.id, hash)?.ok_or_else(wrong)?;
+        audit::record(&conn, &account.id, &account.username, Some(from), "logged in with a password", app.now())?;
+        Ok((token, hash.clone()))
     })
     .await?;
     Ok(logged_in(&app, &token, &hash))
 }
 
-/// Checks a code and marks its step as used, under the one database lock.
-fn use_code(conn: &Connection, user: &str, secret: &[u8], code: &str) -> Result<(), ApiError> {
-    let last: i64 = conn.query_row("SELECT totp_last_step FROM users WHERE id = ?", [user], |r| r.get(0))?;
-    let step = check_code(secret, code, last, now())?;
-    conn.execute("UPDATE users SET totp_last_step = ? WHERE id = ?", params![step, user])?;
+/// Checks a code after the right password and marks its step as used, under the one database lock, so that guesses at the
+/// same time cannot pass the limit. `stranger` is the address of a browser that is not known: only those have a count
+/// together, so nobody who knows the password can lock the owner out of a known browser.
+fn use_code(app: &App, conn: &Connection, account: &Account, code: &str, stranger: Option<IpAddr>) -> Result<(), ApiError> {
+    let (Some(stored), Some(hash)) = (&account.totp_secret, &account.password_hash) else {
+        return Err(ApiError::internal("two-factor secret", "it is gone"));
+    };
+    let now = app.now();
+    if stranger.is_some() {
+        crate::lock(&app.limiter).may_try_code(hash, now)?;
+    }
+    let secret = totp_open(app, conn, &account.id, SECRET, stored)?;
+    let last: i64 = conn.query_row("SELECT totp_last_step FROM users WHERE id = ?", [&account.id], |r| r.get(0))?;
+    let step = check_code(&secret, code, last, now).inspect_err(|_| {
+        if let Some(from) = stranger.filter(|_| crate::lock(&app.limiter).wrong_code(hash, now)) {
+            // Its own failure is in the log of the hub and must not change the answer.
+            let _ = password_is_out(conn, account, from, now).map_err(ApiError::from);
+        }
+    })?;
+    conn.execute("UPDATE users SET totp_last_step = ? WHERE id = ?", params![step, account.id])?;
     Ok(())
+}
+
+/// Tells the owner, as an alert: nothing goes before it and it is never left out.
+fn password_is_out(conn: &Connection, account: &Account, from: IpAddr, now: i64) -> rusqlite::Result<()> {
+    let what = format!("somebody has the password of \"{}\" and enters wrong codes of the two-step login", account.username);
+    audit::record(conn, &account.id, "", Some(from), &what, now)?;
+    let message = format!("Login: {what}, the last one from {from}. If that was not you, change the password now. If you cannot log in, use a passkey or set a new password with temuku-hub reset-password on the server.");
+    notify::queue(conn, &serde_json::json!({ "event": "login", "kind": null, "server": null, "subject": account.username, "message": message, "at": now }), None, now).map(drop)
 }
 
 pub async fn logout(State(app): State<Shared>, Extension(user): Extension<User>) -> Result<impl IntoResponse, ApiError> {
@@ -843,7 +911,7 @@ pub async fn totp_enable(
         let mut conn = app.conn();
         let tx = conn.transaction()?;
         let secret = totp_open(app, &tx, &user.id, PENDING, &pending)?;
-        let step = check_code(&secret, &body.code, own.totp_last_step, now())?;
+        let step = check_code(&secret, &body.code, own.totp_last_step, app.now())?;
         let done = tx.execute(
             "UPDATE users SET totp_secret = ?, totp_pending = NULL, totp_last_step = ? WHERE id = ? AND totp_pending = ?",
             params![vault::seal(app, &tx, &totp_place(&user.id, SECRET), &secret)?, step, user.id, pending],
@@ -872,14 +940,14 @@ pub async fn totp_disable(
     Body(body): Body<TotpDisable>,
 ) -> Result<StatusCode, ApiError> {
     let account = own_account(&app, &user).await?;
-    let own = account.clone();
+    let (own, stranger) = (account.clone(), stranger(&app, &parts, &account));
     attempt(&app, &parts, Some(&account), false, move |app| {
-        let Some(stored) = &own.totp_secret else {
+        if own.totp_secret.is_none() {
             return Err(ApiError::conflict("totp_not_enabled", "Two-factor login is already off."));
-        };
+        }
         check_password(&own, &body.password)?;
         let conn = app.conn();
-        use_code(&conn, &user.id, &totp_open(app, &conn, &user.id, SECRET, stored)?, &body.code)?;
+        use_code(app, &conn, &own, &body.code, stranger)?;
         conn.execute("UPDATE users SET totp_secret = NULL, totp_pending = NULL WHERE id = ?", [&user.id])?;
         audit::note(&conn, &user, "turned two-step login off", app.now())?;
         Ok(StatusCode::NO_CONTENT)
@@ -912,13 +980,13 @@ pub fn reset_password(conn: &mut Connection, username: Option<&str>, password: &
 }
 
 #[cfg(test)]
-pub fn current_code(secret_base32: &str, step_offset: i64) -> String {
+pub fn current_code(secret_base32: &str, step_offset: i64, now: i64) -> String {
     let bits: String = secret_base32
         .bytes()
         .map(|c| format!("{:05b}", if c.is_ascii_uppercase() { c - b'A' } else { c - b'2' + 26 }))
         .collect();
     let secret: Vec<u8> = bits.as_bytes().chunks(8).filter(|b| b.len() == 8).map(|b| b.iter().fold(0, |n, b| n << 1 | (b - b'0'))).collect();
-    totp(&secret, now() / 30 + step_offset)
+    totp(&secret, now / 30 + step_offset)
 }
 
 #[cfg(test)]

@@ -249,6 +249,16 @@ docker exec -i CONTAINER /temuku-hub reset-password
 sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-password
 ```
 
+### Somebody has your password
+
+If you get a message that somebody enters wrong codes of your two-step login, that person already has your password. The codes still stop them, and after 5 wrong ones in 15 minutes the hub takes none from any browser it does not know. Change your password at once. You get in with one of these:
+
+- A browser you logged in with before, with password and code as usual. Wrong codes of others do not count for it. In a session that is still open you can change the password right away under **Account**.
+- A passkey. Add one now under **Account**, so that you have it then.
+- A reset link of another admin, or `reset-password` on the hub host (above). Both also turn two-step login off, so turn it on again.
+
+With the new password the wrong codes of before no longer count.
+
 ## Security
 
 - **Monitoring-only servers**: Without the deployer installed, the hub cannot run anything on a server. Agents open an outbound WebSocket for live metrics and only accept `"fast"` or `"normal"`, disconnecting on anything else. The install script trusts the hub it downloads from.
@@ -259,7 +269,7 @@ sudo runuser -u temuku -- env TEMUKU_DATA_DIR=/var/lib/temuku temuku-hub reset-p
 - **Backups**: The hub uploads its database and key file only encrypted. Whoever has the downloaded private key and access to the repository can open every stored secret, so keep that key offline.
 - **Cookies and transport**: Over HTTPS, login cookies use the `__Host-` prefix (blocking sibling subdomain injection) and the hub sends HSTS.
 - **Release provenance**: Installers verify SHA-256 checksums for download integrity. Since v1.3.4 releases are built on the maintainer's computer, without signed provenance. Releases up to v1.3.3 were built by GitHub Actions; verify those with `gh attestation verify FILE --repo lazlanrafar/temuku`.
-- **Login rate limiting**: Failed logins are capped, with a separate count for browsers that signed in before, so brute-force attacks cannot lock you out. Those browsers, open sessions and passkeys also never wait behind strangers. From a new browser, restart the hub to reset counters.
+- **Login rate limiting**: Failed logins are capped, with a separate count for browsers that signed in before, so brute-force attacks cannot lock you out. Those browsers, open sessions and passkeys also never wait behind strangers. From a new browser, restart the hub to reset counters. Wrong codes of the second step also count for the account, whatever the address, and [you are told](#somebody-has-your-password).
 - **Audit log**: Admins can read who logged in (and from which address), and who changed users, groups, settings, servers, tokens, passkeys, two-step login, and AI connections. It never holds a value or the name typed for a failed login, and is kept for 90 days.
 - **Stolen deployer token**: You get a message when a deployer connects from another public address or machine than before, or when two programs use its token. If it was not you, make a new install command and change the secrets of its apps.
 - **Outgoing calls**: The hub never calls link-local or cloud metadata addresses, whatever URL an admin saves. Private and loopback addresses are allowed, for receivers you host yourself.

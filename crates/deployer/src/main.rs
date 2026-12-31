@@ -1,3 +1,4 @@
+mod address;
 mod archive;
 mod backup;
 mod cert;
@@ -62,6 +63,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
+        Some(address::HOLD) => std::thread::sleep(std::time::Duration::from_secs(1800)),
         Some(_) => {
             eprintln!("usage: temuku-deployer [--version]");
             return ExitCode::from(2);

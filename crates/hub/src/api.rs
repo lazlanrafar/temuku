@@ -63,7 +63,7 @@ impl ApiError {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "The hub could not finish this request. Look at the hub log.")
     }
     pub fn counts_as_failed_attempt(&self) -> bool {
-        self.status == StatusCode::UNAUTHORIZED && self.code != "totp_required"
+        self.status == StatusCode::UNAUTHORIZED && self.code != "totp_required" || self.code == "too_many_codes"
     }
 }
 

@@ -5,6 +5,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     fmt,
     io::{BufRead, BufReader, ErrorKind, Read, Write},
+    net::Ipv4Addr,
     os::unix::net::UnixStream,
     path::PathBuf,
     time::{Duration, Instant},
@@ -404,6 +405,32 @@ pub struct Networking {
 #[serde(rename_all = "PascalCase")]
 pub struct Endpoint {
     pub aliases: Vec<String>,
+    #[serde(rename = "IPAMConfig", skip_serializing_if = "Option::is_none")]
+    pub ipam_config: Option<Fixed>,
+    /// What leaves the server goes through the network with the highest.
+    pub gw_priority: i32,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Fixed {
+    #[serde(rename = "IPv4Address", default)]
+    pub address: String,
+}
+
+impl Endpoint {
+    pub fn own(aliases: Vec<String>) -> Self {
+        Self { aliases, ipam_config: None, gw_priority: 0 }
+    }
+
+    /// On a network besides that of its own. Without the priority Docker sends what leaves the server through the network whose
+    /// name comes first, which cuts the open connections of the proxy. A Docker before 28 does not know it.
+    pub fn joined(aliases: &[String], address: Option<Ipv4Addr>) -> Self {
+        Self { gw_priority: -1, ..Self::own(aliases.to_vec()) }.at(address)
+    }
+
+    pub fn at(self, address: Option<Ipv4Addr>) -> Self {
+        Self { ipam_config: address.map(|a| Fixed { address: a.to_string() }), ..self }
+    }
 }
 
 pub fn create(name: &str, container: &impl Serialize) -> Result<()> {
@@ -455,6 +482,19 @@ pub struct Attached {
     pub ip: String,
     #[serde(rename = "DNSNames")]
     pub names: Option<Vec<String>>,
+    #[serde(rename = "Aliases", default)]
+    pub aliases: Option<Vec<String>>,
+    #[serde(rename = "IPAMConfig", default)]
+    ipam_config: Option<Fixed>,
+    #[serde(rename = "GwPriority", default)]
+    pub gw_priority: i32,
+}
+
+impl Attached {
+    /// The address that it asks for at every start.
+    pub fn fixed(&self) -> Option<Ipv4Addr> {
+        self.ipam_config.as_ref()?.address.parse().ok()
+    }
 }
 
 /// None when it does not exist, which is certain.
@@ -755,59 +795,111 @@ pub fn exec_output(name: &str, cmd: &[String], stdin: bool, silence: Duration) -
 
 // ---- networks
 
-#[derive(Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct Net {
-    name: String,
+pub struct Net {
+    pub name: String,
     driver: String,
     labels: Option<BTreeMap<String, String>>,
+    #[serde(rename = "IPAM", default)]
+    ipam: Option<Ipam>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Ipam {
+    config: Option<Vec<Pool>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Pool {
+    #[serde(default)]
+    subnet: String,
+    #[serde(rename = "IPRange", default)]
+    range: String,
+    #[serde(default)]
+    gateway: String,
 }
 
 impl Net {
-    fn ours(&self) -> bool {
+    pub fn ours(&self) -> bool {
         self.driver == "bridge" && self.labels.as_ref().is_some_and(|l| l.get(MANAGED).is_some_and(|v| v == "true"))
+    }
+
+    /// Its first address, the length of its prefix and what Docker says about it.
+    fn pool(&self) -> Option<(u32, u32, &Pool)> {
+        self.ipam.as_ref()?.config.iter().flatten().find_map(|p| {
+            let (first, prefix) = p.subnet.split_once('/')?;
+            Some((first.parse::<Ipv4Addr>().ok()?.into(), prefix.parse().ok().filter(|p| (8..=30).contains(p))?, p))
+        })
+    }
+
+    fn hosts(&self, from: u32, to: u32) -> impl Iterator<Item = Ipv4Addr> {
+        let gateway = self.pool().and_then(|(.., p)| p.gateway.parse().ok());
+        (from..to).map(Ipv4Addr::from).filter(move |a| Some(*a) != gateway)
+    }
+
+    /// The half that Docker does not hand out by itself, on a network that `network` made. Only there it takes a fixed one.
+    pub fn reserved(&self) -> Option<impl Iterator<Item = Ipv4Addr>> {
+        let (first, prefix, _) = self.pool().filter(|(.., p)| self.ours() && !p.range.is_empty())?;
+        Some(self.hosts(first + 1, first + (1 << (31 - prefix))))
+    }
+
+    /// Those that Docker would hand out before this one. None for an address that it never hands out.
+    pub fn below(&self, address: Ipv4Addr) -> impl Iterator<Item = Ipv4Addr> {
+        let to = u32::from(address);
+        let from = self.pool().map(|(first, _, p)| p.range.split('/').next().and_then(|r| r.parse::<Ipv4Addr>().ok()).map_or(first + 1, u32::from));
+        self.hosts(from.unwrap_or(to), to)
     }
 }
 
 /// Makes sure the network exists and is one that we made: on another one could be anybody.
 pub fn network(name: &str) -> Result<()> {
-    let wanted = Net { name: name.into(), driver: "bridge".into(), labels: Some(BTreeMap::from([(MANAGED.into(), "true".into())])) };
-    match get::<Net>(&format!("/networks/{name}")) {
-        Err(e) if e.missing() => send("POST", "/networks/create", Some(bytes(&wanted)?), QUICK).map(drop),
-        Ok(found) if !found.ours() => Err(Error::Refused { status: 409, message: format!("the network {name} exists and was not made by Temuku") }),
-        found => found.map(drop),
+    let found = |name: &str| get::<Net>(&format!("/networks/{name}"));
+    let create = |ipam: serde_json::Value| {
+        let wanted = serde_json::json!({ "Name": name, "Driver": "bridge", "Labels": { MANAGED: "true" }, "IPAM": ipam });
+        send("POST", "/networks/create", Some(bytes(&wanted)?), QUICK).map(drop)
+    };
+    match found(name) {
+        Err(e) if e.missing() => {}
+        Ok(net) if !net.ours() => return Err(Error::Refused { status: 409, message: format!("the network {name} exists and was not made by Temuku") }),
+        net => return net.map(drop),
     }
+    // Docker takes a fixed address only where the range was asked for. So it chooses one, and gets that one back as our wish.
+    for _ in 0..3 {
+        create(serde_json::json!({}))?;
+        let net = found(name)?;
+        let Some((first, prefix, pool)) = net.pool().filter(|(_, prefix, _)| *prefix <= 28) else { return Ok(()) };
+        let range = format!("{}/{}", Ipv4Addr::from(first + (1 << (31 - prefix))), prefix + 1);
+        remove_network(name)?;
+        match create(serde_json::json!({ "Config": [{ "Subnet": pool.subnet, "Gateway": pool.gateway, "IPRange": range }] })) {
+            // Somebody else got the range in between.
+            Err(e) if e.to_string().contains("overlap") => {}
+            other => return other,
+        }
+    }
+    create(serde_json::json!({}))
 }
 
-/// The names of the networks that we made.
-pub fn networks() -> Result<Vec<String>> {
-    // {"label":["temuku.managed=true"]}
-    let all: Vec<Net> = get("/networks?filters=%7B%22label%22%3A%5B%22temuku.managed%3Dtrue%22%5D%7D")?;
-    Ok(all.into_iter().filter(Net::ours).map(|n| n.name).collect())
+/// Every network on the server.
+pub fn networks() -> Result<Vec<Net>> {
+    get("/networks")
 }
 
 /// Also while the container runs, which notices nothing. Fine when it is on the network already, or when one of the two is
 /// gone by now.
-pub fn connect(network: &str, container: &str, aliases: &[String]) -> Result<()> {
-    #[derive(Serialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Connect<'a> {
-        container: &'a str,
-        endpoint_config: Config<'a>,
-    }
-    #[derive(Serialize)]
-    #[serde(rename_all = "PascalCase")]
-    struct Config<'a> {
-        aliases: &'a [String],
-        /// Below that of the network it was made on. Without it Docker sends what leaves the server through the network whose
-        /// name comes first, which cuts the open connections of the proxy. A Docker before 28 does not know it.
-        gw_priority: i32,
-    }
-    let body = bytes(&Connect { container, endpoint_config: Config { aliases, gw_priority: -1 } })?;
+pub fn connect(network: &str, container: &str, endpoint: &Endpoint) -> Result<()> {
+    let body = bytes(&serde_json::json!({ "Container": container, "EndpointConfig": endpoint }))?;
     match send("POST", &format!("/networks/{network}/connect"), Some(body), QUICK) {
         Err(e) if gone(&e) || e.to_string().contains("already exists in network") => Ok(()),
         other => other.map(drop),
     }
+}
+
+/// Somebody else has the fixed address.
+pub fn in_use(e: &Error) -> bool {
+    e.to_string().contains("ddress already in use")
 }
 
 /// The network or the container, or it is on its way out.

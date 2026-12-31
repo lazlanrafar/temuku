@@ -75,6 +75,10 @@ An app without `network` in its spec runs on `TEMUKU_NETWORK`. An app of an [iso
 - **Repair**: every 5 seconds, one list of the containers shows who is missing, such as a Traefik container that was made again. Nothing is asked while no project is isolated.
 - **Removal**: the network goes with the last version on it, also after a first deploy that failed. While a scheduled job still runs on it, it stays until the next deploy or start of the deployer. A network with a container of somebody else stays.
 - **Gateway**: joins use gateway priority -1, so the traffic of a container to the internet stays on its first network. Docker before 28 ignores this and takes the network whose name sorts first. With such a Docker, `TEMUKU_NETWORK` must sort before `temuku-net-` (like `coolify` or `temuku`), or every join cuts the open connections of Traefik.
+- **Addresses**: an app with a volume or `single` gets the same address on every network when it is deployed, rolled back, restarted, stopped and started, or has a volume restored (`crates/deployer/src/address.rs`). Clients that look a name up once, such as postgres.js and ioredis on Bun, keep working. If somebody else took the address, the app starts with another one and the job has a warning.
+  - *Networks made since 1.5.1*: Docker gives out only the upper half of the range by itself, and such apps have a fixed address in the lower half. It also survives `docker restart`, a crash and a reboot of the server.
+  - *Older networks and `TEMUKU_NETWORK`*: Docker refuses fixed addresses there and hands out the lowest free one. So the deployer holds the free ones below the old address with small containers (`temuku-hold-N`) until the app is back, and starts nothing else meanwhile. This does not cover a crash, `docker restart` or a reboot. During a restore, another app may take the address.
+  - *To renew an older network without an outage*: turn isolation of the project off, apply, turn it on and apply again. The network is made anew once the last app left it.
 - **Limit**: Docker has address ranges for about 30 networks. For more projects, set `default-address-pools` in `/etc/docker/daemon.json`.
 
 ## Scheduled jobs
@@ -83,7 +87,7 @@ Apps support up to 10 scheduled jobs in `cron: [{name, schedule, command, limit_
 
 - `schedule` uses standard 5-field UTC cron (`*`, lists, ranges, steps; no month/day names or `@daily`). Impossible dates (like Feb 30) are rejected.
 - Runs locally on the deployer (surviving hub disconnects), recording each run minute in `apps/NAME/cron.json` so restarts never double-run. Missed minutes during downtime are not backfilled.
-- Executes in `temuku-NAME-JOB-cron-JOBNAME` using the serving container's image, env, files, volumes, networks, and limits (no network alias, `restart: no`, removed on exit). Overlapping runs of the same job are skipped, and so are runs while a volume of the app is restored.
+- Executes in `temuku-NAME-JOB-cron-JOBNAME` using the serving container's image, env, files, volumes, networks, and limits (no network alias, `restart: no`, removed on exit). Overlapping runs of the same job are skipped, and so are runs while a volume of the app is restored. Removing the app ends its runs, also one that starts at that moment.
 - Outcomes (`ok`, `failed`, `time_limit`, `skipped`) and 400-byte scrubbed log tails report to the hub (retaining 20 runs per job, 200 per app). Failures open a `cron` alert; the next `ok` run (or removing the job/app) resolves it.
 
 ## Backups
