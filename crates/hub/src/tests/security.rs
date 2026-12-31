@@ -231,13 +231,15 @@ async fn an_address_that_always_changes_is_told_twice_and_not_for_ever() {
 #[tokio::test]
 async fn an_old_two_factor_secret_is_sealed_and_still_works() {
     let hub = Hub::ready().await;
+    let t = now();
+    hub.clock(t);
     let secret = hub.json("POST", "/api/totp/start", Value::Null).await["secret"].as_str().unwrap().to_owned();
     let raw = || hub.app.conn().query_row("SELECT typeof(totp_secret), totp_secret, typeof(totp_pending) FROM users", [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, rusqlite::types::Value>(1)?, r.get::<_, String>(2)?))).unwrap();
     assert_eq!((raw().0.as_str(), raw().2.as_str()), ("null", "blob"));
     let bits: String = secret.bytes().map(|c| format!("{:05b}", if c.is_ascii_uppercase() { c - b'A' } else { c - b'2' + 26 })).collect();
     let hex: String = bits.as_bytes().chunks(8).map(|b| format!("{:02X}", b.iter().fold(0u8, |n, b| n << 1 | (b - b'0')))).collect();
     hub.app.conn().execute("UPDATE users SET totp_secret = ?, totp_pending = NULL", [&hex]).unwrap();
-    let login = async |offset| hub.with("").call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD, "code": auth::current_code(&secret, offset) })).await.status().as_u16();
+    let login = async |offset| hub.with("").call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD, "code": auth::current_code(&secret, offset, t) })).await.status().as_u16();
     assert_eq!(login(0).await, 204);
     auth::seal_totp(&hub.app).unwrap();
     let (kind, stored, _) = raw();
@@ -249,6 +251,90 @@ async fn an_old_two_factor_secret_is_sealed_and_still_works() {
     assert_eq!(login(0).await, 409);
     let wrong = hub.with("").call("POST", "/api/login", json!({ "login": "admin", "password": "wrong", "code": "123456" })).await;
     assert_eq!(code(wrong).await, "invalid_login");
+    auth::reset_password(&mut hub.app.conn(), None, "another password").unwrap();
+    assert_eq!(hub.with("").call("POST", "/api/login", json!({ "login": "admin", "password": "another password" })).await.status(), 204);
+}
+
+/// Somebody found out the password and tries codes, each from another address.
+#[tokio::test]
+async fn wrong_codes_count_for_the_account_and_not_for_the_address() {
+    let hub = Hub::ready().await;
+    let t = now();
+    hub.clock(t);
+    let login = |password: &str, code: &str| json!({ "login": "admin", "password": password, "code": code });
+    let res = hub.with("").call("POST", "/api/login", login(PASSWORD, "")).await;
+    let device = res.headers().get_all("set-cookie").iter().find_map(|c| c.to_str().unwrap().split(';').next().filter(|c| c.contains("temuku_device="))).unwrap().to_owned();
+    let secret = hub.json("POST", "/api/totp/start", Value::Null).await["secret"].as_str().unwrap().to_owned();
+    let enable = json!({ "password": PASSWORD, "code": auth::current_code(&secret, 0, t) });
+    assert_eq!(hub.call("POST", "/api/totp/enable", enable).await.status(), 204);
+    hub.telegram();
+    let addresses = std::sync::atomic::AtomicU32::new(0);
+    let from = async |cookie: &str, path: &str, body: Value| {
+        let n = addresses.fetch_add(1, Ordering::Relaxed);
+        let req = Request::post(path).header("content-type", "application/json").header("cookie", cookie).header("x-forwarded-for", format!("198.41.0.{n}"));
+        let mut req = req.body(Body::from(body.to_string())).unwrap();
+        req.extensions_mut().insert(axum::extract::ConnectInfo(SocketAddr::from(([172, 18, 0, 1], 5000))));
+        let res = hub.send(req).await;
+        let status = res.status().as_u16();
+        (status, if status == 204 { String::new() } else { code(res).await })
+    };
+    let is = |status: u16, code: &str| (status, code.to_owned());
+    let good = |offset: i64, t: i64| auth::current_code(&secret, offset, t);
+    let told = || hub.messages().iter().filter(|m| m.contains("somebody has the password of \"admin\"")).count();
+
+    // Two slips and the right code of the owner on a new computer: that is nothing to tell, and the right one does not count.
+    let t = t + 60;
+    hub.clock(t);
+    for _ in 0..2 {
+        assert_eq!(from("", "/api/login", login(PASSWORD, "000 000")).await, is(401, "invalid_code"));
+    }
+    assert_eq!(from("", "/api/login", login(PASSWORD, &good(-1, t))).await.0, 204);
+    assert_eq!(told(), 0);
+    for _ in 0..3 {
+        assert_eq!(from("", "/api/login", login(PASSWORD, "000000")).await, is(401, "invalid_code"));
+    }
+    assert_eq!(told(), 1);
+    // Neither a right code nor an open session helps now, and the answers to a wrong password and to no code are as before.
+    assert_eq!(from("", "/api/login", login(PASSWORD, &good(0, t))).await, is(429, "too_many_codes"));
+    assert_eq!(from(&hub.cookie, "/api/totp/disable", json!({ "password": PASSWORD, "code": good(0, t) })).await, is(429, "too_many_codes"));
+    assert_eq!(from("", "/api/login", login("wrong", "000000")).await, is(401, "invalid_login"));
+    assert_eq!(from("", "/api/login", login(PASSWORD, "")).await, is(401, "totp_required"));
+    // The owner's own browser goes on, also after a wrong code.
+    assert_eq!(from(&device, "/api/login", login(PASSWORD, "000000")).await, is(401, "invalid_code"));
+    assert_eq!(from(&device, "/api/login", login(PASSWORD, &good(0, t))).await.0, 204);
+
+    let log = hub.json("GET", "/api/audit", Value::Null).await;
+    let entries: Vec<&Value> = log.as_array().unwrap().iter().filter(|e| e["what"].as_str().unwrap().starts_with("somebody has the password")).collect();
+    assert_eq!((entries.len(), &entries[0]["by"]), (1, &json!("")));
+    assert!(entries[0]["address"].as_str().unwrap().starts_with("198.41.0."));
+
+    // 15 minutes later it begins again, and the owner hears of it again.
+    let t = t + 900;
+    hub.clock(t);
+    for _ in 0..5 {
+        assert_eq!(from("", "/api/login", login(PASSWORD, "000000")).await, is(401, "invalid_code"));
+    }
+    assert_eq!((from("", "/api/login", login(PASSWORD, "000000")).await, told()), (is(429, "too_many_codes"), 2));
+
+    // A new password has a count of its own, so the old one cannot stand in the way of the owner on a new computer.
+    let change = json!({ "current": PASSWORD, "password": "another password" });
+    assert_eq!(from(&format!("{}; {device}", hub.cookie), "/api/me/password", change).await.0, 204);
+    assert_eq!(from("", "/api/login", login("another password", &good(0, t))).await.0, 204);
+}
+
+/// The way in without a known browser: whoever has the server sets a new password.
+#[tokio::test]
+async fn a_reset_on_the_server_opens_an_account_under_attack() {
+    let hub = Hub::ready().await;
+    let t = now();
+    hub.clock(t);
+    let secret = hub.json("POST", "/api/totp/start", Value::Null).await["secret"].as_str().unwrap().to_owned();
+    assert_eq!(hub.call("POST", "/api/totp/enable", json!({ "password": PASSWORD, "code": auth::current_code(&secret, 0, t) })).await.status(), 204);
+    for _ in 0..5 {
+        hub.with("").call("POST", "/api/login", json!({ "login": "admin", "password": PASSWORD, "code": "000000" })).await;
+    }
+    let right = json!({ "login": "admin", "password": PASSWORD, "code": auth::current_code(&secret, 1, t) });
+    assert_eq!(code(hub.with("").call("POST", "/api/login", right).await).await, "too_many_codes");
     auth::reset_password(&mut hub.app.conn(), None, "another password").unwrap();
     assert_eq!(hub.with("").call("POST", "/api/login", json!({ "login": "admin", "password": "another password" })).await.status(), 204);
 }
