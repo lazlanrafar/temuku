@@ -778,8 +778,23 @@ fn main() {
         }).collect();
         println!("     tick ran at {ticks:?}");
 
-        t.good("cron", json!({ "do": "remove" }));
-        until("no run is left", 20, || sh("docker ps -aq --filter name=-cron- | wc -l") == "0");
+        // A run that starts at the moment of the removal, many times, because the moment is short.
+        for n in 0..12 {
+            t.good("cron", json_with(t.spec("v1", "cron.test", 201), "cron", json!([{ "name": "slow", "schedule": "0 3 1 1 *", "command": ["/e2e", "sleep"], "limit_secs": 3600 }])));
+            let (job, from) = if n % 2 == 0 {
+                t.hub.send(json!({ "type": "run_cron", "app": "cron", "name": "slow" }));
+                sleep(ms(30 * n));
+                t.send("cron", json!({ "do": "remove" }))
+            } else {
+                let sent = t.send("cron", json!({ "do": "remove" }));
+                sleep(ms(30 * n));
+                t.hub.send(json!({ "type": "run_cron", "app": "cron", "name": "slow" }));
+                sent
+            };
+            assert!(t.hub.result(from, &job, 60).ok);
+            sleep(ms(500));
+            assert_eq!(sh("docker ps -aq --filter label=temuku.app=cron"), "", "round {n}: a container of a removed app is left");
+        }
     }
 
     if want("logs") {

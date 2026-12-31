@@ -822,11 +822,15 @@ impl Deployer {
                 sleep(Duration::from_millis(100));
             }
         }
-        for c in docker::ours().map_err(text)?.iter().filter(|c| c.label(docker::APP) == Some(app)) {
-            // A run of a scheduled job can end and remove itself meanwhile.
-            docker::stop(&c.id, state.current.as_ref().map_or(30, |c| c.stop_secs)).or_else(|e| if e.missing() { Ok(()) } else { Err(e) }).map_err(text)?;
-            docker::remove(&c.id).map_err(text)?;
-        }
+        let stop_secs = state.current.as_ref().map_or(30, |c| c.stop_secs);
+        let clear = || {
+            docker::ours()?.iter().filter(|c| c.label(docker::APP) == Some(app)).try_for_each(|c| {
+                // A run of a scheduled job can end and remove itself meanwhile.
+                docker::stop(&c.id, stop_secs).or_else(|e| if e.missing() { Ok(()) } else { Err(e) })?;
+                docker::remove(&c.id)
+            })
+        };
+        clear().map_err(text)?;
         if data {
             self.logs.forget(app);
         }
@@ -842,6 +846,11 @@ impl Deployer {
         }
         // What Docker did not remove yet is tried again by the next cleanup.
         *state = State { images: left, ..State::default() };
+        folder.save(state).map_err(|e| format!("The removal cannot be written to the disk ({e}). Remove it again."))?;
+        // From here on no scheduled job starts. One that did since the containers were listed goes now, before its volumes do.
+        let seat = self.turn();
+        clear().map_err(text)?;
+        drop(seat);
         let message = match data {
             // Its containers are gone, so a volume that Docker keeps is used by somebody else: asking again finishes it.
             true => docker::remove_volumes(app).map(|n| format!("{app} was removed with its data ({n} volumes).")).map_err(|e| format!("{app} was removed, but its data was not deleted. {e}. Delete it again."))?,
@@ -1356,6 +1365,35 @@ mod tests {
                 false => assert!(deleted.is_empty() && r.message.contains("volumes are still on the server"), "{deleted:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_scheduled_job_that_starts_during_a_removal_leaves_no_container() {
+        // The run found the app before its container went, and makes its own after.
+        let all = Arc::new(Mutex::new(None::<Arc<Mutex<Vec<Value>>>>));
+        let late = all.clone();
+        let fake = Fake::start(vec![], move |asked| {
+            if asked.starts_with("DELETE /containers/id-1?") {
+                late.lock().unwrap().as_ref().unwrap().lock().unwrap().push(container("1-cron-nightly", "temuku-shop-1-cron-nightly", "running", "Up"));
+            }
+            None
+        });
+        *all.lock().unwrap() = Some(fake.containers.clone());
+        fake.containers.lock().unwrap().push(container("1", "temuku-shop-live", "running", "Up"));
+        let version = json!({ "job": "1", "image": "ghcr.io/acme/shop", "tag": "v1", "digest": "sha256:1", "spec": 0, "stop_secs": 1, "single": true, "domains": [],
+            "cron": [{ "name": "nightly", "schedule": "0 3 * * *", "command": ["true"], "limit_secs": 600 }] });
+        let version: Version = serde_json::from_value(version).unwrap();
+        Folder::lock(&fake.deployer.cfg.state, "shop").unwrap().save(&State { current: Some(version.clone()), ..Default::default() }).unwrap();
+        fake.deployer.work(&NEW.into(), "shop", Action::Remove { data: false });
+        assert!(state::load(&fake.deployer.cfg.state.join("apps/shop")).unwrap().last.unwrap().ok);
+        let left = fake.containers.lock().unwrap().clone();
+        assert!(left.is_empty(), "{left:?}");
+
+        // One that comes to it even later, while Docker still shows the container of the app.
+        fake.containers.lock().unwrap().push(container("1", "temuku-shop-live", "running", "Up"));
+        let run = fake.deployer.cron_run("shop", &version, &version.cron[0], 1);
+        assert!(run.log.contains("the container of the app is gone"), "{run:?}");
+        assert_eq!(fake.containers.lock().unwrap().len(), 1);
     }
 
     #[test]

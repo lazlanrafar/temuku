@@ -87,7 +87,7 @@ Apps support up to 10 scheduled jobs in `cron: [{name, schedule, command, limit_
 
 - `schedule` uses standard 5-field UTC cron (`*`, lists, ranges, steps; no month/day names or `@daily`). Impossible dates (like Feb 30) are rejected.
 - Runs locally on the deployer (surviving hub disconnects), recording each run minute in `apps/NAME/cron.json` so restarts never double-run. Missed minutes during downtime are not backfilled.
-- Executes in `temuku-NAME-JOB-cron-JOBNAME` using the serving container's image, env, files, volumes, networks, and limits (no network alias, `restart: no`, removed on exit). Overlapping runs of the same job are skipped, and so are runs while a volume of the app is restored.
+- Executes in `temuku-NAME-JOB-cron-JOBNAME` using the serving container's image, env, files, volumes, networks, and limits (no network alias, `restart: no`, removed on exit). Overlapping runs of the same job are skipped, and so are runs while a volume of the app is restored. Removing the app ends its runs, also one that starts at that moment.
 - Outcomes (`ok`, `failed`, `time_limit`, `skipped`) and 400-byte scrubbed log tails report to the hub (retaining 20 runs per job, 200 per app). Failures open a `cron` alert; the next `ok` run (or removing the job/app) resolves it.
 
 ## Backups

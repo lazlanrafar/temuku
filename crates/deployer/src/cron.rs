@@ -198,7 +198,7 @@ impl Deployer {
 
     /// In a container of the version that serves with its env, files, volumes, network and limits, but no name on the
     /// network and restart `no`. It is removed on every path; after a crash `cron_recover` removes it.
-    fn cron_run(&self, app: &str, version: &Version, job: &CronJob, started: i64) -> CronRun {
+    pub(crate) fn cron_run(&self, app: &str, version: &Version, job: &CronJob, started: i64) -> CronRun {
         let label = format!("{}{LABEL}{}", version.job, job.name);
         let name = format!("temuku-{app}-{label}");
         let (limit, clock) = (Duration::from_secs(job.limit_secs.into()), Instant::now());
@@ -210,6 +210,11 @@ impl Deployer {
             secrets = setup.secrets();
             remove_labelled(app, &label)?;
             let seat = self.turn();
+            // Asked while nobody else starts anything: a removal of the app that began meanwhile looks for this container after
+            // it wrote down that the app is gone.
+            if state::load(&self.folder(app))?.current.is_none() {
+                return Err(gone());
+            }
             self.make(&seat, &name, app, version, self.cron_container(app, version, job, &label, setup), &Addresses::new())?;
             made = true;
             docker::start(&name)?;
